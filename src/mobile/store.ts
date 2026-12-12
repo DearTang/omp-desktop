@@ -83,6 +83,8 @@ export interface TabView {
   id: string
   /** 会话文件 id（旧版桌面端缺失时回落到 id） */
   sessionId: string
+  /** 本次恢复的源会话文件 id；resume fork 后用于迁移历史条目 */
+  resumeId: string
   /** 运行中会话的管道标识；空串 = 没在跑（点了要先让桌面端 resume） */
   runtime: string
   title: string
@@ -120,6 +122,7 @@ function toTabView(tab: RemoteTab): TabView {
   return {
     id: tab.id,
     sessionId: typeof tab.sessionId === 'string' && tab.sessionId ? tab.sessionId : tab.id,
+    resumeId: typeof tab.resumeId === 'string' ? tab.resumeId : '',
     runtime,
     title: tab.title || tab.id,
     cwd: tab.cwd,
@@ -376,7 +379,7 @@ class MobileRemote {
     // 迁移：当前查看的历史会话现在有运行中条目了
     const active = this.activeTab.value
     if (active && !next.some((tab) => tab.id === active)) {
-      const revived = next.find((tab) => tab.sessionId === active && tab.runtime)
+      const revived = next.find((tab) => (tab.sessionId === active || tab.resumeId === active) && tab.runtime)
       if (revived) {
         this.activeTab.value = revived.id
         this.rekeySession(active, revived.id)
@@ -445,6 +448,8 @@ class MobileRemote {
       this.sessions.delete(from)
       this.sessions.set(to, state)
     }
+    // host 的 getter 闭包捕获旧键，不能把对象直接搬到新键。
+    this.hosts.delete(from)
     const directive = this.modeDirectives.get(from)
     if (directive) {
       this.modeDirectives.delete(from)

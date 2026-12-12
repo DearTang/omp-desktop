@@ -1,0 +1,48 @@
+{
+  "name": "@quintinshaw/pi-dynamic-workflows",
+  "version": "3.16.0",
+  "description": "OMP Desktop managed dynamic workflow execution backend.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "extensions/",
+    "skills/"
+  ],
+  "omp": {
+    "managedBy": "ompDesktop",
+    "extensions": [
+      "extensions/workflow.ts"
+    ],
+    "skills": [
+      "skills/workflow-authoring",
+      "skills/workflow-patterns"
+    ],
+    "image": "https://raw.githubusercontent.com/QuintinShaw/pi-dynamic-workflows/main/assets/readme/package-cover.png"
+  },
+  "pi": {
+    "extensions": [
+      "extensions/workflow.ts"
+    ],
+    "skills": [
+      "skills/workflow-authoring",
+      "skills/workflow-patterns"
+    ],
+    "image": "https://raw.githubusercontent.com/QuintinShaw/pi-dynamic-workflows/main/assets/readme/package-cover.png"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "acorn": "^8.16.0",
+    "typebox": "^1.4.7"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.80.8"
+  }
+}

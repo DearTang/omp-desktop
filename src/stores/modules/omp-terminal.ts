@@ -62,11 +62,11 @@ export const useOmpTerminalStore = defineStore('ompdesktop-terminal', {
   },
   actions: {
     /**
-     * 顶部栏按钮 / 命令面板：开关面板。打开时若当前归属名下没有终端则新建一个
-     * （保持「打开即新建终端会话」的旧语义）；有关闭只收起，不杀 PTY。
+     * 顶部栏按钮 / 命令面板：开关面板。当前归属已有终端且面板展开时收起（不杀 PTY）；
+     * 面板关着、或当前归属还没有终端时（例如从开了终端的会话切过来）展开并新建一个。
      */
     toggle(ownerKey: string, cwd: string): void {
-      if (this.open) {
+      if (this.open && this.tabsOfOwner(ownerKey).length > 0) {
         this.close()
         return
       }
@@ -99,28 +99,26 @@ export const useOmpTerminalStore = defineStore('ompdesktop-terminal', {
 
     /**
      * 关闭单个 tab：同时摘掉 PTY 账本与活动位。
-     * 关掉后全局再无 tab 时收起面板（别处还有 tab 就保持展开）。
+     * 用户主动关掉当前归属最后一个 tab 时立即收起面板，避免残留空白空壳；
+     * 后台会话回收（terminateOwner）传 collapseOnOwnerEmpty=false，不误关用户正在看的别处面板。
      * PTY 进程本身由 TerminalView 卸载时 stopPty 回收。
      */
-    closeTab(tabId: string): void {
+    closeTab(tabId: string, collapseOnOwnerEmpty = true): void {
       const tab = this.tabs.find((item) => item.id === tabId)
       if (!tab) return
       this.tabs = this.tabs.filter((item) => item.id !== tabId)
       const runningTabs = { ...this.runningTabs }
       delete runningTabs[tabId]
       this.runningTabs = runningTabs
+      const remaining = this.tabsOfOwner(tab.ownerKey)
       if (this.activeByOwner[tab.ownerKey] === tabId) {
-        const next = this.tabsOfOwner(tab.ownerKey)[0]
+        const next = remaining[0]
         const activeByOwner = { ...this.activeByOwner }
         if (next) activeByOwner[tab.ownerKey] = next.id
-        else {
-          delete activeByOwner[tab.ownerKey]
-          if (!this.tabs.length) this.open = false
-        }
+        else delete activeByOwner[tab.ownerKey]
         this.activeByOwner = activeByOwner
-      } else if (!this.tabsOfOwner(tab.ownerKey).length && !this.tabs.length) {
-        this.open = false
       }
+      if (!this.tabs.length || (collapseOnOwnerEmpty && !remaining.length)) this.open = false
     },
 
     /** 收起面板：PTY 与 xterm 缓冲全部保留，重开原样恢复 */
@@ -132,7 +130,7 @@ export const useOmpTerminalStore = defineStore('ompdesktop-terminal', {
     /** 会话关闭：整批回收名下终端（删 tab → TerminalView 卸载 → stopPty 整树终止） */
     terminateOwner(ownerKey: string): string[] {
       const ids = this.tabsOfOwner(ownerKey).map((tab) => tab.id)
-      for (const id of ids) this.closeTab(id)
+      for (const id of ids) this.closeTab(id, false)
       return ids
     },
 

@@ -16,11 +16,11 @@
 
 新安装默认开启，但首次启动先显示一次性说明，确认前 Rust 不记录或发送事件。说明保存在应用私有目录的 `telemetry.json`：
 
-- 「同意并继续」：记录已读，开始发送。
-- 「关闭遥测」：记录已读并关闭、清空本地待发队列；后续启动不再提示，也不会自动重新开启。
+- 「同意并继续」：记录已读，开始发送（弹窗不提供关闭按钮）。
 - 旧版本升级不重复首次说明。
-- 设置 → 基础 → 匿名使用统计是唯一开关入口；关闭不会删除服务端已有统计。
-- 测试包和未配置安全接收端的构建不会发送数据。
+- 设置 → 基础 → 匿名使用统计是唯一开关入口，可随时开启或关闭遥测；关闭会清空本地待发队列并停止采集与发送，不会删除服务端已有统计。
+- 未配置安全接收端的构建不会发送数据。
+- 测试包（应用标识以 `.test` 结尾）默认锁定遥测、不弹首次说明；联调时设置 `OMP_TELEMETRY_ALLOW_TEST=1` 才放行，此时发布渠道为 `test` 且强制开启、不允许关闭（首次说明弹窗加粗提示不可关闭，设置页开关保持开启并禁用，后端亦拒绝关闭请求），可在接收端按渠道过滤。
 
 远程 Web 端不能读取安装 ID、修改开关或注入错误事件；相关命令在两端策略中均为 deny。
 
@@ -34,26 +34,34 @@
 
 ## 传输与采集端安全
 
-正式构建只接受 HTTPS，禁止重定向，响应体上限 64 KiB，请求总超时 15 秒。证书始终校验链、有效期与主机名/IP SAN，并提供两种编译期信任配置：
+正式构建只接受 HTTPS，禁止重定向，响应体上限 64 KiB，请求总超时 15 秒。证书始终按内置公共根校验链、有效期与主机名/IP SAN，另提供两种编译期信任配置：
 
-- `OMP_TELEMETRY_CA_PATH`：私有 CA PEM，编译时嵌入，仅加入遥测客户端信任池，不修改系统信任池。
-- `OMP_TELEMETRY_SPKI_SHA256`：一个或多个标准 base64 编码的叶证书 SPKI SHA-256，逗号分隔；在正常证书校验后做常量时间匹配，支持双 pin 轮换。
+- `OMP_TELEMETRY_CA_PATH`：编译时嵌入的根证书，仅加入遥测客户端信任池，不修改系统信任池。私有 CA 填 CA 证书；公网证书端点填签发链上的公共根（如 ISRG Root X1）。
+- `OMP_TELEMETRY_SPKI_SHA256`：一个或多个标准 base64 编码的叶证书 SPKI SHA-256，逗号分隔；在正常证书校验后做常量时间匹配，支持双 pin 轮换。只匹配叶证书，会自动续期换密钥的证书不要用 pin。
 
-正式构建配置 endpoint 时，CA 与 SPKI 至少配置一项。证书轮换时先发布包含新旧 pin 的版本，旧证书下线后再移除旧 pin。CA 只增强信任边界，不能替代 pin，也不能保证端点未被攻陷。
+正式构建配置 endpoint 时，CA 与 SPKI 至少配置一项；两项都缺时遥测整体锁定，连首次说明也不弹，界面只显示「未配置接收端」。证书轮换时先发布包含新旧 pin 的版本，旧证书下线后再移除旧 pin。CA 只增强信任边界，不能替代 pin，也不能保证端点未被攻陷。
 
 采集服务必须限制在可信内网或 VPN 后，反向代理只公开采集路径并覆盖转发头。服务端设置全局/IP/应用/安装维度限流、每安装每日事件与错误配额、数据库语句/锁/事务超时、有界并发和最小权限数据库账号。共享 site key 可被提取，不能作为认证边界；它的作用是接收来源标记，防滥用依赖上述配额与网络边界。
 
 ## 内网部署接入
 
-当前 OmniDo 采集入口为 `https://omnido.ggbond.fun:1688`，nginx 仅公开 `/collect/`。服务端证书由外部域名入口提供，客户端按系统信任链校验；如证书链或主机名校验失败，应先修复证书，不得关闭校验。
+当前 OmniDo 采集入口为 `https://omnido.ggbond.fun:1688`，仅公开 `/collect/`。外部入口由 Let's Encrypt 签发证书，客户端按内置公共根校验；如证书链或主机名校验失败，应先修复证书，不得关闭校验。
 
-```bash
-OMP_TELEMETRY_ENDPOINT=https://omnido.ggbond.fun:1688 \
-OMP_TELEMETRY_KEY=<site_key> \
-pnpm tauri:build
+构建配置取自同名环境变量；环境变量未设置时，`src-tauri/build.rs` 读取仓库根的 `.env.telemetry.local`（已被 `.gitignore` 覆盖，需手动创建；`KEY=VALUE`，支持 `#` 注释）。打包流程自动生效，不必在命令行传值：
+
+```
+OMP_TELEMETRY_ENDPOINT=https://omnido.ggbond.fun:1688
+OMP_TELEMETRY_KEY=<site_key>
+OMP_TELEMETRY_CA_PATH=<ISRG Root X1 证书文件>
+OMP_TELEMETRY_ALLOW_TEST=1
 ```
 
-`OMP_TELEMETRY_KEY` 从 OmniDo 的 analytics「接入信息」获取，不提交到仓库。CA 私钥保留在服务器，不进客户端安装包。证书轮换时使用双 pin 过渡，旧证书下线后再移除旧 pin。
+- `OMP_TELEMETRY_KEY` 从 OmniDo 的 analytics「接入信息」获取，不提交到仓库。
+- 这个入口用根证书而不是 pin：pin 只匹配叶证书，续期换密钥后已安装的客户端会永久停报。
+- `OMP_TELEMETRY_ALLOW_TEST=1` 可省略；写上后本机打出的测试包会以 `test` 渠道真实上报。
+- CA 私钥保留在服务器，不进客户端安装包。
+
+改完证书或端点后复验：`cargo test --manifest-path src-tauri/Cargo.toml telemetry -- --ignored live_flush`，会真实发送一条 `app_start`。
 
 ## 本地状态与失败行为
 

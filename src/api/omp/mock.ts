@@ -50,7 +50,8 @@ function response(tabId: string, id: unknown, ok: boolean, payload?: EventPayloa
 /** 预览用房间。开房成功后是它，关掉远程后置 null。 */
 const MOCK_ROOM: EventPayload = { room: 'r1', key: 'k1', url: 'https://relay.example.com/r/r1#k1' }
 
-/** 浏览器预览首次启动即显示说明，选择保存在当前页面会话内。 */
+/** 浏览器预览首次启动即显示说明，选择保存在当前页面会话内；test 模式下模拟不可关闭。 */
+const mockTelemetryMandatory = __APP_FLAVOR__ === 'test'
 const mockTelemetry = { enabled: true, consentRequired: true, pending: 0 }
 
 /**
@@ -901,6 +902,8 @@ const MOCK_PLUGINS: EventPayload = {
       name: '@dietrichgebert/ponytail',
       version: '4.10.0',
       path: 'C:\\Users\\you\\.omp\\plugins\\node_modules\\@dietrichgebert\\ponytail',
+      isLinked: false,
+      managedBy: '',
       description: 'Lazy senior dev mode for AI agents. The best code is the code you never wrote.',
       enabled: true,
       enabledFeatures: [],
@@ -912,12 +915,28 @@ const MOCK_PLUGINS: EventPayload = {
       name: 'demo-toolkit',
       version: '1.2.0',
       path: 'C:\\Users\\you\\.omp\\plugins\\node_modules\\demo-toolkit',
+      isLinked: false,
+      managedBy: '',
       description: '预览用已禁用插件示例（mock）',
       enabled: false,
       enabledFeatures: ['web'],
       availableFeatures: ['web', 'search'],
       extensionCount: 2,
       skillCount: 0,
+    },
+    {
+      name: '@quintinshaw/pi-dynamic-workflows',
+      version: '3.16.0',
+      path: 'C:\\Users\\you\\.omp\\plugins\\managed\\omp-dynamic-workflows\\3.16.0',
+      isLinked: true,
+      managedBy: 'ompDesktop',
+      description: '应用内置的动态工作流执行后端（预览示例）',
+      enabled: true,
+      enabledFeatures: [],
+      availableFeatures: [],
+      extensionCount: 1,
+      skillCount: 2,
+      skillRoots: [],
     },
   ],
   marketplace: [
@@ -2016,10 +2035,11 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       return undefined as T
     case 'telemetry_get':
       return {
-        enabled: mockTelemetry.enabled,
+        enabled: mockTelemetryMandatory ? true : mockTelemetry.enabled,
         consentRequired: mockTelemetry.consentRequired,
         configured: false,
         locked: false,
+        mandatory: mockTelemetryMandatory,
         installationId: '0123456789abcdef0123456789abcdef',
         pending: mockTelemetry.pending,
         lastSentAt: 0,
@@ -2027,13 +2047,13 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       } as T
     case 'telemetry_set':
       mockTelemetry.consentRequired = false
-      mockTelemetry.enabled = Boolean(args.enabled)
-      mockTelemetry.pending = 0
+      mockTelemetry.enabled = mockTelemetryMandatory ? true : Boolean(args.enabled)
+      if (!mockTelemetry.enabled) mockTelemetry.pending = 0
       return await invokeMock<T>('telemetry_get')
     case 'telemetry_acknowledge':
       mockTelemetry.consentRequired = false
-      mockTelemetry.enabled = Boolean(args.enabled)
-      mockTelemetry.pending = 0
+      mockTelemetry.enabled = mockTelemetryMandatory ? true : Boolean(args.enabled)
+      if (!mockTelemetry.enabled) mockTelemetry.pending = 0
       return await invokeMock<T>('telemetry_get')
     case 'telemetry_record_error':
       return undefined as T

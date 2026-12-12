@@ -134,7 +134,12 @@ mod tests {
 
     #[test]
     fn auxiliary_windows_cannot_call_main_only_commands() {
-        for label in ["float-ball", "float-panel", "desktop-pet", "desktop-activity"] {
+        for label in [
+            "float-ball",
+            "float-panel",
+            "desktop-pet",
+            "desktop-activity",
+        ] {
             for command in [
                 "agent_start",
                 "agent_send",

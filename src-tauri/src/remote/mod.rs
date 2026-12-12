@@ -326,6 +326,9 @@ pub struct RemoteHub {
     /// 手机生成、经桌面 RSA 私钥解封装的内容密钥；relay 无法解开。
     content_secret: Mutex<String>,
     content_public_key: String,
+    /// 串行化「取计数器 → 加密 → 入队」。只锁计数器不够：两帧可以按
+    /// counter 1、2 的顺序加密，却以 2、1 的顺序进入发送队列。
+    data_send_lock: Mutex<()>,
     last_frame_counter: Mutex<u64>,
     view_only: Mutex<bool>,
     /// 当前房间用的验证码。本地生成、中转只做校验，所以这里就是真相来源。
@@ -441,6 +444,7 @@ impl RemoteHub {
             link: Mutex::new(None),
             content_secret: Mutex::new(String::new()),
             content_public_key,
+            data_send_lock: Mutex::new(()),
             last_frame_counter: Mutex::new(0),
             view_only: Mutex::new(true),
             current_code: Mutex::new(String::new()),
@@ -532,6 +536,10 @@ impl RemoteHub {
         if needs_phone(frame) && self.phones.load(Ordering::Relaxed) == 0 {
             return;
         }
+        // 计数器分配在 encrypt_remote_frame 内，必须把「取号 → 加密 → 入队」
+        // 合成一个临界区，否则并发线程可能按 2、1 的顺序把密文放进队列。
+        let _send_guard =
+            matches!(frame, DesktopToRelay::Data { .. }).then(|| lock(&self.data_send_lock));
         let text = match frame {
             DesktopToRelay::Data { tab, payload } => {
                 let secret = lock(&self.content_secret).clone();

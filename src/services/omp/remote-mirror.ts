@@ -33,7 +33,9 @@ import { OmpSession } from './rpc-client'
 import {
   allSessions,
   bindTaskSession,
+  claimSessionStart,
   dropTaskBinding,
+  finishSessionStart,
   getSession,
   liveSessionLimit,
   registerSession,
@@ -68,10 +70,25 @@ export async function mirrorRemoteSession(request: MirrorRequest): Promise<OmpSe
   if (!tabId) return null
   const existing = getSession(tabId)
   if (existing && !existing.isDisposed) return existing
+  // 桌面可能已按历史文件 id 恢复同一会话，手机传的是自己的 tabId。
+  const resumed = request.resume
+    ? allSessions().find((session) => !session.isDisposed && session.state.status.exitCode === null && session.state.status.sessionId === request.resume)
+    : undefined
+  if (resumed) return resumed
+  const claim = request.resume ? claimSessionStart(request.cwd, request.resume, tabId) : null
+  // 同 tabId 的占位由 remote-host 在 spawn 前建立，本工厂负责收尾，不能等自己。
+  // 不同 tabId 说明桌面已先启动，等待并复用它的 runtime。
+  if (claim && !claim.owned && claim.tabId !== tabId) {
+    const reused = await claim.ready
+    if (reused && !reused.isDisposed) return reused
+    finishSessionStart(tabId)
+    return null
+  }
   // snapshot 是 runtime 已释放的回看副本，不占 omp 进程，不计入额度
   const mirrored = allSessions().filter((session) => session.mirrored && !session.isDisposed)
   if (mirrored.length >= liveSessionLimit()) {
     logWarn('remote', '镜像会话数已达上限，本次不同步', { tabId, limit: liveSessionLimit() })
+    if (claim) finishSessionStart(tabId)
     return null
   }
 
@@ -80,6 +97,8 @@ export async function mirrorRemoteSession(request: MirrorRequest): Promise<OmpSe
     await session.attach(request.cwd)
   } catch (error) {
     logWarn('remote', '镜像会话通道绑定失败', { tabId, message: String(error) })
+    if (claim) finishSessionStart(tabId)
+    session.dispose()
     return null
   }
 
@@ -97,14 +116,15 @@ export async function mirrorRemoteSession(request: MirrorRequest): Promise<OmpSe
   const previousRelease = session.onRuntimeRelease
   session.onRuntimeRelease = (reason: string) => {
     setSessionKeepAlive(initialTaskId, false)
+    finishSessionStart(tabId)
     previousRelease?.(reason)
   }
 
   // 初始加载：让桌面视图有内容可看（消息流 + 状态条）。失败不阻断同步——
   // 进程活着，帧仍会实时进来，用户看到的是「历史空 + 实时更新」。
-  session.setInitialLoadPromise(
-    Promise.allSettled([session.refreshState(), session.loadHistory()]).then(() => undefined),
-  )
+  const initialLoad = Promise.allSettled([session.refreshState(), session.loadHistory()]).then(() => undefined)
+  session.setInitialLoadPromise(initialLoad)
+  void initialLoad.then(() => finishSessionStart(tabId, session))
   // 会话 id 迁移：新会话的 taskId 先按 tabId 登记，omp 铸出文件 id 后换成正式 id
   //（resume 会 fork 出新 id，历史会话同样要迁）。漏迁则保活、红点、运行记录
   // 全部静默失效——与工作台 adoptSessionFileId 同一批动作。

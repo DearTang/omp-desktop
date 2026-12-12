@@ -413,14 +413,16 @@ fn yaml_allow_list(value: &serde_yaml::Value, key: &str) -> Option<String> {
         }
         serde_yaml::Value::String(text) => {
             let text = text.trim();
-            Some(if text.is_empty()
-                || text.eq_ignore_ascii_case("none")
-                || text.eq_ignore_ascii_case("false")
-            {
-                "none".to_string()
-            } else {
-                text.to_string()
-            })
+            Some(
+                if text.is_empty()
+                    || text.eq_ignore_ascii_case("none")
+                    || text.eq_ignore_ascii_case("false")
+                {
+                    "none".to_string()
+                } else {
+                    text.to_string()
+                },
+            )
         }
         serde_yaml::Value::Bool(false) => Some("none".to_string()),
         _ => None,

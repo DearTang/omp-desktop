@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { computed, onMounted } from 'vue'
 import { MyToggle } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import { useTelemetry } from '@/composables/useTelemetry'
@@ -11,6 +11,7 @@ defineOptions({ name: 'TelemetrySettings' })
 const { t } = useLocale()
 const telemetry = useTelemetry()
 const available = isTauriRuntime() || import.meta.env.DEV
+const mandatory = computed(() => telemetry.status.value?.mandatory === true)
 
 onMounted(() => {
   if (available) void telemetry.load()
@@ -29,16 +30,18 @@ function lastSent(): string {
       <span class="field-label">{{ t('omp.telemetryToggle') }}</span>
       <div class="field-control">
         <MyToggle
-          :model-value="telemetry.status.value?.enabled ?? false"
+          :model-value="mandatory ? true : (telemetry.status.value?.enabled ?? false)"
           size="small"
-          :disabled="!telemetry.ready.value || telemetry.status.value?.locked || telemetry.saving.value"
+          :disabled="!telemetry.ready.value || telemetry.status.value?.locked || mandatory || telemetry.saving.value"
           :loading="telemetry.saving.value"
           :aria-label="t('omp.telemetryTitle')"
           @update:model-value="telemetry.set"
         />
       </div>
     </div>
-    <p class="block-hint">{{ t('omp.telemetryHint') }}</p>
+    <p :class="['block-hint', { 'telemetry-settings__mandatory': mandatory }]">
+      {{ t(mandatory ? 'omp.telemetryHintTest' : 'omp.telemetryHint') }}
+    </p>
     <p class="block-hint">{{ t('omp.telemetryConsentFields') }}</p>
     <p class="block-hint">{{ t('omp.telemetryConsentId') }}</p>
     <p class="block-hint">{{ t('omp.telemetryConsentErrors') }}</p>
@@ -59,6 +62,11 @@ function lastSent(): string {
 </template>
 
 <style scoped lang="scss">
+.telemetry-settings__mandatory {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
 .telemetry-settings__error {
   color: var(--danger);
 }

@@ -229,17 +229,17 @@ describe('核心 UI 可访问性源码契约', () => {
     const view = read('src/views/workbench/components/TerminalView.vue')
     const dock = read('src/views/workbench/components/TerminalDock.vue')
 
-    // 按钮常驻（它的职责是开关面板），运行态叠在上面
-    expect(workbenchTemplate).toContain("'is-running': terminalStore.runningCount > 0")
+    // 按钮常驻（它的职责是开关面板），运行态按当前归属叠在上面
+    expect(workbenchTemplate).toContain("'is-running': myTerminalRunning > 0")
     expect(workbenchTemplate).toMatch(/class="project-tool-dot"[\s\S]{0,120}?data-motion="decorative"/)
     expect(cssBlock(workbench, '.project-tool-btn')).toContain('position: relative') // 运行点要钉在角上
     // 呼吸点走全仓共用的装饰动效开关（utilities.scss 的 [data-motion='decorative']），
     // 而不是自己再写一段 @media：两处记同一条规则，局部的还得靠层叠顺序赢全局的 !important
     expect(workbench).not.toContain('@media (prefers-reduced-motion: reduce)')
 
-    // dock 头部：点开面板后唯一能确认「还在跑」的地方
+    // dock 头部：按当前归属展示运行态，避免跨会话串账
     expect(dock).toContain('class="dock-running"')
-    expect(dock).toContain('terminalStore.runningCount > 0')
+    expect(dock).toContain('ownerRunningCount > 0')
 
     // PTY id 必须带实例序号：props.tabId 在多终端下是稳定的 `${ownerKey}#${seq}`，
     // 但「刷新页面」不递增 seq —— 重挂载的新实例会拿到同一个 tabId，旧实例晚到的

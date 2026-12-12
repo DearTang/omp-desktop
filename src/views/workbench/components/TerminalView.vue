@@ -348,12 +348,16 @@ onBeforeUnmount(() => {
   min-height: 0;
   /* 内边距对齐消息区（$space-4 的正文档降一档，终端是密集小字不需要那么宽） */
   padding: $space-2 $space-3;
-  /* 背景交给 xterm 主题（auto = 会话卡片同款半透明表面），容器本身透明，
-     否则会与主题色叠成第二层暗底 */
+  /* 容器与 xterm 视口默认透明，让外层 TerminalDock 的毛玻璃背景直接透出 */
   background: transparent;
+
+  :deep(.xterm) {
+    background: transparent;
+  }
 
   /* 滚动条与会话区同族细槽：默认样式在玻璃底上是一条亮灰实条 */
   :deep(.xterm .xterm-viewport) {
+    background-color: transparent;
     scrollbar-width: thin;
     scrollbar-color: var(--border-strong) transparent;
   }

@@ -8,6 +8,8 @@
  */
 import { describe, expect, it, vi } from 'vitest'
 import { classifyRemoteCmd, remoteEventChannelAllowed } from '@/services/omp/remote-cmd-policy'
+import { claimSessionStart, disposeAllSessions, finishSessionStart } from '@/services/omp/session-registry'
+import { OmpSession } from '@/services/omp/rpc-client'
 
 const state = vi.hoisted(() => ({
   handlers: new Map<string, (payload: Record<string, unknown>) => void>(),
@@ -15,6 +17,7 @@ const state = vi.hoisted(() => ({
   invoked: [] as Array<{ cmd: string; args?: Record<string, unknown> }>,
   subscribed: [] as string[],
   mirrored: [] as Array<Record<string, unknown>>,
+  mirrorFails: false,
   /** 置上某个命令名后，该命令的 invokeCommand 抛错（测失败路径的收据） */
   throwOn: '',
 }))
@@ -43,7 +46,7 @@ vi.mock('@/api/omp/bridge', () => ({
 vi.mock('@/services/omp/remote-mirror', () => ({
   mirrorRemoteSession: async (request: Record<string, unknown>) => {
     state.mirrored.push(request)
-    return null
+    return state.mirrorFails ? null : new OmpSession(String(request.tabId), { mirrored: true })
   },
   REMOTE_SESSION_STARTED_EVENT: 'remote://session-started',
 }))
@@ -82,6 +85,88 @@ function sentFrames(): Array<Record<string, unknown>> {
 }
 
 describe('远程命令执行器', () => {
+  it('桌面已运行同一历史会话时，远程复用 runtime 且不再次 agent_start', async () => {
+    const session = new OmpSession('desktop-tab')
+    claimSessionStart('F:/work/demo', 'sess-shared', 'desktop-tab')
+    finishSessionStart('desktop-tab', session)
+    state.invoked.length = 0
+    state.mirrored.length = 0
+    request({
+      t: 'cmd_request',
+      reqId: 'shared-1',
+      cmd: 'agent_start',
+      args: { tabId: 'phone-tab', cwd: 'F:/work/demo', resume: 'sess-shared' },
+      viewOnly: false,
+    })
+    await settle()
+
+    expect(state.invoked.filter((item) => item.cmd === 'agent_start')).toHaveLength(0)
+    expect(sentFrames()[0]).toMatchObject({ reqId: 'shared-1', ok: true, result: { tabId: 'desktop-tab', resumed: true } })
+    expect(state.mirrored).toEqual([])
+    disposeAllSessions()
+  })
+
+  it('远程先启动时，桌面请求等待并复用同一 runtime', async () => {
+    const session = new OmpSession('phone-first')
+    claimSessionStart('F:/work/demo', 'sess-race', 'phone-first')
+    state.invoked.length = 0
+    request({
+      t: 'cmd_request',
+      reqId: 'shared-2',
+      cmd: 'agent_start',
+      args: { tabId: 'desktop-second', cwd: 'F:/work/demo', resume: 'sess-race' },
+      viewOnly: false,
+    })
+    await settle()
+    expect(state.invoked.filter((item) => item.cmd === 'agent_start')).toHaveLength(0)
+
+    finishSessionStart('phone-first', session)
+    await settle()
+    expect(sentFrames()[0]).toMatchObject({ reqId: 'shared-2', ok: true, result: { tabId: 'phone-first', resumed: true } })
+    disposeAllSessions()
+  })
+
+  it('等待已有会话恢复但先启动方失败时，向手机回传失败而非假成功', async () => {
+    claimSessionStart('F:/work/demo', 'sess-wait-fail', 'desktop-first')
+    state.invoked.length = 0
+    request({
+      t: 'cmd_request',
+      reqId: 'shared-wait-fail',
+      cmd: 'agent_start',
+      args: { tabId: 'phone-wait', cwd: 'F:/work/demo', resume: 'sess-wait-fail' },
+      viewOnly: false,
+    })
+    await settle()
+    finishSessionStart('desktop-first')
+    await settle()
+
+    expect(state.invoked.filter((item) => item.cmd === 'agent_start')).toHaveLength(0)
+    expect(sentFrames()[0]).toMatchObject({ reqId: 'shared-wait-fail', ok: false })
+    disposeAllSessions()
+  })
+
+  it('远程 agent_start 抛错时释放恢复占位，后续重试可重新获得启动权', async () => {
+    state.invoked.length = 0
+    state.throwOn = 'agent_start'
+    try {
+      request({
+        t: 'cmd_request',
+        reqId: 'shared-own-fail',
+        cmd: 'agent_start',
+        args: { tabId: 'phone-fail', cwd: 'F:/work/demo', resume: 'sess-own-fail' },
+        viewOnly: false,
+      })
+      await settle()
+      expect(sentFrames()[0]).toMatchObject({ reqId: 'shared-own-fail', ok: false })
+
+      const retry = claimSessionStart('F:/work/demo', 'sess-own-fail', 'phone-retry')
+      expect(retry.owned).toBe(true)
+    } finally {
+      state.throwOn = ''
+      disposeAllSessions()
+    }
+  })
+
   it('未授权命令不触达 invokeCommand，也不伪造拒绝应答', async () => {
     state.invoked.length = 0
     // Rust 已拒绝 deny 命令，不会再 emit；即使旧链路误发 false 标记，渲染层也丢弃。
@@ -146,8 +231,25 @@ describe('远程命令执行器', () => {
     await settle()
 
     expect(state.mirrored).toEqual([{ tabId: 'wb-1', cwd: 'F:/work/demo', resume: 'sess-1' }])
-    // 应答照常先回手机：镜像失败不该让手机端以为会话没起来
     expect(sentFrames()[0]).toMatchObject({ reqId: 'r4', ok: true })
+  })
+
+  it('新会话进程已启动但桌面镜像失败时，手机仍收到成功', async () => {
+    state.invoked.length = 0
+    state.mirrored.length = 0
+    state.mirrorFails = true
+    request({
+      t: 'cmd_request',
+      reqId: 'r4-mirror-failed',
+      cmd: 'agent_start',
+      args: { tabId: 'wb-new', cwd: 'F:/work/demo' },
+      viewOnly: false,
+    })
+    await settle()
+
+    expect(state.invoked.filter((item) => item.cmd === 'agent_start')).toHaveLength(1)
+    expect(sentFrames()[0]).toMatchObject({ reqId: 'r4-mirror-failed', ok: true })
+    state.mirrorFails = false
   })
 
   it('agent_start 被 view 档拒绝时不建镜像', async () => {

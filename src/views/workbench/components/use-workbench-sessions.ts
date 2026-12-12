@@ -29,7 +29,7 @@ import type { useOmpHealth } from '@/composables/useOmpHealth'
 import { fetchLiveMcpReloadMinVersion, isLiveMcpReloadSupported } from '@/services/omp/recommended-version'
 import { compareVersions } from '@/services/omp/omp-version'
 import { OMP_CLEAR_CONTEXT_MIN_VERSION } from '@/config/ompInstall'
-import { acknowledgeTaskFailure, allSessions, bindTaskSession, dropTaskBinding, getRenderSession, getSession, getTaskSession, isSessionBusy, killTaskSession, markSessionPlansViewed, registerSession, rekeySessionKeepAlive, removeSession, setUiCarrierPreferred, takeStashedTodos } from '@/services/omp/session-registry'
+import { acknowledgeTaskFailure, allSessions, bindTaskSession, claimSessionStart, dropTaskBinding, finishSessionStart, getRenderSession, getSession, getTaskSession, isSessionBusy, killTaskSession, markSessionPlansViewed, registerSession, rekeySessionKeepAlive, removeSession, setUiCarrierPreferred, takeStashedTodos } from '@/services/omp/session-registry'
 import { formatDateTime, formatNumber } from '@/utils/format'
 import { composerStateKey, discardComposerState } from './composer-extras'
 import { discardSessionUi } from './session-ui-state'
@@ -149,18 +149,20 @@ function buildWorkbenchSessions(options: SessionOptions) {
       return
     }
     try {
-      await createSession({
+      const { session } = await createSession({
         taskId: meta.id,
         title: meta.title || t('omp.unnamedSession'),
         resumeId: meta.id,
         workspace: meta.cwd || settings.activeWorkspace,
       })
+      // 复用已有 runtime 时，openTask 可能已迁到 resume fork 后的文件 id。
+      const routeTaskId = session.state.status.sessionId || meta.id
+      logInfo('session', '打开历史会话', { taskId: routeTaskId, cwd: meta.cwd, title: meta.title || undefined })
+      void router.push({ path: '/workbench', query: { task: routeTaskId, cwd: meta.cwd, t: String(Date.now()) } })
     } catch (error) {
       startFailedToast(error)
       return
     }
-    logInfo('session', '打开历史会话', { taskId: meta.id, cwd: meta.cwd, title: meta.title || undefined })
-    void router.push({ path: '/workbench', query: { task: meta.id, cwd: meta.cwd, t: String(Date.now()) } })
   }
 
 /**
@@ -371,7 +373,36 @@ function startFailedToast(error: unknown): void {
 
 /** 创建会话（新任务或恢复历史任务） */
 async function createSession(options: CreateSessionOptions): Promise<CreatedSession> {
-  const tabId = `wb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const ownTabId = `wb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const claim = options.resumeId && !options.remoteHostId && !options.hermesMode
+    ? claimSessionStart(options.workspace, options.resumeId, ownTabId)
+    : null
+  if (claim && !claim.owned) {
+    const reused = await claim.ready
+    if (!reused) {
+      throw new Error('该会话启动失败，请重试')
+    }
+    bindTaskSession(options.taskId, reused.tabId)
+    const existing = openTasks.value.find((task) => task.tabId === reused.tabId)
+    if (existing) {
+      // 调用方随后可能用旧 sessionId 导航；先指到现有条目的真实键。
+      if (String(route.query.task ?? '') === options.taskId && existing.taskId !== options.taskId) {
+        void router.replace({ path: '/workbench', query: { task: existing.taskId, cwd: existing.workspace } })
+      }
+    } else {
+      openTasks.value.push({
+        taskId: options.taskId,
+        tabId: reused.tabId,
+        title: options.title,
+        workspace: options.workspace,
+        ready: true,
+        pendingTitle: false,
+        pendingUnnamedTitle: false,
+      })
+    }
+    return { session: reused, ready: reused.waitForInputReady() }
+  }
+  const tabId = claim?.tabId || ownTabId
   const session = options.hermesGatewayUrl || options.hermesMode
     ? new HermesSession(tabId, { gatewayUrl: options.hermesGatewayUrl, tunnelId: options.hermesTunnelId })
     : new OmpSession(tabId)
@@ -853,7 +884,10 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 闸门必须在任何 await 用户动作之前就位：initialLoad 自身也要 settle（不是 reject），
     // 所以这里包一层 catch——加载失败不该把会话锁死（进程退出仍由 exited 负责拦截）。
     session.setInitialLoadPromise(initialLoad.then(() => undefined))
-    void initialLoad.catch(() => undefined)
+    void initialLoad.then(
+      () => finishSessionStart(tabId, session),
+      () => finishSessionStart(tabId),
+    )
     // 继续上次中断的工作：历史与状态都加载完之后再下发 /retry。
     // 顺序不能反——/retry 要剥掉上次失败/中止的 assistant 回合并重发，
     // 那回合还在历史里；历史没到位时重试会作用在错误的上下文上。
@@ -866,6 +900,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     if (route.query.files === '1') openRemoteFileTree(openTask)
     return { session, ready: initialLoad }
   } catch (error) {
+    finishSessionStart(tabId)
     // 失败回收
     session.dispose()
     removeSession(tabId)

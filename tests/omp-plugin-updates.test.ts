@@ -64,11 +64,17 @@ vi.mock('@/components/MyUI', async (importOriginal) => {
 
 const marketplaceOk = { ok: true, command: '', output: '', exitCode: 0, error: '' }
 
-function npmEntry(name: string, version: string) {
+function npmEntry(
+  name: string,
+  version: string,
+  overrides: { isLinked?: boolean; managedBy?: string } = {},
+) {
   return {
     name,
     version,
     path: `C:/plugins/node_modules/${name}`,
+    isLinked: overrides.isLinked ?? false,
+    managedBy: overrides.managedBy ?? '',
     description: '',
     enabled: true,
     enabledFeatures: [],
@@ -196,6 +202,35 @@ describe('npm 插件更新检查', () => {
 
     expect(usePluginUpdates().outdated.value).toEqual([])
     expect(usePluginUpdates().visible.value).toBe(false)
+  })
+
+  it('本地链接与应用内置插件不进入普通升级清单', async () => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [
+        npmEntry('linked-pkg', '1.0.0', { isLinked: true }),
+        npmEntry('@quintinshaw/pi-dynamic-workflows', '3.16.0', {
+          isLinked: true,
+          managedBy: 'ompDesktop',
+        }),
+        npmEntry('normal-pkg', '1.0.0'),
+      ],
+      marketplace: [],
+      error: '',
+    })
+    npmMarketMocks.npmLatestVersions.mockResolvedValue(
+      new Map([
+        ['linked-pkg', '2.0.0'],
+        ['@quintinshaw/pi-dynamic-workflows', '9.0.0'],
+        ['normal-pkg', '1.1.0'],
+      ]),
+    )
+
+    await usePluginUpdates().recheck()
+
+    expect(npmMarketMocks.npmLatestVersions).toHaveBeenCalledWith(['normal-pkg'])
+    expect(usePluginUpdates().outdated.value).toEqual([
+      { id: 'normal-pkg', name: 'normal-pkg', current: '1.0.0', latest: '1.1.0', source: 'npm' },
+    ])
   })
 
   it('registry 查不到该包时跳过，不当成有更新（未发布到 npm 的本地包）', async () => {

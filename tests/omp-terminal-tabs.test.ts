@@ -64,15 +64,24 @@ describe('多终端 tab 管理', () => {
     expect(store.runningCount).toBe(0)
   })
 
-  it('名下最后一个 tab 被关掉时收起面板；还有别处的 tab 时保持展开', () => {
+  it('关掉当前归属最后一个 tab 时立即收起面板，不因别处还有隐藏 tab 而留空白壳', () => {
     const store = useOmpTerminalStore()
     store.toggle(OWNER_A, 'F:/proj-a')
-    store.addTab(OWNER_B, 'F:/proj-b')
-    store.closeTab(store.tabs[0].id)
-    // A 名下空了，但 B 的 tab 还在（隐藏挂着保输出）——面板不该整个收起
-    expect(store.open).toBe(true)
+    const bTab = store.addTab(OWNER_B, 'F:/proj-b')
     store.closeTab(store.tabs[0].id)
     expect(store.open).toBe(false)
+    // 别处 tab 仍在后台保留
+    expect(store.tabs.map((tab) => tab.id)).toEqual([bTab])
+  })
+
+  it('面板在其他归属展开时切到无终端归属再点 toggle，直接为新归属建 tab 而不是空收起', () => {
+    const store = useOmpTerminalStore()
+    store.toggle(OWNER_A, 'F:/proj-a')
+    expect(store.open).toBe(true)
+
+    store.toggle(OWNER_B, 'F:/proj-b')
+    expect(store.open).toBe(true)
+    expect(store.tabsOfOwner(OWNER_B)).toHaveLength(1)
   })
 })
 

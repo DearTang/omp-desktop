@@ -6,6 +6,10 @@ mod app_update;
 mod approval_overlay;
 mod apps;
 mod auth_capture;
+// 仅借 build.rs 的解析逻辑来跑测试：cargo 默认不运行 build.rs 的单元测试。
+#[cfg(test)]
+#[allow(dead_code)]
+mod build_env;
 mod builtin_skills;
 mod capabilities;
 mod cc_safety_net;
@@ -28,6 +32,7 @@ mod info;
 mod lock_util;
 mod log_export;
 mod logging;
+mod managed_workflow_plugin;
 mod market;
 mod minimax_code_auth;
 mod models;
@@ -226,6 +231,16 @@ pub fn run() {
             path_guard::initialize(app.handle());
             // 内置技能：缺失才写入用户技能目录，已存在不覆盖（用户可能改过）
             builtin_skills::initialize();
+            // 动态工作流是桌面端功能的执行后端：先注册随包版本，再允许会话启动。
+            // 失败只记日志并保留旧插件，不阻断应用其他功能。
+            let workflow_plugin =
+                tauri::async_runtime::block_on(managed_workflow_plugin::ensure_for_app());
+            log::info!(
+                "受管动态工作流插件：status={} version={} reason={}",
+                workflow_plugin.status,
+                workflow_plugin.version,
+                workflow_plugin.reason
+            );
             // 审批档位 overlay：清掉上次进程遗留的文件（会话进程随本进程退出而终止）
             approval_overlay::initialize(app.handle());
             // 会话注入文件（--append-system-prompt 的落盘载体）：同样清遗留

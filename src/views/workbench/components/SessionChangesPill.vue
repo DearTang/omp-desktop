@@ -61,7 +61,7 @@ function openFile(root: string, path: string): void {
 </script>
 
 <template>
-  <MyPopover v-model="open" trigger="click" placement="top-start" popper-class="session-changes-tips">
+  <MyPopover v-model="open" trigger="click" placement="top" popper-class="session-changes-tips">
     <button
       type="button"
       class="session-changes-pill"
@@ -107,7 +107,6 @@ function openFile(root: string, path: string): void {
 .session-changes-pill {
   display: inline-flex;
   align-items: center;
-  align-self: flex-start;
   gap: $space-2;
   min-height: 30px;
   padding: $space-1 $space-3;
@@ -119,6 +118,7 @@ function openFile(root: string, path: string): void {
   box-shadow: var(--glass-highlight), var(--shadow-sm);
   color: var(--text-primary);
   font-size: $fs-xs;
+  pointer-events: auto;
   cursor: pointer;
 
   &:hover,

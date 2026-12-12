@@ -92,6 +92,9 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
    `pnpm tauri:build:linux`（deb，自带前端构建），产物在
    `target/release/bundle/deb/*.deb`（实际路径以 `cargo metadata` 为准）。
    Linux 上没有 makensis，构建不出 NSIS——两端产物按渠道区分，见第 6 步。
+   动态工作流执行后端位于 `src-tauri/resources/plugins/pi-dynamic-workflows/`，由
+   `build.rs` 嵌入二进制，无需单独复制资源或执行 npm install。升级插件时同步更新
+   该目录及其运行时依赖（`typebox`、`acorn`），流程见 `docs/dynamic-workflows.md`。
    - **构建是否可跳过**：只有安装器比工作区里最新的一次源码改动还新，才复用已有产物。
      不能拿 `dist/version.json` 比 mtime——它和安装器同一次构建写出，比了恒成立，
      等于永远跳过构建。复用安装器前仍须单独执行 `pnpm build:web`，确保远程端不是旧产物；

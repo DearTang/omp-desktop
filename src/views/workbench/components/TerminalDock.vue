@@ -30,6 +30,8 @@ const DOCK_MAX_HEIGHT = 640
 /** 当前归属名下的 tab（面板只显示这些；别处的 tab 挂载隐藏着保输出） */
 const visibleTabs = computed(() => terminalStore.tabsOfOwner(props.ownerKey))
 const activeTabId = computed(() => terminalStore.activeTabOfOwner(props.ownerKey))
+/** 当前归属名下运行中的 PTY 数量：不与别处隐藏会话的运行态串账 */
+const ownerRunningCount = computed(() => terminalStore.runningCountOfOwner(props.ownerKey))
 
 /**
  * 引导命令与它的目标 tab。保持到下一次取命令或切归属才清：新挂载的
@@ -161,7 +163,7 @@ onBeforeUnmount(() => {
       <MyIcon name="Terminal" class="dock-icon" />
       <span class="dock-title">{{ t('omp.terminal') }}</span>
       <span class="dock-path" :title="cwd">{{ cwdLabel }}</span>
-      <span v-if="terminalStore.runningCount > 0" class="dock-running">
+      <span v-if="ownerRunningCount > 0" class="dock-running">
         <span class="dock-running-dot" aria-hidden="true" />
         {{ t('omp.terminalRunningBadge') }}
       </span>
@@ -173,7 +175,7 @@ onBeforeUnmount(() => {
       </MyTooltip>
       <MyTooltip :content="t('omp.closeTerminal')" placement="top">
         <button type="button" class="dock-btn" :aria-label="t('omp.closeTerminal')" @click="terminalStore.close()">
-          <MyIcon name="Close" />
+          <MyIcon name="ArrowDown" />
         </button>
       </MyTooltip>
     </header>
@@ -225,14 +227,15 @@ onBeforeUnmount(() => {
 
 <style scoped lang="scss">
 .terminal-dock {
+  box-sizing: border-box;
   position: relative;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  /* 与工作台会话卡片同族：半透明表面 + 玻璃边 + 圆角 + 高光阴影。
-     左右下留白让它成为一张悬浮玻璃卡，而不是贴在窗口底边的实色条。 */
-  margin: 0 $space-2 $space-2;
+  /* 外框保持与主/副窗口同族的半透明透出底（不加 backdrop-filter），
+     宽度与外边距由宿主（workbench/index.vue）按主/副窗口状态统一对齐；
+     毛玻璃只落到下方 .dock-body 终端展示窗口本身，与主窗口内嵌输入卡同构。 */
   border: 1px solid var(--glass-border);
   border-radius: $radius-lg;
   background: var(--surface-translucent);
@@ -430,9 +433,17 @@ onBeforeUnmount(() => {
   }
 }
 
+/* 终端展示窗口：与主窗口内的输入卡（ComposerBar）同款毛玻璃内卡，
+   留出左右下外边距与外层透明壳区分层级。 */
 .dock-body {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  margin: 0 $space-2 $space-2;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-lg;
+  background: var(--glass-bg-float);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  box-shadow: var(--glass-highlight), var(--shadow-sm);
 }
 </style>

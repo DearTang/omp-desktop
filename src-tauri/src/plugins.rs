@@ -49,6 +49,10 @@ pub struct PluginNpmEntry {
     pub name: String,
     pub version: String,
     pub path: String,
+    /// `omp plugin link` 注册的本地目录；普通 npm 升级命令不接受这类插件。
+    pub is_linked: bool,
+    /// 随 ompDesktop 分发的插件标识；版本只跟随应用。
+    pub managed_by: String,
     pub description: String,
     pub enabled: bool,
     /// null 语义在 CLI 里表示「按默认特性」，这里统一落成空数组
@@ -72,6 +76,7 @@ pub struct PluginNpmEntry {
 pub struct PluginMarketplaceInstalled {
     /// `name@marketplace`
     pub id: String,
+    /// 插件名（id 去掉 `@marketplace` 后缀）；卡片只显示这个，前端不自己切字符串
     pub name: String,
     pub marketplace: String,
     pub scope: String,
@@ -100,24 +105,25 @@ pub fn list_plugins_snapshot() -> PluginListSnapshot {
     list_plugins_impl()
 }
 
-/// 已配置的市场源（`~/.omp/marketplaces.json`）
+/// 已配置的市场源（~/.omp/marketplaces.json）
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginMarketplaceSource {
     pub name: String,
     pub source_type: String,
     pub source_uri: String,
-    /// 目录清单文件的绝对路径（可能含 `~`），为空表示未能定位
+    /// 目录清单的绝对路径（可能含 `~`），为空表示未能定位
     pub catalog_path: String,
     pub updated_at: String,
 }
 
-/// 市场目录里的可安装插件条目
+/// 市场目录里可安装的插件条目
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketplacePluginEntry {
-    /// `name@marketplace`，安装时直接作为 target
+    /// `name@marketplace`
     pub id: String,
+    /// 插件名（id 去掉 `@marketplace` 后缀）；卡片只显示这个，前端不自己切字符串
     pub name: String,
     pub marketplace: String,
     pub description: String,
@@ -183,6 +189,10 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
+}
+
+pub(crate) fn user_home() -> Option<PathBuf> {
+    home_dir()
 }
 
 fn omp_root() -> Option<PathBuf> {
@@ -406,7 +416,7 @@ fn arg(value: &str) -> String {
 }
 
 /// 执行写操作并包装成统一结果（命令执行失败不抛错，交由前端展示输出）
-fn run_mutation(args: Vec<String>) -> Result<PluginCommandResult, String> {
+pub(crate) fn run_mutation(args: Vec<String>) -> Result<PluginCommandResult, String> {
     let command = display_command(&args);
     log::info!("omp 插件命令：{command}");
     match run_omp(&args, MUTATE_TIMEOUT) {
@@ -444,7 +454,7 @@ fn run_mutation(args: Vec<String>) -> Result<PluginCommandResult, String> {
             })
         }
         Err(err) => {
-            // 启动失败 / 超时走这里：不进上面的 Ok 分支，日志里会整条命令悄无声息
+            // 启动失败 / 超时走这里；不进上面的 Ok 分支，日志里要留完整原因
             log::warn!("omp 插件命令执行失败：{command} 原因={err}");
             Ok(PluginCommandResult {
                 ok: false,
@@ -474,8 +484,7 @@ fn json_string_list(value: &JsonValue, key: &str) -> Vec<String> {
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| item.as_str())
-                .map(str::to_string)
+                .filter_map(|item| item.as_str().map(str::to_string))
                 .collect()
         })
         .unwrap_or_default()
@@ -512,7 +521,7 @@ fn manifest_skill_relative_path(raw: &str) -> Result<PathBuf, String> {
             "" | "." => continue,
             ".." => return Err(format!("manifest skills 路径禁止包含 ..：{trimmed}")),
             value if value.contains(':') => {
-                return Err(format!("manifest skills 路径禁止包含盘符：{trimmed}"));
+                return Err(format!("manifest skills 路径禁止包含盘符：{trimmed}"))
             }
             value => relative.push(value),
         }
@@ -590,10 +599,13 @@ fn parse_npm_entry(value: &JsonValue) -> PluginNpmEntry {
         ),
         Err(err) => (Vec::new(), err),
     };
+    let (is_linked, managed_by) = plugin_origin(&base);
     PluginNpmEntry {
         name: field(value, "name"),
         version: field(value, "version"),
         path: base,
+        is_linked,
+        managed_by,
         description: field(&manifest, "description"),
         // 字段缺失时按启用处理（omp 只在显式禁用时写 enabled: false）
         enabled: value
@@ -608,6 +620,28 @@ fn parse_npm_entry(value: &JsonValue) -> PluginNpmEntry {
         manifest_skills_declared,
         scan_error,
     }
+}
+
+fn plugin_origin(base: &str) -> (bool, String) {
+    let path = Path::new(base);
+    // Windows 的目录联接（NTFS Junction）在 Rust std 中 file_type().is_symlink() 返回 false，
+    // 而 read_link 同时识别符号链接与目录联接。
+    let linked = fs::read_link(path).is_ok();
+    let managed_by = fs::read_to_string(path.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<JsonValue>(&text).ok())
+        .and_then(|package| {
+            let read = |key: &str| {
+                package
+                    .get(key)
+                    .and_then(|manifest| manifest.get("managedBy"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+            };
+            read("omp").or_else(|| read("pi"))
+        })
+        .unwrap_or_default();
+    (linked, managed_by)
 }
 
 fn parse_marketplace_installed(value: &JsonValue) -> PluginMarketplaceInstalled {
@@ -1256,6 +1290,65 @@ mod tests {
             manifest_skill_relative_path("./skills/nested").unwrap(),
             PathBuf::from("skills").join("nested")
         );
+    }
+
+    #[test]
+    fn npm_entry_marks_managed_origin() {
+        let base = test_dir("managed-origin");
+        fs::write(
+            base.join("package.json"),
+            serde_json::json!({
+                "name": "demo-plugin",
+                "version": "1.0.0",
+                "omp": { "managedBy": "ompDesktop", "skills": [] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let entry = parse_npm_entry(&npm_value(&base, json!([])));
+        assert_eq!(entry.managed_by, "ompDesktop");
+        assert!(!entry.is_linked);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn plugin_origin_falls_back_to_pi_managed_by_and_detects_link() {
+        let root = test_dir("origin-link");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(
+            target.join("package.json"),
+            serde_json::json!({
+                "name": "demo-plugin",
+                "version": "1.0.0",
+                "omp": { "skills": [] },
+                "pi": { "managedBy": "ompDesktop" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let link = root.join("linked-plugin");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd")
+                .raw_arg(format!(
+                    "/D /C mklink /J \"{}\" \"{}\"",
+                    link.display(),
+                    target.display()
+                ))
+                .output()
+                .unwrap();
+            assert!(status.status.success());
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+        }
+        let (is_linked, managed_by) = plugin_origin(&link.to_string_lossy());
+        assert!(is_linked, "目录联接或符号链接必须识别为 is_linked");
+        assert_eq!(managed_by, "ompDesktop");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

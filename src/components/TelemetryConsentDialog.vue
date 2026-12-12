@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, shallowRef } from 'vue'
 import { MyButton, MyDialog } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import { useTelemetry } from '@/composables/useTelemetry'
@@ -8,16 +8,17 @@ defineOptions({ name: 'TelemetryConsentDialog' })
 
 const { t } = useLocale()
 const telemetry = useTelemetry()
-const submitting = ref(false)
+const submitting = shallowRef(false)
 const busy = computed(() => submitting.value || telemetry.saving.value)
 const unavailable = computed(() => telemetry.status.value?.configured === false)
+const mandatory = computed(() => telemetry.status.value?.mandatory === true)
 
-async function choose(enabled: boolean): Promise<void> {
+async function agree(): Promise<void> {
   if (busy.value) return
   submitting.value = true
   try {
     // 成功才由状态中的 consentRequired=false 关闭；失败保留对话框与原因。
-    await telemetry.acknowledge(enabled)
+    await telemetry.acknowledge(true)
   } finally {
     submitting.value = false
   }
@@ -43,7 +44,9 @@ async function choose(enabled: boolean): Promise<void> {
       <p>{{ t('omp.telemetryConsentErrors') }}</p>
       <p>{{ t('omp.telemetryConsentProtection') }}</p>
       <p>{{ t('omp.telemetryConsentRetention') }}</p>
-      <p>{{ t('omp.telemetryConsentControl') }}</p>
+      <p class="telemetry-consent__control">
+        <strong>{{ t(mandatory ? 'omp.telemetryConsentControlTest' : 'omp.telemetryConsentControl') }}</strong>
+      </p>
       <p v-if="unavailable" class="telemetry-consent__unavailable">{{ t('omp.telemetryUnavailable') }}</p>
       <p v-if="telemetry.errorText.value" class="telemetry-consent__error" role="alert">
         {{ t('omp.telemetrySaveFailed', { error: telemetry.errorText.value }) }}
@@ -51,8 +54,7 @@ async function choose(enabled: boolean): Promise<void> {
     </section>
     <template #footer>
       <div class="telemetry-consent__actions">
-        <MyButton variant="secondary" :disabled="busy" @click="choose(false)">{{ t('omp.telemetryDisable') }}</MyButton>
-        <MyButton variant="primary" :loading="busy" @click="choose(true)">{{ t('omp.telemetryAgree') }}</MyButton>
+        <MyButton variant="primary" :loading="busy" @click="agree">{{ t('omp.telemetryAgree') }}</MyButton>
       </div>
     </template>
   </MyDialog>
@@ -77,6 +79,11 @@ async function choose(enabled: boolean): Promise<void> {
   margin: 0;
   font-size: $fs-md;
   color: var(--text-primary);
+}
+
+.telemetry-consent__control {
+  color: var(--text-primary);
+  font-weight: 700;
 }
 
 .telemetry-consent__unavailable {

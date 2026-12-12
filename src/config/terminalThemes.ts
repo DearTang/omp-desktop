@@ -213,8 +213,9 @@ export function withAlpha(color: string, alpha: number): string {
 
 /**
  * 解析最终 xterm 主题：
- * auto → 从应用 CSS 变量取背景/前景（强调色派生光标与选区）；
- * 预设 → 完整调色板；两者都叠加背景不透明度。
+ * 终端容器自身已铺设与输入窗口一致的毛玻璃背景，xterm 自身背景默认保持全透明
+ * （仅保留前景文字、光标、选区与 ANSI 16 色），避免不透明纯色盖死毛玻璃。
+ * 若预设明暗与应用当前明暗相反（如暗色应用选浅色预设），保留半透明底色保可读性。
  */
 export function resolveTerminalTheme(
   themeId: string,
@@ -224,25 +225,24 @@ export function resolveTerminalTheme(
 ): ITheme {
   if (themeId !== 'auto' && PRESET_PALETTES[themeId]) {
     const palette = PRESET_PALETTES[themeId]
-    return { ...palette, background: withAlpha(palette.background, bgOpacity) }
+    const preset = TERMINAL_THEME_PRESETS.find((item) => item.id === themeId)
+    const samePolarity = preset ? preset.dark === isDark : isDark
+    return {
+      ...palette,
+      background: samePolarity ? 'rgba(0, 0, 0, 0)' : withAlpha(palette.background, Math.min(bgOpacity, 0.85)),
+    }
   }
   const read = (name: string, fallback: string) => styles.getPropertyValue(name).trim() || fallback
-  // 背景取会话卡片同款半透明表面（跟随界面实心度与壁纸透出），
-  // 不再用更深的 --bg-base：终端外层已是玻璃卡，再垫一层实底就成了深色双底。
-  const background = read('--surface-translucent', isDark ? 'oklch(0.19 0.014 250 / 0.55)' : 'oklch(0.985 0.012 180 / 0.55)')
+  const surface = read('--glass-bg-float', isDark ? 'oklch(0.17 0.014 250 / 0.55)' : 'oklch(1 0.006 180 / 0.68)')
   const foreground = read('--text-primary', isDark ? '#e0e0e0' : '#242424')
   const accent = read('--accent', isDark ? '#409eff' : '#3375b9')
-  const rgba = resolveRgba(background)
+  const rgba = resolveRgba(surface)
   return {
-    // 滑杆是「相对主题表面」的乘数：100% 时 auto 主题就是会话卡片那张半透明底。
-    // 这里直接复用已解析的通道，不再走一次 canvas 解析。
-    background: rgba
-      ? `rgba(${rgba[0]}, ${rgba[1]}, ${rgba[2]}, ${Number((rgba[3] * bgOpacity).toFixed(3))})`
-      : withAlpha(background, bgOpacity),
+    background: 'rgba(0, 0, 0, 0)',
     foreground: rgbaOf(foreground),
     cursor: rgbaOf(accent),
-    // 光标压在自身背景上，用不透明版避免块状光标里的字符看不清
-    cursorAccent: rgba ? `rgba(${rgba[0]}, ${rgba[1]}, ${rgba[2]}, 1)` : background,
+    // 块状光标内部字符反色取不透明表面色，避免看不清
+    cursorAccent: rgba ? `rgba(${rgba[0]}, ${rgba[1]}, ${rgba[2]}, 1)` : surface,
     selectionBackground: withAlpha(accent, 0.28),
     brightBlack: rgbaOf(read('--text-disabled', '#5c6370')),
   }

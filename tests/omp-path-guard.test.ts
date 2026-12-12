@@ -404,6 +404,26 @@ describe('工具目标路径抽取', () => {
     expect(targetPathsOf('edit', { paths: ['[a.ts#A1B2]', 'b.ts'] })).toEqual(['a.ts', 'b.ts'])
   })
 
+  it('新版 edit 的 `@@:open <path>` 补丁头能抽出单/多文件路径，且忽略转义行', () => {
+    const patch = [
+      '@@:open src/views/workbench/index.vue',
+      '@@:find',
+      '\\@@:open fake/escaped.ts',
+      '  @@:open fake/indented.ts',
+      '@@:rep',
+      'const ok = true',
+      '@@:open src/utils/helper.ts',
+      '@@:find',
+      'old()',
+      '@@:rep',
+      'new()',
+    ].join('\n')
+    expect(targetPathsOf('edit', { input: patch })).toEqual([
+      'src/views/workbench/index.vue',
+      'src/utils/helper.ts',
+    ])
+  })
+
   it('覆盖范围内但抽不出路径 → 空数组（调用方须 fail-closed）', () => {
     expect(targetPathsOf('write', {})).toEqual([])
     expect(targetPathsOf('edit', { input: '看不懂的补丁' })).toEqual([])

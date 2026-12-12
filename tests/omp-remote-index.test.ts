@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest'
 import { buildRemoteIndex, buildSidebarSnapshot } from '@/services/omp/remote-index'
 import type { SessionMeta } from '@/api/omp/types'
 import type { OmpSession } from '@/services/omp/rpc-client'
+import { claimSessionStart, disposeAllSessions, finishSessionStart } from '@/services/omp/session-registry'
 
 /** 只提供 buildRemoteIndex 真正读到的字段（其余由 OmpSession 自己维护） */
 function live(over: {
@@ -68,6 +69,22 @@ describe('会话列表合并', () => {
       [meta({ id: 'sess-1' })],
     )
     expect(tabs.map((tab) => tab.id)).toEqual(['wb-1'])
+  })
+
+  it('resume fork 后同时屏蔽源历史条目并下发源 id', async () => {
+    const session = live({ tabId: 'wb-1', sessionId: 'sess-fork' })
+    claimSessionStart('F:/work/omp', 'sess-source', 'wb-1')
+    finishSessionStart('wb-1', session)
+    try {
+      const tabs = buildRemoteIndex(
+        [session],
+        [meta({ id: 'sess-fork' }), meta({ id: 'sess-source' })],
+      )
+      expect(tabs).toHaveLength(1)
+      expect(tabs[0]).toMatchObject({ id: 'wb-1', sessionId: 'sess-fork', resumeId: 'sess-source' })
+    } finally {
+      disposeAllSessions()
+    }
   })
 
   it('没在跑的历史会话带 stopped 与空 runtime', () => {

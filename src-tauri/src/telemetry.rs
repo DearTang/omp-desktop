@@ -41,6 +41,12 @@ struct State {
     notice_shown: bool,
     #[serde(default)]
     locked: bool,
+    /// 放行的测试包强制开启遥测且不允许关闭；运行时按安装策略赋值，不落盘。
+    #[serde(skip)]
+    mandatory: bool,
+    /// 测试包放行时固定为 `test`，其余构建留空走编译期默认；按安装策略赋值，不落盘。
+    #[serde(skip)]
+    release_channel: String,
     queue: Vec<Value>,
     last_heartbeat_day: String,
     #[serde(default)]
@@ -121,6 +127,7 @@ pub struct TelemetryStatus {
     consent_required: bool,
     configured: bool,
     locked: bool,
+    mandatory: bool,
     installation_id: String,
     pending: usize,
     last_sent_at: i64,
@@ -212,6 +219,8 @@ impl State {
             enabled: true,
             notice_shown: false,
             locked: false,
+            mandatory: false,
+            release_channel: String::new(),
             queue: Vec::new(),
             last_heartbeat_day: String::new(),
             last_version: String::new(),
@@ -231,6 +240,7 @@ impl State {
             consent_required: !self.notice_shown && !self.locked,
             configured: configured(),
             locked: self.locked,
+            mandatory: self.mandatory,
             installation_id: self.installation_id.clone(),
             pending: self.queue.len(),
             last_sent_at: self.last_sent_at,
@@ -259,12 +269,20 @@ impl State {
             "name": name,
             "version": env!("CARGO_PKG_VERSION"),
             "buildId": crate::logging::app_build_id(),
-            "releaseChannel": if cfg!(debug_assertions) { "dev" } else { "stable" },
+            "releaseChannel": self.release_channel(),
             "channel": "desktop",
             "platform": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "properties": properties,
         })
+    }
+
+    fn release_channel(&self) -> &str {
+        match (self.release_channel.as_str(), cfg!(debug_assertions)) {
+            ("", true) => "dev",
+            ("", false) => "stable",
+            (channel, _) => channel,
+        }
     }
 
     fn enqueue_event(&mut self, event: Value) {
@@ -381,9 +399,19 @@ impl State {
     }
 
     fn acknowledge(&mut self, enabled: bool) {
+        // 测试版本已确认后拒绝关闭请求，保持原队列与状态不变。
+        if self.mandatory && self.notice_shown && !enabled {
+            return;
+        }
         let first_notice = !self.notice_shown;
         self.notice_shown = true;
-        self.enabled = enabled && !self.locked;
+        self.enabled = if self.locked {
+            false
+        } else if self.mandatory {
+            true
+        } else {
+            enabled
+        };
         if !self.enabled {
             self.queue.clear();
             self.error_windows.clear();
@@ -571,10 +599,15 @@ async fn flush() {
 }
 
 fn sanitize_flush_error(error: &str) -> String {
-    if let Some(status) = error.strip_prefix("HTTP ").and_then(|value| value.parse::<u16>().ok()) {
+    if let Some(status) = error
+        .strip_prefix("HTTP ")
+        .and_then(|value| value.parse::<u16>().ok())
+    {
         return format!("HTTP {status}");
     }
-    if error.starts_with("partial:") { return "批次中部分事件被拒绝".to_string(); }
+    if error.starts_with("partial:") {
+        return "批次中部分事件被拒绝".to_string();
+    }
     if error.contains("响应") || error.contains("拒绝") || error.contains("不完整") {
         return "上报响应无效".to_string();
     }
@@ -607,10 +640,7 @@ fn settle_flush(state: &mut State, result: Result<(), String>, events: &[Value])
                 .map(|event| error_key(event))
                 .collect::<std::collections::HashSet<String>>();
             state.queue.retain(|event| {
-                if event["eventId"]
-                    .as_str()
-                    .is_some_and(|id| ids.contains(id))
-                {
+                if event["eventId"].as_str().is_some_and(|id| ids.contains(id)) {
                     return false;
                 }
                 !(event["name"] == "app_error" && error_keys.contains(&error_key(event)))
@@ -644,6 +674,34 @@ fn update_after_flush(result: Result<(), String>, events: &[Value]) {
     }
 }
 
+/// 测试包（应用标识以 `.test` 结尾）默认锁定遥测，构建时显式置 1 才放行。
+fn allow_test_build() -> bool {
+    option_env!("OMP_TELEMETRY_ALLOW_TEST").is_some_and(|value| value.trim() == "1")
+}
+
+/// 测试包默认锁定遥测，避免联调数据混入统计；构建放行后强制开启且不允许关闭，
+/// 发布渠道标为 `test`，接收端可据此区分。
+fn apply_installation_policy(state: &mut State, identifier: &str, allow_test: bool) {
+    if !identifier.ends_with(".test") {
+        state.mandatory = false;
+        state.release_channel.clear();
+        return;
+    }
+    if allow_test {
+        // 旧测试包状态里可能留着锁定或关闭标记：放行后恢复开启并禁止关闭，首次说明照常出现。
+        state.locked = false;
+        state.mandatory = true;
+        state.enabled = true;
+        state.release_channel = "test".into();
+    } else {
+        state.enabled = false;
+        state.locked = true;
+        state.mandatory = false;
+        state.release_channel.clear();
+        state.queue.clear();
+    }
+}
+
 /// 在代理初始化后调用；所有失败均不影响应用启动。
 pub fn initialize(app: &AppHandle, crash_count: usize) {
     if !enabled_in_build() {
@@ -660,11 +718,7 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
     }
     let session_id = random_id();
     let mut state = load(session_id.clone());
-    if app.config().identifier.ends_with(".test") {
-        state.enabled = false;
-        state.locked = true;
-        state.queue.clear();
-    }
+    apply_installation_policy(&mut state, &app.config().identifier, allow_test_build());
     state.push("app_start", json!({}));
     if state.last_heartbeat_day != today() {
         state.push("$heartbeat", json!({}));
@@ -730,6 +784,7 @@ pub fn status() -> TelemetryStatus {
             consent_required: false,
             configured: false,
             locked: true,
+            mandatory: false,
             installation_id: String::new(),
             pending: 0,
             last_sent_at: 0,
@@ -745,6 +800,7 @@ pub fn status() -> TelemetryStatus {
             consent_required: enabled_in_build(),
             configured: configured(),
             locked: !enabled_in_build(),
+            mandatory: false,
             installation_id: String::new(),
             pending: 0,
             last_sent_at: 0,
@@ -910,7 +966,11 @@ mod tests {
     fn flush_failure_does_not_persist_raw_transport_errors() {
         let mut state = State::new(random_id());
         state.enqueue("app_start", json!({}));
-        settle_flush(&mut state, Err("proxy http://user:secret@example.com failed".into()), &[]);
+        settle_flush(
+            &mut state,
+            Err("proxy http://user:secret@example.com failed".into()),
+            &[],
+        );
         let persisted = serde_json::to_string(&state).unwrap();
         assert!(!persisted.contains("secret"));
         assert!(!persisted.contains("example.com"));
@@ -949,8 +1009,13 @@ mod tests {
         state.acknowledge(true);
         assert!(!state.status().consent_required);
         assert!(state.enabled);
-        // 未配置接收端时确认只保存选择，不产生待发数据。
-        assert!(state.queue.is_empty());
+        if configured() {
+            // 已配置接收端：同意即记录启动与心跳。
+            assert_eq!(state.queue.len(), 2);
+        } else {
+            // 未配置接收端时确认只保存选择，不产生待发数据。
+            assert!(state.queue.is_empty());
+        }
     }
 
     #[test]
@@ -969,7 +1034,13 @@ mod tests {
 
         state.acknowledge(true);
         if configured() {
-            assert_eq!(state.queue.len(), 1, "设置开关不重复记录启动或崩溃事件");
+            let app_starts = state
+                .queue
+                .iter()
+                .filter(|event| event["name"] == "app_start")
+                .count();
+            // 再次同意只追加心跳，队列里始终只有一条启动事件。
+            assert_eq!(app_starts, 1, "设置开关不重复记录启动或崩溃事件");
         }
     }
 
@@ -996,6 +1067,65 @@ mod tests {
         let loaded = load_from(Some(&path), random_id());
         assert!(!loaded.status().consent_required);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_installation_is_locked_unless_the_build_opts_in() {
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        state.enqueue("app_start", json!({}));
+        apply_installation_policy(&mut state, "com.argustang.ompdesktop.test", false);
+        assert!(state.locked);
+        assert!(!state.mandatory);
+        assert!(!state.enabled);
+        assert!(state.queue.is_empty());
+
+        // 旧测试包留下的锁定或关闭状态：放行后恢复开启、禁止关闭并改用 test 渠道。
+        apply_installation_policy(&mut state, "com.argustang.ompdesktop.test", true);
+        assert!(!state.locked);
+        assert!(state.mandatory);
+        assert!(state.enabled);
+        assert!(state.status().mandatory);
+        assert_eq!(
+            state.event("app_start", json!({}))["releaseChannel"],
+            "test"
+        );
+
+        // release_channel 不得落盘污染正式构建，切回正式标识后也必须复位。
+        let persisted = serde_json::to_string(&state).unwrap();
+        assert!(!persisted.contains("release_channel"));
+        apply_installation_policy(&mut state, "com.argustang.ompdesktop", true);
+        assert!(!state.mandatory);
+        assert_eq!(
+            state.event("app_start", json!({}))["releaseChannel"],
+            if cfg!(debug_assertions) {
+                "dev"
+            } else {
+                "stable"
+            }
+        );
+    }
+
+    #[test]
+    fn mandatory_test_installation_cannot_be_disabled() {
+        let mut state = State::new(random_id());
+        state.enabled = false;
+        apply_installation_policy(&mut state, "com.argustang.ompdesktop.test", true);
+        assert!(state.enabled);
+        assert!(state.mandatory);
+        assert!(state.status().consent_required);
+
+        // 即使首次确认传入 false，测试版也强制开启。
+        state.acknowledge(false);
+        assert!(state.enabled);
+        assert!(!state.status().consent_required);
+
+        // 已确认后再调用关闭：保持开启且不清空待发队列。
+        state.enqueue("app_start", json!({}));
+        let queued = state.queue.len();
+        state.acknowledge(false);
+        assert!(state.enabled);
+        assert_eq!(state.queue.len(), queued);
     }
 
     #[test]
@@ -1112,5 +1242,33 @@ mod tests {
             "code": "UPDATE", "scope": "app_update", "stage": "update"
         }))
         .is_err());
+    }
+
+    /// 需要本地遥测配置与网络；会向接收端真实发送一条 app_start。
+    #[tokio::test]
+    #[ignore = "live: sends one real event to the configured collector"]
+    async fn live_flush_reaches_collector() {
+        assert!(
+            configured(),
+            "遥测未配置：先在 .env.telemetry.local 填好地址与密钥"
+        );
+        let dir = std::env::temp_dir().join(format!("omp-telemetry-live-{}", random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        DIR.set(dir.clone())
+            .expect("telemetry directory already set");
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        state.push("app_start", json!({}));
+        *STATE.lock().unwrap() = Some(state);
+        flush().await;
+        {
+            let guard = STATE.lock().unwrap();
+            let state = guard.as_ref().unwrap();
+            assert!(state.last_error.is_empty(), "{}", state.last_error);
+            assert!(state.queue.is_empty());
+            assert!(state.last_sent_at > 0);
+        }
+        *STATE.lock().unwrap() = None;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

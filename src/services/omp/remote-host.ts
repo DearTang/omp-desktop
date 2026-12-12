@@ -12,6 +12,7 @@
  */
 import { invokeCommand, listenChannel } from '@/api/omp/bridge'
 import { mirrorRemoteSession } from './remote-mirror'
+import { claimSessionStart, finishSessionStart } from './session-registry'
 import { logInfo, logWarn } from '@/services/logger'
 
 /** Rust 侧 CMD_REQUEST_EVENT。 */
@@ -280,27 +281,46 @@ async function handleCmdRequest(frame: CmdRequestFrame): Promise<void> {
       void pushToPhone({ t: 'cmd_response', reqId, ok: false, error: '远程开发会话只能在桌面端发起' })
       return
     }
-    const result = await invokeCommand(cmd, frame.args ?? {})
-    if (key) rememberReceipt(key, { ok: true, result: result ?? null })
-    void pushToPhone({ t: 'cmd_response', reqId, ok: true, result: result ?? null })
-    // 审计：远程 write 命令必须可回溯——「手机点了什么、桌面端执行了什么」
-    // 是手机丢失场景下唯一的追查依据。落 logInfo 而非 logWarn：这是正常
-    // 操作的记录，不是异常。
-    logInfo('remote', '远程命令已执行', { reqId, cmd, level: verdict.level })
-    // 手机/浏览器端起的会话：桌面补一个镜像（同 tabId 旁观，不 spawn）。
-    // 放在成功之后：失败时手机端自己会走重试/提示，桌面不该挂一个没有进程的壳。
-    // view 档（只读房间）本就在上面的白名单被拒，走不到这里。
+    let result: unknown
     if (cmd === 'agent_start') {
       const args = frame.args ?? {}
       const tabId = typeof args.tabId === 'string' ? args.tabId.trim() : ''
       const cwd = typeof args.cwd === 'string' ? args.cwd : ''
-      const resume = typeof args.resume === 'string' ? args.resume : ''
-      if (tabId) {
-        void mirrorRemoteSession({ tabId, cwd, ...(resume ? { resume } : {}) }).catch((error: unknown) => {
-          logWarn('remote', '镜像会话建立失败', { tabId, message: String(error) })
-        })
+      const resume = typeof args.resume === 'string' ? args.resume.trim() : ''
+      const claim = tabId && cwd && resume ? claimSessionStart(cwd, resume, tabId) : null
+      if (claim && !claim.owned) {
+        const session = await claim.ready
+        if (!session) {
+          throw new Error('会话启动失败，请重试')
+        }
+        result = { tabId: session.tabId, resumed: true }
+      } else {
+        let session = null
+        try {
+          result = await invokeCommand(cmd, args)
+        } catch (error) {
+          if (claim?.owned) finishSessionStart(tabId)
+          throw error
+        }
+        if (tabId) {
+          try {
+            session = await mirrorRemoteSession({ tabId, cwd, ...(resume ? { resume } : {}) })
+          } catch (error) {
+            // 进程已启动：桌面镜像失败不能向手机谎报启动失败。
+            logWarn('remote', '镜像会话建立失败', { tabId, message: String(error) })
+          }
+        }
+        if (!session && claim?.owned) {
+          // 进程已启动但桌面镜像失败（含同步上限）：释放占位，不影响手机继续使用。
+          finishSessionStart(tabId)
+        }
       }
+    } else {
+      result = await invokeCommand(cmd, frame.args ?? {})
     }
+    if (key) rememberReceipt(key, { ok: true, result: result ?? null })
+    void pushToPhone({ t: 'cmd_response', reqId, ok: true, result: result ?? null })
+    logInfo('remote', '远程命令已执行', { reqId, cmd, level: verdict.level })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     if (key) rememberReceipt(key, { ok: false, error: message })

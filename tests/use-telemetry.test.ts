@@ -85,6 +85,18 @@ describe('useTelemetry 一次性决策', () => {
     expect(telemetry.status.value?.consentRequired).toBe(false)
   })
 
+  it('测试版本强制开启时拦截关闭请求，不调用后端关闭接口', async () => {
+    get.mockResolvedValueOnce({ ...snapshot, consentRequired: false, mandatory: true })
+    // 动态加载用于隔离单例状态，避免测试间复用模块缓存。
+    const { useTelemetry } = await import('@/composables/useTelemetry')
+    const telemetry = useTelemetry()
+    await telemetry.load()
+    expect(telemetry.status.value?.mandatory).toBe(true)
+    expect(await telemetry.set(false)).toBe(false)
+    expect(set).not.toHaveBeenCalled()
+    expect(telemetry.status.value?.enabled).toBe(true)
+  })
+
   it('远程生产 Web 不调用遥测读取', async () => {
     runtime.tauri = false
     vi.stubEnv('DEV', false)

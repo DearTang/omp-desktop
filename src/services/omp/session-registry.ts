@@ -146,6 +146,75 @@ let preferredTabId: string | null = null
 /** taskId → tabId（响应式：侧栏小点随之联动） */
 const taskSessions = ref<Record<string, string>>({})
 
+/** 恢复同一历史会话的启动声明：桌面与远程共享，键含工作目录。 */
+interface SessionStartClaim {
+  tabId: string
+  sourceId: string
+  session?: OmpSession
+  ready: Promise<OmpSession | undefined>
+  finish: (session?: OmpSession) => void
+}
+
+const sessionStartClaims = new Map<string, SessionStartClaim>()
+
+function isAliveSession(session: OmpSession): boolean {
+  const status = session.state?.status
+  return !session.isDisposed && !status?.exited && typeof status?.exitCode !== 'number'
+}
+
+function sessionStartKey(cwd: string, resumeId: string): string {
+  const normalizePath = (value: string) => value.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  // Windows 路径大小写不敏感；历史会话 id 本身仍按大小写敏感比较。
+  return JSON.stringify([normalizePath(cwd).toLowerCase(), resumeId.trim()])
+}
+
+/**
+ * 认领一次历史会话恢复。同目录、同 resumeId 的第二个调用等待并复用第一个 runtime。
+ * resume 会 fork 出新文件 id，所以运行期继续保留原恢复键，不能只按新 sessionId 查找。
+ */
+export function claimSessionStart(cwd: string, resumeId: string, tabId: string): {
+  tabId: string
+  owned: boolean
+  ready: Promise<OmpSession | undefined>
+} {
+  const key = sessionStartKey(cwd, resumeId)
+  const existing = sessionStartClaims.get(key)
+  if (existing) {
+    if (existing.session && !isAliveSession(existing.session)) {
+      sessionStartClaims.delete(key)
+    } else {
+      // 尚未 finish 的占位没有可用 runtime，等待者必须等 ready，不能把空壳当复用结果。
+      return { tabId: existing.tabId, owned: false, ready: existing.ready }
+    }
+  }
+  // ES2022 没有 Promise.withResolvers；保留 executor 以兼容现有构建目标。
+  let finish!: (session?: OmpSession) => void
+  const ready = new Promise<OmpSession | undefined>((resolve) => { finish = resolve })
+  const claim: SessionStartClaim = { tabId, sourceId: resumeId.trim(), ready, finish }
+  sessionStartClaims.set(key, claim)
+  return { tabId, owned: true, ready }
+}
+
+/** 登记已启动的 runtime；失败或会话已失效时释放占位，唤醒等待者并允许重试。 */
+export function finishSessionStart(tabId: string, session?: OmpSession): void {
+  if (!tabId) return
+  const alive = session && isAliveSession(session) ? session : undefined
+  for (const [key, claim] of sessionStartClaims) {
+    if (claim.tabId !== tabId) continue
+    claim.session = alive
+    claim.finish(alive)
+    if (!alive) sessionStartClaims.delete(key)
+  }
+}
+
+/** 当前 runtime 由哪个历史文件恢复而来；resume fork 后手机仍靠旧 id 对齐。 */
+export function sessionStartSourceOf(session: OmpSession): string {
+  for (const claim of sessionStartClaims.values()) {
+    if (claim.session === session) return claim.sourceId
+  }
+  return ''
+}
+
 /**
  * 桌面端下发的侧栏运行态（远程端专用回落源）：sessionId → TaskRunState。
  *
@@ -279,6 +348,10 @@ function pruneSnapshots(): void {
 
 function moveToSnapshot(session: OmpSession): void {
   const tabId = session.tabId
+  // 只有 runtime 真正释放才撤销恢复声明；关标签不在这里处理。
+  if (!isAliveSession(session)) {
+    finishSessionStart(tabId)
+  }
   if (liveSessions.get(tabId) === session) liveSessions.delete(tabId)
   sessionSnapshots.delete(tabId)
   snapshotChars.set(session, transcriptTextChars(session.state))
@@ -400,6 +473,7 @@ export function removeSession(tabId: string): void {
     detachRuntimeRelease(session)
     snapshotChars.delete(session)
   }
+  finishSessionStart(tabId)
   liveSessions.delete(tabId)
   sessionSnapshots.delete(tabId)
   if (preferredTabId === tabId) preferredTabId = null
@@ -510,6 +584,10 @@ export function refreshAllSessionModels(): Promise<void> {
 
 export function disposeAllSessions(): void {
   const all = [...liveSessions.values(), ...sessionSnapshots.values()]
+  for (const session of all) finishSessionStart(session.tabId)
+  // 未进入注册表的失败占位也要收尾，否则等待者会永久悬挂。
+  for (const claim of sessionStartClaims.values()) claim.finish(undefined)
+  sessionStartClaims.clear()
   // 先摘掉回调，避免 dispose 触发的 runtime-release 重新把对象塞回 snapshot。
   for (const session of all) detachRuntimeRelease(session)
   for (const session of all) session.dispose()

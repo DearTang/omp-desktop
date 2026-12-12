@@ -18,7 +18,7 @@ import { listSessions, remotePublishIndex, remoteSnapshot } from '@/api/omp/comm
 import type { RemoteTab, SessionMeta, SidebarSnapshot } from '@/api/omp/types'
 import { i18n } from '@/languages'
 import { isTauriRuntime } from '@/api/omp/bridge'
-import { allSessions, isSessionBusy, visibleRunState } from './session-registry'
+import { allSessions, isSessionBusy, sessionStartSourceOf, visibleRunState } from './session-registry'
 import type { OmpSession } from './rpc-client'
 import { setRemoteEnabled } from './remote-flag'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
@@ -87,6 +87,7 @@ function liveTab(session: OmpSession, tags: string[] = [], pinned = false): Remo
     id: session.tabId,
     sessionId: rowId,
     runtime: session.tabId,
+    resumeId: sessionStartSourceOf(session) || undefined,
     title: titleOf(session),
     cwd: session.cwd,
     status: statusOf(session),
@@ -149,6 +150,7 @@ export function buildRemoteIndex(
     const tab = liveTab(session, tagsOf(session.cwd), isPinned(rowId))
     if (isHidden(tab.sessionId, tab.cwd)) continue
     liveIds.add(tab.sessionId)
+    if (tab.resumeId) liveIds.add(tab.resumeId)
     tabs.push(tab)
   }
   for (const meta of history) {
@@ -215,6 +217,7 @@ function sameIndex(a: RemoteTab[], b: RemoteTab[]): boolean {
     return (
       item.id === other.id &&
       item.sessionId === other.sessionId &&
+      (item.resumeId ?? '') === (other.resumeId ?? '') &&
       item.runtime === other.runtime &&
       item.title === other.title &&
       item.cwd === other.cwd &&

@@ -413,6 +413,7 @@ interface Harness {
   locked: string[]
   errors: string[]
   ready: string[]
+  received: Array<{ tab: string; payload: string }>
   socket: () => FakeSocket
   /** 请求帧要直接调 transport 的方法（不经 store），这里给出实例 */
   transport: RemoteTransport
@@ -423,6 +424,7 @@ function harness(): Harness {
   const locked: string[] = []
   const errors: string[] = []
   const ready: string[] = []
+  const received: Array<{ tab: string; payload: string }> = []
   const link: LinkInfo = { room: 'r1', key: 'k1', access: 'view' }
   const transport = new RemoteTransport(link, {
     onState: (state, detail) => {
@@ -434,7 +436,7 @@ function harness(): Harness {
     onLocked: (message) => locked.push(message),
     onReady: (_info, tabs) => ready.push(JSON.stringify(tabs)),
     onIndex: () => {},
-    onData: () => {},
+    onData: (tab, payload) => received.push({ tab, payload }),
     onClosed: () => {},
   })
   transport.connect()
@@ -443,6 +445,7 @@ function harness(): Harness {
     locked,
     errors,
     ready,
+    received,
     socket: () => FakeSocket.made[FakeSocket.made.length - 1]!,
     transport,
   }
@@ -492,7 +495,7 @@ describe('远程会话加密', () => {
     await expect(decryptRemoteFrame(encrypted.payload!, secret)).resolves.toBe(plain)
   })
 
-  it('密文校验失败与重放都进入终态', async () => {
+  it('密文校验失败进入终态', async () => {
     vi.useFakeTimers()
     withFakeSocket()
     withLocation('https://remote.example.com/r/r1#k1')
@@ -507,16 +510,37 @@ describe('远程会话加密', () => {
     expect(h.states).not.toContain('reconnecting')
   })
 
-  it('重复计数器帧被拒绝，不进入解密', async () => {
+  it('重复与乱序帧被静默丢弃，不断开连接', async () => {
+    vi.useFakeTimers()
+    withFakeSocket()
+    withLocation('https://remote.example.com/r/r1#k1')
+    const h = harness()
+    const secret = await completeEncryptedHandshake(h)
+    const older = await encryptRemoteFrame('{"type":"older"}', secret)
+    const newer = await encryptRemoteFrame('{"type":"newer"}', secret)
+    h.socket().emit({ t: 'data', tab: 't1', payload: newer })
+    h.socket().emit({ t: 'data', tab: 't1', payload: older })
+    h.socket().emit({ t: 'data', tab: 't1', payload: newer })
+    await vi.waitFor(() => expect(h.received).toEqual([{ tab: 't1', payload: '{"type":"newer"}' }]))
+
+    expect(h.errors).toEqual([])
+    expect(h.states).toContain('ready')
+    expect(h.states).not.toContain('reconnecting')
+  })
+
+  it('未认证的大计数器伪造密文在验签前不得推进游标', async () => {
     vi.useFakeTimers()
     withFakeSocket()
     withLocation('https://remote.example.com/r/r1#k1')
     const h = harness()
     await completeEncryptedHandshake(h)
-    const payload = await encryptRemoteFrame('{"type":"prompt"}', 'AAAAAAAAAAAAAAAAAAAAAA')
-    h.socket().emit({ t: 'data', tab: 't1', payload })
-    h.socket().emit({ t: 'data', tab: 't1', payload })
-    expect(h.errors.join('')).toContain('重复或乱序')
+    const forged = await encryptRemoteFrame('{"type":"forged"}', 'AAAAAAAAAAAAAAAAAAAAAA')
+    h.socket().emit({ t: 'data', tab: 't1', payload: forged })
+    // 同步入队阶段与验签失败后，未认证帧都不得推进防重放计数器。
+    const internal = h.transport as unknown as { lastFrameCounter: bigint }
+    expect(internal.lastFrameCounter).toBe(0n)
+    await vi.waitFor(() => expect(h.errors.join('')).toContain('密文校验失败'))
+    expect(internal.lastFrameCounter).toBe(0n)
   })
 })
 

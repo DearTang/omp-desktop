@@ -96,8 +96,10 @@ onBeforeUnmount(() => {
 
 <style scoped lang="scss">
 .terminal-preview {
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--glass-border);
   border-radius: $radius-md;
+  background: var(--glass-bg-float);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   overflow: hidden;
 }
 

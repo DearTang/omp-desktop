@@ -49,31 +49,39 @@ WorkflowPanel 点「运行」
 
 ## 版本与升级
 
-- 插件：`@quintinshaw/pi-dynamic-workflows@3.15.3`，装在 `~/.omp/plugins/node_modules/`。
-- omp 下限：19.x（兼容分支按 19.2.1 实测）。
-- 兼容分支与升级步骤：`pi-dynamic-workflows-omp/PATCHES.md`（仓库外的本地目录）。
-  上游升级后需要重放三处入口补丁：`/workflows exec`、`markHostRun`、task-panel 的
-  宿主运行提前返回。
-- 内置技能 `omp_dt_dynamic_workflows` 随桌面端安装（见下），描述与内容以桌面端版本为准。
+- 插件：`@quintinshaw/pi-dynamic-workflows@3.16.0`，是 ompDesktop 的**受管执行后端**，
+  不再是用户自行升级的 npm 插件。
+- 随包资源：`src-tauri/resources/plugins/pi-dynamic-workflows/`。构建时嵌入二进制，
+  不依赖安装后的资源路径；包含 `dist/`、`extensions/`、`skills/`、运行时依赖
+  `typebox`、`acorn` 与许可证，不包含 `node_modules` 开发依赖或源码。
+- 安装位置：`~/.omp/plugins/managed/omp-dynamic-workflows/<version>/`。
+  应用启动时校验、写暂存目录并原子切换，再通过 `omp plugin link` 注册。
+  omp 19.5 在会话启动时自动发现已注册插件的扩展与技能，桌面端不重复追加
+  `--extension`，也不修改会话工具白名单。
+- 升级只随应用版本发生；插件管理页显示「应用内置」，不进入 npm 更新清单。
+  卸载后下次启动会重新安装；**工作流定义、运行记录与产物始终保留**。
+- 旧插件链接或 npm 安装先移到 `managed/omp-dynamic-workflows/backups/`，不自动删除。
+- omp 下限：19.x。兼容分支按 19.5.1 验证；omp 不可用或版本过低时保留旧插件并记日志，
+  不阻断应用启动。
+- 上游升级仍需重放三处桌面补丁：`/workflows exec`、`markHostRun`、task-panel 的
+  宿主运行提前返回。流程见仓库外 `pi-dynamic-workflows-omp/PATCHES.md`。
 
 ## 内置技能
 
-- 所有桌面端内置技能以 `omp_dt_` 开头，启动时写入 `~/.omp/agent/skills/<name>/SKILL.md`，
-  已存在不覆盖；删除后下次启动会重新安装。
-- 当前有 `omp_dt_git_read_discipline`、`omp_dt_dynamic_workflows`、`omp_dt_untrusted_files`
-  （下载/解压物的隔离与执行边界）。
-- 设置 → 技能页有「内置」徽章与覆盖/重装说明。
-- 旧名 `git-read-discipline` 在正文未被用户修改时自动迁移删除；改过的保留。
+- 插件技能 `workflow-authoring`、`workflow-patterns` 由受管插件提供。
+- 桌面端技能 `omp_dt_dynamic_workflows` 随应用安装，已存在不覆盖；用户改过后不会被静默重置。
+- 设置 → 技能页有「内置」徽章与覆盖说明。
 
 ## 排障
 
 | 现象 | 原因与处置 |
 |---|---|
 | `Refused: script must live under …` | 脚本不在 pending 目录，或会话 cwd 与写入时工作区不一致 |
-| 运行列表为空 | 插件未装（`/workflows` 不可用），或记录未落盘（等 1~2 秒） |
+| 运行列表为空 | 受管插件未注册（查看启动日志的「受管动态工作流插件」），或记录未落盘（等 1~2 秒） |
 | 点运行后列表没有新运行 | 首次补拉失败；面板每 2 秒轮询，插件未装时不会出现 |
 | 产物没出现 | 运行未到 `completed`，或定义里没有 `artifact` 步骤 |
 | 产物写去了别的项目 | 旧版本按当前工作区导出；现版本写运行所属项目目录 |
+| 插件升级退出码 1 | 用户手动执行了 `omp plugin upgrade`；受管插件应随应用升级，不走 npm 升级命令 |
 
 ## 已知限制
 
@@ -81,4 +89,4 @@ WorkflowPanel 点「运行」
   编辑器不可见，桌面端只显示摘要列表。
 - 脚本无文件系统、无 `Date.now()` / `Math.random()`；单层 `parallel` 扇出上限 16。
 - 运行状态只有轮询，没有事件推送；面板关闭后重新打开会补读最新摘要。
-- 内置技能正文改版后不会自动覆盖已装副本（`shortcut`：需要时改为内容哈希比对）。
+- 受管插件版本由应用决定，用户不能脱离应用单独升级。

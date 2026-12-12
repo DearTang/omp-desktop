@@ -13,6 +13,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { i18n } from '@/languages'
+import { resolveTerminalTheme } from '@/config/terminalThemes'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import TerminalDock from '@/views/workbench/components/TerminalDock.vue'
 
@@ -139,5 +140,41 @@ describe('底部终端面板 · tab 栏', () => {
 
     expect(wrapper.findAll('.dock-tab-label').map((label) => label.text())).toEqual(['other', 'app 1', 'app 2'])
     wrapper.unmount()
+  })
+
+  it('头部运行中徽标按当前归属统计，不被其他归属的后台终端点亮', async () => {
+    const store = useOmpTerminalStore()
+    const otherTab = store.addTab('task-other', 'F:/other')
+    store.markRunning(otherTab, 'F:/other', 'task-other')
+    const ownTab = store.addTab(OWNER, 'F:/proj')
+    const wrapper = mountDock()
+    await flushPromises()
+
+    // 只有别处在跑：当前归属头部不应显示「运行中」
+    expect(wrapper.find('.dock-running').exists()).toBe(false)
+
+    // 当前归属跑起来才显示
+    store.markRunning(ownTab, 'F:/proj', OWNER)
+    await flushPromises()
+    expect(wrapper.find('.dock-running').exists()).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('终端毛玻璃背景主题解析', () => {
+  const emptyStyles = { getPropertyValue: () => '' } as unknown as CSSStyleDeclaration
+
+  it('auto 与同明暗预设返回全透明背景，由外层容器呈现毛玻璃效果', () => {
+    expect(resolveTerminalTheme('auto', true, emptyStyles).background).toBe('rgba(0, 0, 0, 0)')
+    expect(resolveTerminalTheme('auto', false, emptyStyles).background).toBe('rgba(0, 0, 0, 0)')
+    expect(resolveTerminalTheme('solarized-dark', true, emptyStyles).background).toBe('rgba(0, 0, 0, 0)')
+    expect(resolveTerminalTheme('light', false, emptyStyles).background).toBe('rgba(0, 0, 0, 0)')
+  })
+
+  it('跨明暗预设保留半透明底色以保证文字可读性', () => {
+    const lightInDark = resolveTerminalTheme('light', true, emptyStyles, 1)
+    expect(lightInDark.background).toBe('rgba(255, 255, 255, 0.85)')
+    const darkInLight = resolveTerminalTheme('solarized-dark', false, emptyStyles, 1)
+    expect(darkInLight.background).toBe('rgba(0, 43, 54, 0.85)')
   })
 })

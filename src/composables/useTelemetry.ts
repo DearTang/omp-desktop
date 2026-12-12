@@ -16,7 +16,11 @@ function messageOf(error: unknown): string {
 
 /** 旧状态没有 consentRequired 时仍须说明；默认开启只是开关的初始值。 */
 function normalize(snapshot: TelemetryStatus): TelemetryStatus {
-  return { ...snapshot, consentRequired: snapshot.consentRequired !== false }
+  return {
+    ...snapshot,
+    consentRequired: snapshot.consentRequired !== false,
+    mandatory: snapshot.mandatory === true,
+  }
 }
 
 async function load(): Promise<void> {
@@ -57,6 +61,7 @@ async function persist(enabled: boolean, acknowledge: boolean): Promise<boolean>
 }
 
 function set(enabled: boolean | string | number): Promise<boolean> {
+  if (status.value?.mandatory && !Boolean(enabled)) return Promise.resolve(false)
   return persist(Boolean(enabled), false)
 }
 

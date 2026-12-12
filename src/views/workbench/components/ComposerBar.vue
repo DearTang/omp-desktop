@@ -1976,19 +1976,24 @@ defineExpose({
 
 <template>
   <div ref="root" class="composer-bar" :aria-busy="!sessionReady">
+    <!-- 本次会话变更胶囊：固定锚在输入卡正上方居中，不占输入卡内部高度，不随消息流滚动。 -->
+    <div
+      v-if="sessionChanges && sessionChanges.changes.changes.length"
+      class="composer-changes-anchor"
+    >
+      <SessionChangesPill
+        :changes="sessionChanges"
+        :workspace="remoteScope?.workspace ?? session?.cwd"
+        @open-all="emit('open-session-changes')"
+        @open-file="(root, path) => emit('open-session-change', root, path)"
+      />
+    </div>
+
     <!-- 快捷提示词条：宿主以 prompts 插槽传入，收进输入卡顶部（embed 形态去自带内边距）。
          下边框与控件行上方那条同款：把「选提示词 / 写内容 / 调参数」分开。 -->
     <div v-if="$slots.prompts" class="composer-prompts">
       <slot name="prompts" />
     </div>
-
-    <SessionChangesPill
-      v-if="sessionChanges && sessionChanges.changes.changes.length"
-      :changes="sessionChanges"
-      :workspace="remoteScope?.workspace ?? session?.cwd"
-      @open-all="emit('open-session-changes')"
-      @open-file="(root, path) => emit('open-session-change', root, path)"
-    />
 
     <!-- 目标模式（goal）：常驻挂载（内部仅在已有目标时渲染芯片）；
          无目标时点下方控件行的目标按钮即可新建。 -->
@@ -2494,6 +2499,19 @@ defineExpose({
  * 输入区不再套第二层玻璃槽：整张卡就是输入面的框（用户 2026-11-26 按参考图改版）。
  * textarea 自身的边框 / 底色 / 聚焦描边由 ComposerTextarea 的共享规则清掉；
  * 本 div 只保留拖拽落点语义（data-text-drop），无视觉样式。 */
+
+/* 本次会话变更胶囊锚点：贴在输入卡正上方居中，外层不拦截两侧消息流点击。 */
+.composer-changes-anchor {
+  position: absolute;
+  bottom: calc(100% + $space-2);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1;
+  display: flex;
+  justify-content: center;
+  max-width: 100%;
+  pointer-events: none;
+}
 
 /* 提示词条行：下边框与控件行上方那条同款，把「选提示词 / 写内容 / 调参数」
    三层分开（用户 2026-11-26 报「项目提示词按钮下面缺横线」）。 */

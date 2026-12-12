@@ -441,8 +441,16 @@ fn registrable_parent(host: &str) -> Option<String> {
     let suffix = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
     // 公共后缀下的站点不能按最后两段放行，否则同后缀的任何页面都算登录域。
     const SHARED_SUFFIXES: &[&str] = &[
-        "co.uk", "org.uk", "ac.uk", "com.cn", "net.cn", "org.cn", "github.io",
-        "pages.dev", "vercel.app", "workers.dev",
+        "co.uk",
+        "org.uk",
+        "ac.uk",
+        "com.cn",
+        "net.cn",
+        "org.cn",
+        "github.io",
+        "pages.dev",
+        "vercel.app",
+        "workers.dev",
     ];
     (!SHARED_SUFFIXES.contains(&suffix.as_str())).then_some(suffix)
 }
@@ -737,7 +745,11 @@ fn open_and_watch(
 
     // 捕获标记必须带本窗口的一次性 nonce：登录窗口会导航到任意页面（含用户点开的
     // 第三方链接），没有 nonce 时该页可伪造 token 写入 account-tokens.json。
-    let capture_nonce = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
+    let capture_nonce = format!(
+        "{:016x}{:016x}",
+        rand::random::<u64>(),
+        rand::random::<u64>()
+    );
     let allowed_hosts = capture_allowed_hosts(&login_url);
     let probe = probe_script(&profile, &capture_nonce, &allowed_hosts);
     // Cookie 罐按 URL 查询（WebView2 需要完整 URL），且**登录常被重定向到另一个
@@ -1434,15 +1446,27 @@ mod tests {
         let github =
             capture_allowed_hosts(&tauri::Url::parse("https://foo.github.io/login").unwrap());
         assert!(host_allowed("foo.github.io", &github));
-        assert!(!host_allowed("bar.github.io", &github), "公共后缀不能按父域放行");
+        assert!(
+            !host_allowed("bar.github.io", &github),
+            "公共后缀不能按父域放行"
+        );
     }
 
     #[test]
     fn title_payload_rejects_missing_or_wrong_nonce() {
-        assert_eq!(title_payload("ZTOKEN::abc::payload", TITLE_PREFIX, "abc"), Some("payload"));
+        assert_eq!(
+            title_payload("ZTOKEN::abc::payload", TITLE_PREFIX, "abc"),
+            Some("payload")
+        );
         assert_eq!(title_payload("ZTOKEN::payload", TITLE_PREFIX, "abc"), None);
-        assert_eq!(title_payload("ZTOKEN::wrong::payload", TITLE_PREFIX, "abc"), None);
-        assert_eq!(title_payload("ZDIAG::abc::keys", DIAG_PREFIX, "abc"), Some("keys"));
+        assert_eq!(
+            title_payload("ZTOKEN::wrong::payload", TITLE_PREFIX, "abc"),
+            None
+        );
+        assert_eq!(
+            title_payload("ZDIAG::abc::keys", DIAG_PREFIX, "abc"),
+            Some("keys")
+        );
     }
 
     #[test]

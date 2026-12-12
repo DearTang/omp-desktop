@@ -324,7 +324,7 @@ pub fn recover_interrupted_migration(app: &tauri::AppHandle) {
 }
 
 /// 复制目录（Windows 走 robocopy；其他平台递归复制）。
-fn copy_tree(src: &Path, target: &Path) -> Result<(), String> {
+pub(crate) fn copy_tree(src: &Path, target: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         // /XJ 排除联接点：不跟随、也不复制链接本身（避免把外部目录搬进来）
@@ -350,8 +350,8 @@ fn copy_tree(src: &Path, target: &Path) -> Result<(), String> {
         if code < 0 || code >= 8 {
             // 输出是 GBK 编码，转成 UTF-8 只会得到乱码：只给退出码与可检查的方向
             return Err(format!(
-                "复制失败（robocopy 退出码 {code}）：请检查目标磁盘空间、目录权限，以及是否有程序正在占用配置目录"
-            ));
+            "复制失败（robocopy 退出码 {code}）：请检查目标磁盘空间、目录权限，以及是否有程序正在占用配置目录"
+        ));
         }
         return Ok(());
     }

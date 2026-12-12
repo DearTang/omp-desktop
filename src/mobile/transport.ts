@@ -16,6 +16,8 @@ export interface RemoteTab {
   id: string
   /** 会话文件 id（omp session id）；旧版桌面端缺失 = 未知 */
   sessionId?: string
+  /** 恢复该 runtime 的源会话文件 id；resume fork 后用于迁移手机上的历史条目 */
+  resumeId?: string
   /** 运行中会话的管道标识；空串/缺失 = 该会话当前没在跑 */
   runtime?: string
   title: string
@@ -520,17 +522,16 @@ export class RemoteTransport {
           this.handlers.onState('error', '会话密文格式错误，请重新生成二维码')
           return
         }
-        if (counter <= this.lastFrameCounter) {
-          this.terminal = true
-          this.handlers.onState('error', '检测到重复或乱序会话帧，请重新连接')
-          return
-        }
-        this.lastFrameCounter = counter
         const secret = this.contentSecret
         const socket = this.socket
         this.readQueue = this.readQueue.then(async () => {
+          if (socket !== this.socket || this.wrapState !== 'ready') return
+          // 只接受严格递增的帧；须先经 AEAD 验签再推进游标，防止伪造密文污染计数器。
+          if (counter <= this.lastFrameCounter) return
           const plain = await decryptRemoteFrame(frame.payload, secret)
           if (socket !== this.socket || this.wrapState !== 'ready') return
+          if (counter <= this.lastFrameCounter) return
+          this.lastFrameCounter = counter
           this.handlers.onData(frame.tab, plain)
         }).catch(() => {
           this.terminal = true

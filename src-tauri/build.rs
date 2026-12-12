@@ -1,5 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+// 遥测配置解析与 lib 测试共用同一份源码：cargo 默认不运行 build.rs 的单元测试。
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/build_env.rs"));
 
 fn build_id(
     version: &str,
@@ -21,25 +24,121 @@ fn build_id(
         })
 }
 
+fn generate_managed_workflow_assets() {
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/plugins/pi-dynamic-workflows");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
+    let mut files = Vec::new();
+    collect_files(&root, &root, &mut files);
+    files.sort();
+    if files.is_empty() {
+        panic!(
+            "managed workflow plugin resources are empty: {}",
+            root.display()
+        );
+    }
+    let mut source = String::from(
+        "struct ManagedAsset { path: &'static str, content: &'static [u8] }\n\
+         static MANAGED_WORKFLOW_PLUGIN_ASSETS: &[ManagedAsset] = &[\n",
+    );
+    for file in files {
+        let relative = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = std::fs::read(&file).unwrap_or_else(|error| {
+            panic!(
+                "failed to read managed workflow asset {}: {error}",
+                file.display()
+            )
+        });
+        println!("cargo:rerun-if-changed={}", file.display());
+        source.push_str(&format!(
+            "    ManagedAsset {{ path: {relative:?}, content: &{:?} }},\n",
+            bytes
+        ));
+    }
+    source.push_str("];\n");
+    std::fs::write(out_dir.join("managed_workflow_plugin_assets.rs"), source)
+        .expect("failed to write embedded managed workflow assets");
+}
+
+fn collect_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|error| {
+        panic!(
+            "failed to read managed workflow resource directory {}: {error}",
+            dir.display()
+        )
+    }) {
+        let path = entry
+            .expect("failed to read managed workflow resource entry")
+            .path();
+        if path
+            .file_name()
+            .is_some_and(|name| name == ".bin" || name == ".package-lock.json")
+        {
+            continue;
+        }
+        let metadata =
+            std::fs::symlink_metadata(&path).expect("failed to inspect managed workflow asset");
+        if metadata.file_type().is_symlink() {
+            panic!(
+                "managed workflow resources must not contain symlinks: {}",
+                path.display()
+            );
+        }
+        if metadata.is_dir() {
+            collect_files(root, &path, files);
+        } else if metadata.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if relative == "package-lock.json" || relative.ends_with(".map") {
+                continue;
+            }
+            files.push(path);
+        }
+    }
+}
+
 fn main() {
     tauri_build::build();
+    generate_managed_workflow_assets();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=BUILD_ID");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
-    println!("cargo:rerun-if-env-changed=OMP_TELEMETRY_ENDPOINT");
-    println!("cargo:rerun-if-env-changed=OMP_TELEMETRY_KEY");
-    if let Some(path) = std::env::var_os("OMP_TELEMETRY_CA_PATH").filter(|value| !value.is_empty())
-    {
-        println!("cargo:rerun-if-changed={}", PathBuf::from(path).display());
+    for key in TELEMETRY_KEYS {
+        println!("cargo:rerun-if-env-changed={key}");
     }
-    println!("cargo:rerun-if-env-changed=OMP_TELEMETRY_CA_PATH");
-    println!("cargo:rerun-if-env-changed=OMP_TELEMETRY_SPKI_SHA256");
     println!("cargo:rerun-if-changed=../dist/version.json");
 
+    let local_file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(TELEMETRY_LOCAL_FILE);
+    // 无论文件初始是否存在都注册监控：之后新建本地文件才能触发重跑 build.rs。
+    println!("cargo:rerun-if-changed={}", local_file.display());
+    let local = match std::fs::read_to_string(&local_file) {
+        Ok(text) => parse_env_file(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("failed to read {}: {error}", local_file.display()),
+    };
+    let settings = telemetry_settings(&local);
+    let ca_path = settings
+        .iter()
+        .find(|(key, _)| *key == "OMP_TELEMETRY_CA_PATH")
+        .map(|(_, value)| PathBuf::from(value));
+    if let Some(path) = &ca_path {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    for (key, value) in &settings {
+        println!("cargo:rustc-env={key}={value}");
+    }
+
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
-    let ca_path = std::env::var_os("OMP_TELEMETRY_CA_PATH")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
     let ca_pem = match ca_path {
         Some(path) => std::fs::read(&path).unwrap_or_else(|error| {
             panic!(

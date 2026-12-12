@@ -3,9 +3,9 @@
 //! relay 只看见 RSA 公钥与密文，不参与内容解密。私钥只落桌面凭据目录。
 
 use base64::Engine as _;
-use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
 #[cfg(test)]
 use rsa::pkcs8::DecodePublicKey;
+use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
 #[cfg(test)]
 use rsa::PublicKey;
 use rsa::{Oaep, RsaPrivateKey};

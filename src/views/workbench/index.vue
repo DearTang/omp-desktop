@@ -166,10 +166,12 @@ const { dragOver, onHtmlDragOver, onHtmlDrop } = useWorkbenchDrop({
 const terminalOwnerKey = computed(() =>
   activeTask.value ? activeTask.value.taskId : `welcome:${currentProjectPath.value || 'default'}`,
 )
-/** 当前归属名下正在运行的终端数（任务面板「我的终端」行用） */
+/** 当前归属名下正在运行的终端数（顶栏运行态与任务面板「我的终端」行共用） */
 const myTerminalRunning = computed(() => terminalStore.runningCountOfOwner(terminalOwnerKey.value))
 /** 当前归属名下的终端总数（含已退出的） */
 const myTerminalTotal = computed(() => terminalStore.tabsOfOwner(terminalOwnerKey.value).length)
+/** 底部终端面板仅在当前归属存在标签且面板展开时展示，切到无终端的项目/会话不露空壳 */
+const terminalDockVisible = computed(() => terminalStore.open && !currentProjectRemote.value && myTerminalTotal.value > 0)
 
 /** 顶部项目行：斜杠命令面板的高度天花板，避免顶部一截被它压住 */
 const projectBarEl = ref<HTMLElement | null>(null)
@@ -718,23 +720,23 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
         </button>
       </MyTooltip>
 
-      <!-- 底部终端面板开关：按钮常驻（它的职责是开关面板），PTY 活着时叠一个运行态点 -->
+      <!-- 底部终端面板开关：按当前会话/项目归属显示运行态，不被别处隐藏终端点亮 -->
       <MyTooltip
-        :content="currentProjectRemote ? t('omp.remoteDev.terminalLocalOnly') : terminalStore.runningCount > 0 ? t('omp.terminalRunning') : t('omp.terminal')"
+        :content="currentProjectRemote ? t('omp.remoteDev.terminalLocalOnly') : myTerminalRunning > 0 ? t('omp.terminalRunning') : t('omp.terminal')"
         placement="bottom"
       >
         <button
           type="button"
           class="project-tool-btn"
-          :class="{ active: terminalStore.open, 'is-running': terminalStore.runningCount > 0 }"
+          :class="{ active: terminalDockVisible, 'is-running': myTerminalRunning > 0 }"
           :disabled="currentProjectRemote"
-          :title="currentProjectRemote ? t('omp.remoteDev.terminalLocalOnly') : terminalStore.runningCount > 0 ? t('omp.terminalRunning') : t('omp.terminal')"
-          :aria-label="currentProjectRemote ? t('omp.remoteDev.terminalLocalOnly') : terminalStore.runningCount > 0 ? t('omp.terminalRunning') : t('omp.terminal')"
+          :title="currentProjectRemote ? t('omp.remoteDev.terminalLocalOnly') : myTerminalRunning > 0 ? t('omp.terminalRunning') : t('omp.terminal')"
+          :aria-label="currentProjectRemote ? t('omp.remoteDev.terminalLocalOnly') : myTerminalRunning > 0 ? t('omp.terminalRunning') : t('omp.terminal')"
           @click="toggleTerminal"
         >
           <MyIcon name="Terminal" />
           <span
-            v-if="terminalStore.runningCount > 0"
+            v-if="myTerminalRunning > 0"
             class="project-tool-dot"
             data-motion="decorative"
             aria-hidden="true"
@@ -1365,9 +1367,17 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
     </div>
 
     <!-- 底部内嵌终端：常挂（v-show 开关）。关面板只收起，非活动 tab 的 PTY 与
-         xterm 滚动缓冲全部保留，重开原样恢复多终端。cwd 是「+」新建时的默认目录，
-         已开的 tab 目录定格在自己的记录里。 -->
-    <TerminalDock v-show="terminalStore.open && !currentProjectRemote" :cwd="currentProjectPath" :owner-key="terminalOwnerKey" />
+         xterm 滚动缓冲全部保留，重开原样恢复多终端。宽度随上方主/副窗口状态同步对齐。 -->
+    <TerminalDock
+      v-show="terminalDockVisible"
+      class="workbench-terminal-dock"
+      :class="{
+        'is-session': Boolean(activeTask && activeSession),
+        'side-open': sideWindowOpen,
+      }"
+      :cwd="currentProjectPath"
+      :owner-key="terminalOwnerKey"
+    />
 
     <!-- 文件拖入投放提示：Tauri drag-drop / 浏览器 dragover 触发 -->
     <div v-if="dragOver" class="drop-overlay" aria-hidden="true">
@@ -1514,6 +1524,36 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
   border-radius: $radius-lg;
   background: var(--surface-translucent);
   box-shadow: var(--glass-highlight), var(--shadow-sm);
+}
+
+/* 底部终端外框宽度与上方可见窗口左右边框严格对齐：
+   无副窗时外框自身带边框，终端与之同宽居中；有副窗时外框透明并含左右 $space-2 内边距，
+   终端收窄 2*$space-2 以对齐主窗口左边框到副窗口右边框的合并宽度。 */
+.workbench-terminal-dock {
+  width: 100%;
+  margin: $space-2 0 0;
+}
+
+/* .workbench-content-frame.side-open 仍保留 1px 透明边框 + $space-2 内边距（单侧共 $space-2 + 1px），
+   扣掉双侧 ($space-2 * 2 + 2px) 才能与主窗口左边框、副窗口右边框做到 0px 误差对齐。 */
+.workbench-terminal-dock.side-open {
+  width: calc(100% - #{$space-2 * 2 + 2px});
+  align-self: center;
+  margin: 0 0 $space-2;
+}
+
+.workbench-terminal-dock.is-session {
+  width: 70%;
+  min-width: min(960px, 100%);
+  align-self: center;
+  margin: $space-2 0 0;
+}
+
+.workbench-terminal-dock.is-session.side-open {
+  width: calc(min(100%, max(70%, var(--session-shell-max))) - #{$space-2 * 2 + 2px});
+  min-width: 0;
+  align-self: center;
+  margin: 0 0 $space-2;
 }
 
 /* 窄窗口无需另设兜底：`width: min(100%, …)` 在容器窄于上限时已经等于 100%，

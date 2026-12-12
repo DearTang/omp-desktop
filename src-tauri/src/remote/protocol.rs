@@ -97,6 +97,9 @@ pub struct RemoteTab {
     /// 会话文件 id（omp session id）。手机请求恢复会话时用它；历史条目等于 `id`。
     #[serde(default)]
     pub session_id: String,
+    /// 本次恢复的源会话文件 id；resume fork 后手机仍用它迁移历史条目。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resume_id: String,
     /// 运行中会话的管道标识（与 `id` 相同）；空串 = 该会话当前没在跑，
     /// 上行帧无处可写，Rust 侧直接拒绝。
     #[serde(default)]
@@ -600,6 +603,7 @@ mod tests {
         let tab = RemoteTab {
             id: "t1".into(),
             session_id: "s1".into(),
+            resume_id: "s0".into(),
             runtime: "t1".into(),
             title: "T".into(),
             cwd: "C:/x".into(),
@@ -620,6 +624,7 @@ mod tests {
         // 会话键 / 会话文件 id / 管道标识三者分开：手机用它列历史会话，
         // 上行帧则由 runtime 决定写哪个 stdin
         assert!(json.contains(r#""sessionId":"s1""#), "{json}");
+        assert!(json.contains(r#""resumeId":"s0""#), "{json}");
         assert!(json.contains(r#""runtime":"t1""#), "{json}");
         assert!(json.contains(r#""mode":"edit""#), "{json}");
         // 侧栏小点的运行结果与置顶：远程端没有桌面的注册表与账本，只能随条下发

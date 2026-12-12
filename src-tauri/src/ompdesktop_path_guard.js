@@ -435,7 +435,7 @@ export function matchesAllowList(relPath, allow, absPath) {
   return false
 }
 
-/** 从 apply_patch / hashline / sloppy 这类自由文本补丁里抽目标文件 */
+/** 从 apply_patch / hashline / @@:open 这类自由文本补丁里抽目标文件 */
 export function parsePatchPaths(text) {
   if (typeof text !== 'string' || !text) return []
   const out = []
@@ -445,6 +445,8 @@ export function parsePatchPaths(text) {
   }
   for (const m of text.matchAll(/^\*\*\*\s+(?:Add|Update|Delete)\s+File:\s*(.+)$/gm)) push(m)
   for (const m of text.matchAll(/^\*\*\*\s+Move\s+to:\s*(.+)$/gm)) push(m)
+  // 新版 omp edit 协议：行首（列 0）的 `@@:open <path>`；正文里的字面行以 `\` 转义，不会被匹配
+  for (const m of text.matchAll(/^@@:open[ \t]+(.+)$/gm)) push(m)
   // hashline：文件头 `[PATH#TAG]` 独占一行，body 行一律以 `+` 开头，不会误判成头；
   // `MV DEST` 只在 hashline 节内出现——用 `*** ` 行重置，避免把 apply_patch
   // 的上下文行（例如 ` MV x`）误当成移动目标。

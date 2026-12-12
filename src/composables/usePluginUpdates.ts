@@ -132,7 +132,10 @@ async function checkNpmUpdates(): Promise<void> {
   if (!canCheckUpdates()) return
   try {
     const snapshot = await listPlugins()
-    const installed = snapshot.npm.filter((entry) => entry.name && entry.version)
+    // 本地链接没有 npm 安装源，应用内置插件只跟随应用；都不能执行普通升级。
+        const installed = snapshot.npm.filter(
+          (entry) => entry.name && entry.version && !entry.isLinked && entry.managedBy !== 'ompDesktop',
+        )
     if (installed.length === 0) {
       npmOutdated.value = []
       return

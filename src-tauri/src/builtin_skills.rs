@@ -333,10 +333,7 @@ mod tests {
             fs::read_to_string(dir.join("scripts").join("pc.ps1")).unwrap(),
             "user edited"
         );
-        assert!(
-            dir.join("scripts").join("pc").is_file(),
-            "缺失的附件应补写"
-        );
+        assert!(dir.join("scripts").join("pc").is_file(), "缺失的附件应补写");
         fs::remove_dir_all(&root).ok();
     }
 

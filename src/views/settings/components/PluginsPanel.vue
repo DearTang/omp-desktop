@@ -1323,9 +1323,10 @@ function openHomepage(url: string): void {
 }
 
 async function removePluginEntry(name: string, scope?: PluginScope): Promise<void> {
+  const managed = snapshot.value.npm.some((entry) => entry.name === name && entry.managedBy === 'ompDesktop')
   const confirmed = await confirmDialog({
     title: t('omp.pluginUninstallTitle'),
-    message: t('omp.pluginUninstallConfirm', { name }),
+    message: managed ? t('omp.pluginManagedUninstallConfirm', { name }) : t('omp.pluginUninstallConfirm', { name }),
     type: 'warning',
   })
   if (!confirmed) return
@@ -1368,6 +1369,8 @@ async function togglePlugin(name: string, enabled: boolean, scope?: PluginScope)
 
 /** npm 插件的待更新结论（没有则为 undefined）：只有真有新版本才显示升级入口 */
 function npmUpdateOf(name: string) {
+  const entry = snapshot.value.npm.find((item) => item.name === name)
+  if (!entry || entry.isLinked || entry.managedBy === 'ompDesktop') return undefined
   return updates.outdated.value.find((item) => item.source === 'npm' && item.id === name)
 }
 
@@ -1377,9 +1380,13 @@ function marketUpdateOf(id: string) {
 }
 
 /** 是否还有待更新的插件：「升级全部」按钮在没有可升项时不该可点 */
-const hasAnyUpdate = computed(() => updates.outdated.value.length > 0)
+const hasAnyUpdate = computed(() => updates.outdated.value.some((item) => item.source === 'market' || snapshot.value.npm.some((entry) => entry.name === item.id && !entry.isLinked && entry.managedBy !== 'ompDesktop')))
 
 async function upgradePlugin(name?: string, scope?: PluginScope): Promise<void> {
+  if (name) {
+    const entry = snapshot.value.npm.find((item) => item.name === name)
+    if (entry?.isLinked || entry?.managedBy === 'ompDesktop') return
+  }
   busy.value = t('omp.pluginUpgrading')
   try {
     const result = await runOpStep(t('omp.pluginUpgradeProgressTitle'), name || t('common.all'), () =>
@@ -2203,7 +2210,8 @@ function openInstall(): void {
             <div class="plugin-row-title">
               <span class="plugin-name">{{ entry.name }}</span>
               <span class="plugin-badge">{{ entry.version || '—' }}</span>
-              <span class="plugin-badge ghost">{{ t('omp.pluginSourceNpm') }}</span>
+              <span class="plugin-badge ghost">{{ entry.managedBy === 'ompDesktop' ? t('omp.pluginSourceBuiltin') : t('omp.pluginSourceNpm') }}</span>
+              <span v-if="entry.isLinked" class="plugin-badge ghost">{{ t('omp.pluginSourceLinked') }}</span>
               <!-- 有新版本才亮徽标并给升级按钮：没有更新的插件显示按钮是空操作 -->
               <span v-if="npmUpdateOf(entry.name)" class="plugin-badge ok">
                 {{ t('omp.pluginBadgeLatest', { version: npmUpdateOf(entry.name)?.latest }) }}

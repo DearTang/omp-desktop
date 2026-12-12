@@ -516,6 +516,8 @@ export interface TelemetryStatus {
   consentRequired: boolean
   configured: boolean
   locked: boolean
+  /** 放行的测试版本强制开启遥测且不可关闭。 */
+  mandatory?: boolean
   installationId: string
   pending: number
   lastSentAt: number
@@ -1597,14 +1599,16 @@ export interface PluginNpmEntry {
   name: string
   version: string
   path: string
+  /** omp plugin link 注册的本地目录，不能走普通 npm 升级 */
+  isLinked: boolean
+  /** 应用内置插件的来源标识，如 ompDesktop；版本只跟随应用 */
+  managedBy: string
   description: string
   enabled: boolean
-  /** CLI 里 null 表示「按清单默认特性」，Rust 侧统一落成空数组 */
   enabledFeatures: string[]
   availableFeatures: string[]
   extensionCount: number
   skillCount: number
-  /** manifest.skills 目录拼上插件根后的绝对路径（安检扫描目标） */
   skillRoots: string[]
 }
 
@@ -2320,6 +2324,8 @@ export interface RemoteTab {
    * 「恢复后出现的运行中条目」对上号。
    */
   sessionId: string
+  /** 本次恢复的源会话文件 id；resume fork 后手机仍用它把历史卡片迁到运行中条目。 */
+  resumeId?: string
   /** 运行中会话的管道标识（同 `id`）；空串 = 该会话当前没在跑。 */
   runtime: string
   title: string

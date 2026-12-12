@@ -227,6 +227,8 @@ describe('插件安全门禁与扫描', () => {
           extensionCount: 0,
           skillCount: 1,
           skillRoots: [],
+      isLinked: false,
+      managedBy: '',
         },
       ],
       marketplace: [],
@@ -259,6 +261,8 @@ describe('插件安全门禁与扫描', () => {
           extensionCount: 0,
           skillCount: 1,
           skillRoots: [],
+      isLinked: false,
+      managedBy: '',
         },
       ],
       marketplace: [],
@@ -489,6 +493,8 @@ describe('插件安全门禁与扫描', () => {
           extensionCount: 0,
           skillCount: 0,
           skillRoots: [],
+      isLinked: false,
+      managedBy: '',
         },
       ],
       marketplace: [],
@@ -539,6 +545,8 @@ describe('插件安全门禁与扫描', () => {
           extensionCount: 0,
           skillCount: 0,
           skillRoots: [],
+      isLinked: false,
+      managedBy: '',
         },
       ],
       marketplace: [],
@@ -565,6 +573,8 @@ describe('插件安全门禁与扫描', () => {
           extensionCount: 0,
           skillCount: 0,
           skillRoots: [],
+      isLinked: false,
+      managedBy: '',
         },
       ],
       marketplace: [],
@@ -871,6 +881,8 @@ describe('插件升级入口按需显示', () => {
       extensionCount: 0,
       skillCount: 0,
       skillRoots: [],
+      isLinked: false,
+      managedBy: '',
     }
   }
 
@@ -943,8 +955,38 @@ describe('插件升级入口按需显示', () => {
       .find((button) => button.text().includes('升级全部'))!
     expect(upgradeAll.props('disabled')).toBe(false)
   })
+  it.each([
+    { label: '应用内置', overrides: { managedBy: 'ompDesktop' } },
+    { label: '本地链接', overrides: { isLinked: true } },
+  ])('$label 插件不显示升级且不能升级全部', async ({ label, overrides }) => {
+    commandMocks.listPlugins.mockResolvedValue({
+      npm: [{ ...npmEntry('pkg-a', '1.0.0'), ...overrides }],
+      marketplace: [],
+      error: '',
+    })
+    updateMocks.outdated.value = [
+      { id: 'pkg-a', name: 'pkg-a', current: '1.0.0', latest: '1.3.0', source: 'npm' },
+    ]
+    updateMocks.upgradeAll.mockResolvedValue({ failed: [], reason: '' })
 
+    const wrapper = await mountPanel()
+    for (let i = 0; i < 6; i++) await flushPromises()
+
+    const row = wrapper.find('.plugin-row')
+    expect(row.text()).toContain(label)
+    expect(row.text()).not.toContain('1.3.0')
+    expect(hasUpgradeButton(row.element)).toBe(false)
+    const upgradeAll = wrapper
+      .findAllComponents({ name: 'MyButton' })
+      .find((button) => button.text().includes('升级全部'))!
+    expect(upgradeAll.props('disabled')).toBe(true)
+    upgradeAll.vm.$emit('click')
+    await flushPromises()
+    expect(updateMocks.upgradeAll).not.toHaveBeenCalled()
+    expect(commandMocks.upgradePlugins).not.toHaveBeenCalled()
+  })
   it('npm 插件点升级按包名走 omp plugin upgrade', async () => {
+
     commandMocks.listPlugins.mockResolvedValue({
       npm: [npmEntry('pkg-a', '1.0.0')],
       marketplace: [],

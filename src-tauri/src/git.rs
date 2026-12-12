@@ -1015,11 +1015,17 @@ fn repo_relative_paths(paths: &[String]) -> Result<Vec<String>, String> {
         if trimmed.starts_with('-') {
             return Err(format!("文件路径不能以 - 开头：{trimmed}"));
         }
-        if Path::new(trimmed).components().any(|part| !matches!(part, Component::Normal(_))) {
+        if Path::new(trimmed)
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        {
             return Err(format!("文件路径必须是规范化的仓库内相对路径：{trimmed}"));
         }
         let normalized = trimmed.replace('\\', "/");
-        if normalized.split('/').any(|segment| matches!(segment, "." | "..")) {
+        if normalized
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".."))
+        {
             return Err(format!("文件路径不能超出仓库范围：{trimmed}"));
         }
         if !out.contains(&normalized) {
@@ -2012,9 +2018,9 @@ fn checkpoint_ref(name: &str) -> Result<String, String> {
         && !name.contains("..")
         && !name.starts_with('/')
         && !name.ends_with('/')
-        && name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/')
-        });
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'));
     if !valid {
         return Err("检查点名称非法".to_string());
     }
@@ -2098,23 +2104,34 @@ fn checkpoint_manifest_path(repo: &RepoLocation, session: &str) -> PathBuf {
     checkpoint_store_dir(repo).join(format!("{session}.json"))
 }
 
-fn load_checkpoint_manifest(repo: &RepoLocation, session: &str) -> Result<CheckpointManifest, String> {
+fn load_checkpoint_manifest(
+    repo: &RepoLocation,
+    session: &str,
+) -> Result<CheckpointManifest, String> {
     let path = checkpoint_manifest_path(repo, session);
     match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| format!("检查点清单损坏：{error}")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CheckpointManifest::default()),
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|error| format!("检查点清单损坏：{error}"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(CheckpointManifest::default())
+        }
         Err(error) => Err(format!("读取检查点清单失败：{error}")),
     }
 }
 
 static CHECKPOINT_MANIFEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn save_checkpoint_manifest(repo: &RepoLocation, manifest: &CheckpointManifest) -> Result<(), String> {
+fn save_checkpoint_manifest(
+    repo: &RepoLocation,
+    manifest: &CheckpointManifest,
+) -> Result<(), String> {
     let dir = checkpoint_store_dir(repo);
     std::fs::create_dir_all(&dir).map_err(|error| format!("创建检查点目录失败：{error}"))?;
     let path = checkpoint_manifest_path(repo, &manifest.session);
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    let bytes = serde_json::to_vec_pretty(manifest).map_err(|error| format!("序列化检查点失败：{error}"))?;
+    let bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|error| format!("序列化检查点失败：{error}"))?;
     std::fs::write(&temporary, bytes).map_err(|error| format!("写入检查点失败：{error}"))?;
     if let Err(error) = std::fs::rename(&temporary, &path) {
         let _ = std::fs::remove_file(&temporary);
@@ -2148,15 +2165,17 @@ fn checkpoint_files_between(repo: &RepoLocation, before: &str, after: &str) -> V
         .ok()
         .filter(|output| output.code == Some(0))
         .map(|output| {
-            output.stdout.split('\0').filter(|item| !item.is_empty()).map(str::to_string).collect()
+            output
+                .stdout
+                .split('\0')
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
         })
         .unwrap_or_default()
 }
 
-fn git_checkpoint_snapshot_impl(
-    cwd: Option<String>,
-    name: String,
-) -> Result<String, String> {
+fn git_checkpoint_snapshot_impl(cwd: Option<String>, name: String) -> Result<String, String> {
     git_checkpoint_snapshot_with_kind(cwd, name, "change")
 }
 
@@ -2171,41 +2190,69 @@ fn git_checkpoint_snapshot_with_kind(
     let (session, _) = name.split_once('/').ok_or("检查点名称必须包含会话前缀")?;
     checkpoint_ref(&name)?;
     let prefix = workspace_repo_prefix(&workspace)?;
-    let pathspec = if prefix.is_empty() { ".".to_string() } else { prefix.clone() };
+    let pathspec = if prefix.is_empty() {
+        ".".to_string()
+    } else {
+        prefix.clone()
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_nanos())
         .unwrap_or(0);
     let index_path = std::env::temp_dir().join(format!(
-        "omp-checkpoint-{}-{}.index", std::process::id(), now
+        "omp-checkpoint-{}-{}.index",
+        std::process::id(),
+        now
     ));
     let index = index_path.to_string_lossy().to_string();
     let envs = [("GIT_INDEX_FILE", index.as_str())];
     let result = (|| -> Result<String, String> {
         // 复制真实 index，再在临时副本上 add -A；既保留暂存语义，也不碰用户 index。
-        let copied = run_git_text(&args_of(&["rev-parse", "--git-path", "index"]), &repo.root, READ_TIMEOUT)
-            .ok()
-            .and_then(|value| {
-                let source = repo.root.join(value.trim());
-                std::fs::copy(source, &index_path).ok().map(|_| true)
-            })
-            .unwrap_or(false);
+        let copied = run_git_text(
+            &args_of(&["rev-parse", "--git-path", "index"]),
+            &repo.root,
+            READ_TIMEOUT,
+        )
+        .ok()
+        .and_then(|value| {
+            let source = repo.root.join(value.trim());
+            std::fs::copy(source, &index_path).ok().map(|_| true)
+        })
+        .unwrap_or(false);
         if !copied {
             // 只有 unborn 仓库才能退到空 index；有 HEAD 时仍按 HEAD 保留基线语义。
-            let head = run_git(&args_of(&["rev-parse", "--verify", "HEAD"]), &repo.root, READ_TIMEOUT)?;
-            let tree_ref = if head.code == Some(0) { "HEAD" } else { "--empty" };
-            let tree = run_git_env(&args_of(&["read-tree", tree_ref]), &repo.root, WRITE_TIMEOUT, &envs);
+            let head = run_git(
+                &args_of(&["rev-parse", "--verify", "HEAD"]),
+                &repo.root,
+                READ_TIMEOUT,
+            )?;
+            let tree_ref = if head.code == Some(0) {
+                "HEAD"
+            } else {
+                "--empty"
+            };
+            let tree = run_git_env(
+                &args_of(&["read-tree", tree_ref]),
+                &repo.root,
+                WRITE_TIMEOUT,
+                &envs,
+            );
             if let Ok(output) = tree {
                 if output.code != Some(0) {
                     return Err(git_failure(&args_of(&["read-tree", tree_ref]), &output));
                 }
             }
         }
-        let add = run_git_env(&{
-            let mut args = args_of(&["add", "-A", "--"]);
-            args.push(pathspec);
-            args
-        }, &repo.root, WRITE_TIMEOUT, &envs)?;
+        let add = run_git_env(
+            &{
+                let mut args = args_of(&["add", "-A", "--"]);
+                args.push(pathspec);
+                args
+            },
+            &repo.root,
+            WRITE_TIMEOUT,
+            &envs,
+        )?;
         if add.code != Some(0) {
             return Err(git_failure(&args_of(&["add", "-A"]), &add));
         }
@@ -2214,9 +2261,15 @@ fn git_checkpoint_snapshot_with_kind(
             return Err(git_failure(&args_of(&["write-tree"]), &tree));
         }
         let tree_oid = tree.stdout.trim().to_string();
-        if tree_oid.is_empty() { return Err("检查点快照为空".to_string()); }
+        if tree_oid.is_empty() {
+            return Err("检查点快照为空".to_string());
+        }
         let ref_name = checkpoint_ref(&name)?;
-        let update = run_git(&args_of(&["update-ref", &ref_name, &tree_oid]), &repo.root, WRITE_TIMEOUT)?;
+        let update = run_git(
+            &args_of(&["update-ref", &ref_name, &tree_oid]),
+            &repo.root,
+            WRITE_TIMEOUT,
+        )?;
         if update.code != Some(0) {
             return Err(git_failure(&args_of(&["update-ref"]), &update));
         }
@@ -2224,7 +2277,12 @@ fn git_checkpoint_snapshot_with_kind(
             if manifest.workspace_path.is_empty() {
                 manifest.workspace_path = workspace.to_string_lossy().to_string();
             }
-            let previous_tree = manifest.entries.iter().rev().find(|entry| entry.kind != "redo").map(|entry| entry.tree_oid.clone());
+            let previous_tree = manifest
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| entry.kind != "redo")
+                .map(|entry| entry.tree_oid.clone());
             // 基线快照不需要文件清单：前端只显示变更条目，全仓库 ls-tree 既慢
             // 又会让每次 chain 回传整棵树的路径。
             let repo_files = previous_tree
@@ -2232,12 +2290,22 @@ fn git_checkpoint_snapshot_with_kind(
                 .map(|before| checkpoint_files_between(&repo, before, &tree_oid))
                 .unwrap_or_default();
             let strip_workspace = |path: String| {
-                if prefix.is_empty() { path } else { path.strip_prefix(&format!("{prefix}/")).unwrap_or(&path).to_string() }
+                if prefix.is_empty() {
+                    path
+                } else {
+                    path.strip_prefix(&format!("{prefix}/"))
+                        .unwrap_or(&path)
+                        .to_string()
+                }
             };
             manifest.entries.retain(|entry| entry.name != name);
             manifest.entries.push(CheckpointEntry {
-                name: name.to_string(), ref_name: ref_name.clone(), tree_oid,
-                created_at: now as u64, kind: kind.to_string(), files: repo_files.into_iter().map(strip_workspace).collect(),
+                name: name.to_string(),
+                ref_name: ref_name.clone(),
+                tree_oid,
+                created_at: now as u64,
+                kind: kind.to_string(),
+                files: repo_files.into_iter().map(strip_workspace).collect(),
             });
             manifest.entries.sort_by_key(|entry| entry.created_at);
             Ok(())
@@ -2255,20 +2323,31 @@ pub async fn git_checkpoint_snapshot(
     kind: Option<String>,
 ) -> Result<String, String> {
     let kind = kind.unwrap_or_else(|| "change".to_string());
-    tauri::async_runtime::spawn_blocking(move || git_checkpoint_snapshot_with_kind(cwd, name, &kind))
-        .await
-        .map_err(|e| format!("创建检查点任务异常：{e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        git_checkpoint_snapshot_with_kind(cwd, name, &kind)
+    })
+    .await
+    .map_err(|e| format!("创建检查点任务异常：{e}"))?
 }
 
 #[tauri::command]
-pub async fn git_checkpoint_chain(cwd: Option<String>, session: String) -> Result<CheckpointChain, String> {
+pub async fn git_checkpoint_chain(
+    cwd: Option<String>,
+    session: String,
+) -> Result<CheckpointChain, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let workspace = project_root(cwd.as_deref())?;
         let repo = locate_repo(&workspace)?;
         checkpoint_ref(&format!("{session}/chain"))?;
         let manifest = load_checkpoint_manifest(&repo, &session)?;
-        Ok(CheckpointChain { session_key: session, entries: manifest.entries, history: manifest.history })
-    }).await.map_err(|error| format!("读取检查点任务异常：{error}"))?
+        Ok(CheckpointChain {
+            session_key: session,
+            entries: manifest.entries,
+            history: manifest.history,
+        })
+    })
+    .await
+    .map_err(|error| format!("读取检查点任务异常：{error}"))?
 }
 
 #[tauri::command]
@@ -2288,14 +2367,27 @@ pub async fn git_checkpoint_record_rewind(
         checkpoint_ref(&target_ref)?;
         checkpoint_ref(&verify_ref)?;
         update_checkpoint_manifest(&repo, &session, |manifest| {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|value| value.as_nanos()).unwrap_or(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0);
             manifest.history.push(CheckpointRewindRecord {
-                redo_ref, paths, target_ref, verify_ref, created_at: now as u64,
+                redo_ref,
+                paths,
+                target_ref,
+                verify_ref,
+                created_at: now as u64,
             });
             Ok(())
         })?;
-        Ok(GitCommandOutput { ok: true, output: String::new(), exit_code: Some(0) })
-    }).await.map_err(|error| format!("记录撤销任务异常：{error}"))?
+        Ok(GitCommandOutput {
+            ok: true,
+            output: String::new(),
+            exit_code: Some(0),
+        })
+    })
+    .await
+    .map_err(|error| format!("记录撤销任务异常：{error}"))?
 }
 
 #[derive(Serialize)]
@@ -2353,9 +2445,9 @@ fn checkpoint_path_within_repo(repo: &RepoLocation, path: &str) -> bool {
     let mut ancestor = abs.parent();
     while let Some(candidate) = ancestor {
         if candidate.exists() {
-            return candidate.canonicalize().is_ok_and(|real| {
-                real.starts_with(&root) && !real.starts_with(&git_dir)
-            });
+            return candidate
+                .canonicalize()
+                .is_ok_and(|real| real.starts_with(&root) && !real.starts_with(&git_dir));
         }
         ancestor = candidate.parent();
     }
@@ -2376,7 +2468,11 @@ fn parse_verify_oid(result: Result<GitOutput, String>) -> Result<Option<String>,
     Ok((!oid.is_empty()).then_some(oid))
 }
 
-fn checkpoint_entry_state(repo: &RepoLocation, verify_ref: &str, path: &str) -> CheckpointPreviewFile {
+fn checkpoint_entry_state(
+    repo: &RepoLocation,
+    verify_ref: &str,
+    path: &str,
+) -> CheckpointPreviewFile {
     if !checkpoint_path_within_repo(repo, path) {
         return CheckpointPreviewFile {
             path: path.to_string(),
@@ -2406,24 +2502,43 @@ fn checkpoint_entry_state(repo: &RepoLocation, verify_ref: &str, path: &str) -> 
         &args_of(&["ls-tree", verify_ref, "--", path]),
         &repo.root,
         READ_TIMEOUT,
-    ).ok().filter(|output| output.code == Some(0)).map(|output| output.stdout).unwrap_or_default();
+    )
+    .ok()
+    .filter(|output| output.code == Some(0))
+    .map(|output| output.stdout)
+    .unwrap_or_default();
     let expected_symlink = mode.starts_with("120000 ");
-    let actual_symlink = meta.as_ref().map(|value| value.file_type().is_symlink()).unwrap_or(false);
+    let actual_symlink = meta
+        .as_ref()
+        .map(|value| value.file_type().is_symlink())
+        .unwrap_or(false);
     let actual_dir = meta.as_ref().map(|value| value.is_dir()).unwrap_or(false);
     let (state, reason) = match meta {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if expected.is_some() {
-                ("deleted".to_string(), Some("会话已删除，撤销将恢复".to_string()))
+                (
+                    "deleted".to_string(),
+                    Some("会话已删除，撤销将恢复".to_string()),
+                )
             } else {
-                ("safe".to_string(), Some("工作区文件不存在，无需修改".to_string()))
+                (
+                    "safe".to_string(),
+                    Some("工作区文件不存在，无需修改".to_string()),
+                )
             }
         }
-        Err(error) => ("read-failed".to_string(), Some(format!("读取工作区文件失败：{error}"))),
+        Err(error) => (
+            "read-failed".to_string(),
+            Some(format!("读取工作区文件失败：{error}")),
+        ),
         Ok(_) if actual_dir || expected_symlink != actual_symlink => (
             "type-mismatch".to_string(),
             Some("文件类型或符号链接类型与会话快照不一致".to_string()),
         ),
-        Ok(_) if expected.is_none() => ("new".to_string(), Some("会话新增文件，撤销将删除".to_string())),
+        Ok(_) if expected.is_none() => (
+            "new".to_string(),
+            Some("会话新增文件，撤销将删除".to_string()),
+        ),
         Ok(_) => {
             let oid = expected.unwrap();
             if expected_symlink {
@@ -2440,11 +2555,16 @@ fn checkpoint_entry_state(repo: &RepoLocation, verify_ref: &str, path: &str) -> 
                 .map(|output| output.stdout.trim_end_matches(['\r', '\n']).to_string());
                 return match (target, stored) {
                     (Some(target), Some(stored)) if target == stored => CheckpointPreviewFile {
-                        path: path.to_string(), state: "safe".to_string(), reason: None, action: Some("restore".to_string()),
+                        path: path.to_string(),
+                        state: "safe".to_string(),
+                        reason: None,
+                        action: Some("restore".to_string()),
                     },
                     _ => CheckpointPreviewFile {
-                        path: path.to_string(), state: "modified".to_string(),
-                        reason: Some("符号链接目标与会话最后快照不一致".to_string()), action: None,
+                        path: path.to_string(),
+                        state: "modified".to_string(),
+                        reason: Some("符号链接目标与会话最后快照不一致".to_string()),
+                        action: None,
                     },
                 };
             }
@@ -2453,8 +2573,13 @@ fn checkpoint_entry_state(repo: &RepoLocation, verify_ref: &str, path: &str) -> 
             args.push(format!("--path={path}"));
             args.extend(args_of(&["--", path]));
             match run_git(&args, &repo.root, READ_TIMEOUT) {
-                Ok(output) if output.code == Some(0) && output.stdout.trim() == oid => ("safe".to_string(), None),
-                _ => ("modified".to_string(), Some("文件内容与会话最后快照不一致".to_string())),
+                Ok(output) if output.code == Some(0) && output.stdout.trim() == oid => {
+                    ("safe".to_string(), None)
+                }
+                _ => (
+                    "modified".to_string(),
+                    Some("文件内容与会话最后快照不一致".to_string()),
+                ),
             }
         }
     };
@@ -2463,7 +2588,12 @@ fn checkpoint_entry_state(repo: &RepoLocation, verify_ref: &str, path: &str) -> 
         "new" => Some("delete".to_string()),
         _ => None,
     };
-    CheckpointPreviewFile { path: path.to_string(), reason, state, action }
+    CheckpointPreviewFile {
+        path: path.to_string(),
+        reason,
+        state,
+        action,
+    }
 }
 
 #[tauri::command]
@@ -2490,7 +2620,11 @@ pub async fn git_checkpoint_drop_rewind(
             }
             Ok(())
         })?;
-        Ok(GitCommandOutput { ok: true, output: String::new(), exit_code: Some(0) })
+        Ok(GitCommandOutput {
+            ok: true,
+            output: String::new(),
+            exit_code: Some(0),
+        })
     })
     .await
     .map_err(|error| format!("更新撤销历史任务异常：{error}"))?
@@ -2570,7 +2704,8 @@ fn git_checkpoint_rewind_impl(
         .iter()
         .map(|path| {
             let repo_path = repo_path_of_workspace_path(&prefix, path);
-            let mut file = checkpoint_entry_state(&repo, verify.as_deref().unwrap_or(&target), &repo_path);
+            let mut file =
+                checkpoint_entry_state(&repo, verify.as_deref().unwrap_or(&target), &repo_path);
             if checkpoint_is_ignored(&repo, &repo_path) {
                 file.state = "ignored".to_string();
                 file.reason = Some("文件被 .gitignore 排除，不自动撤销".to_string());
@@ -2604,11 +2739,7 @@ fn git_checkpoint_rewind_impl(
             continue;
         }
         let in_target = match parse_verify_oid(run_git(
-            &args_of(&[
-                "rev-parse",
-                "--verify",
-                &format!("{target}:{repo_path}"),
-            ]),
+            &args_of(&["rev-parse", "--verify", &format!("{target}:{repo_path}")]),
             &repo.root,
             READ_TIMEOUT,
         )) {
@@ -2621,12 +2752,22 @@ fn git_checkpoint_rewind_impl(
         };
         if in_target.is_some() {
             let restore = run_git(
-                &args_of(&["restore", "--source", &target, "--worktree", "--", &repo_path]),
+                &args_of(&[
+                    "restore",
+                    "--source",
+                    &target,
+                    "--worktree",
+                    "--",
+                    &repo_path,
+                ]),
                 &repo.root,
                 WRITE_TIMEOUT,
             )?;
             if restore.code != Some(0) {
-                failures.push(format!("{path}：{}", git_failure(&args_of(&["restore"]), &restore)));
+                failures.push(format!(
+                    "{path}：{}",
+                    git_failure(&args_of(&["restore"]), &restore)
+                ));
             }
         } else {
             let abs = repo.root.join(&repo_path);
@@ -3445,7 +3586,12 @@ mod tests {
         )
         .unwrap();
         assert!(result.ok, "{}", result.output);
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim_end(), "A");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .trim_end(),
+            "A"
+        );
         assert!(!dir.join("b.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3476,7 +3622,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "omp-ckpt-link-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = Some(dir.to_string_lossy().to_string());
@@ -3490,7 +3639,9 @@ mod tests {
         std::fs::remove_file(dir.join("link")).unwrap();
         symlink("other.txt", dir.join("link")).unwrap();
         git_checkpoint_snapshot_with_kind(cwd.clone(), "link/after".into(), "change").unwrap();
-        let preview = git_checkpoint_preview_impl(cwd.clone(), "link/after".into(), vec!["link".into()]).unwrap();
+        let preview =
+            git_checkpoint_preview_impl(cwd.clone(), "link/after".into(), vec!["link".into()])
+                .unwrap();
         assert_eq!(preview[0].state, "safe");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3502,12 +3653,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "omp-ckpt-escape-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let outside = std::env::temp_dir().join(format!(
             "omp-ckpt-outside-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -3518,15 +3675,33 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "A\n").unwrap();
         ckpt_git(&dir, &["add", "."]);
         ckpt_git(&dir, &["commit", "-qm", "init"]);
-        git_checkpoint_snapshot_with_kind(cwd.clone(), "escape/baseline".into(), "baseline").unwrap();
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "escape/baseline".into(), "baseline")
+            .unwrap();
         symlink(&outside, dir.join("escape")).unwrap();
         std::fs::write(outside.join("secret.txt"), "keep\n").unwrap();
         git_checkpoint_snapshot_with_kind(cwd.clone(), "escape/after".into(), "change").unwrap();
-        let preview = git_checkpoint_preview_impl(cwd.clone(), "escape/after".into(), vec!["escape/secret.txt".into()]).unwrap();
+        let preview = git_checkpoint_preview_impl(
+            cwd.clone(),
+            "escape/after".into(),
+            vec!["escape/secret.txt".into()],
+        )
+        .unwrap();
         assert_eq!(preview[0].state, "type-mismatch");
-        let result = git_checkpoint_rewind_impl(cwd, "escape/baseline".into(), Some("escape/after".into()), vec!["escape/secret.txt".into()], false).unwrap();
+        let result = git_checkpoint_rewind_impl(
+            cwd,
+            "escape/baseline".into(),
+            Some("escape/after".into()),
+            vec!["escape/secret.txt".into()],
+            false,
+        )
+        .unwrap();
         assert!(!result.ok);
-        assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap().trim_end(), "keep");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt"))
+                .unwrap()
+                .trim_end(),
+            "keep"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
     }
@@ -3536,7 +3711,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "omp-ckpt-chain-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = Some(dir.to_string_lossy().to_string());
@@ -3547,7 +3725,8 @@ mod tests {
         std::fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
         ckpt_git(&dir, &["add", "."]);
         ckpt_git(&dir, &["commit", "-qm", "init"]);
-        git_checkpoint_snapshot_with_kind(cwd.clone(), "chain/baseline".into(), "baseline").unwrap();
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "chain/baseline".into(), "baseline")
+            .unwrap();
         std::fs::write(dir.join("a.txt"), "B\n").unwrap();
         git_checkpoint_snapshot_with_kind(cwd.clone(), "chain/one".into(), "change").unwrap();
         std::fs::write(dir.join("a.txt"), "C\n").unwrap();
@@ -3562,32 +3741,96 @@ mod tests {
         assert!(restored.entries[0].files.is_empty());
         // 变更条目仍要列出相对上一快照的变更文件
         assert!(restored.entries[1].files.iter().any(|path| path == "a.txt"));
-        assert!(restored.entries[2].files.iter().any(|path| path == "new.txt"));
+        assert!(restored.entries[2]
+            .files
+            .iter()
+            .any(|path| path == "new.txt"));
 
-        let preview = git_checkpoint_preview_impl(cwd.clone(), "chain/two".into(), vec!["a.txt".into(), "new.txt".into(), "ignored.txt".into()]).unwrap();
-        assert_eq!(preview.iter().map(|item| item.state.as_str()).collect::<Vec<_>>(), ["safe", "safe", "ignored"]);
+        let preview = git_checkpoint_preview_impl(
+            cwd.clone(),
+            "chain/two".into(),
+            vec!["a.txt".into(), "new.txt".into(), "ignored.txt".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            preview
+                .iter()
+                .map(|item| item.state.as_str())
+                .collect::<Vec<_>>(),
+            ["safe", "safe", "ignored"]
+        );
 
-        let first = git_checkpoint_rewind_impl(cwd.clone(), "chain/one".into(), Some("chain/two".into()), vec!["a.txt".into()], false).unwrap();
+        let first = git_checkpoint_rewind_impl(
+            cwd.clone(),
+            "chain/one".into(),
+            Some("chain/two".into()),
+            vec!["a.txt".into()],
+            false,
+        )
+        .unwrap();
         assert!(first.ok, "{}", first.output);
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim_end(), "B");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .trim_end(),
+            "B"
+        );
         git_checkpoint_snapshot_with_kind(cwd.clone(), "chain/rewound".into(), "rewound").unwrap();
-        let second = git_checkpoint_rewind_impl(cwd.clone(), "chain/baseline".into(), Some("chain/rewound".into()), vec!["a.txt".into()], false).unwrap();
+        let second = git_checkpoint_rewind_impl(
+            cwd.clone(),
+            "chain/baseline".into(),
+            Some("chain/rewound".into()),
+            vec!["a.txt".into()],
+            false,
+        )
+        .unwrap();
         assert!(second.ok, "{}", second.output);
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim_end(), "A");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .trim_end(),
+            "A"
+        );
 
         std::fs::write(dir.join("a.txt"), "EXTERNAL\n").unwrap();
-        let blocked = git_checkpoint_rewind_impl(cwd.clone(), "chain/baseline".into(), Some("chain/rewound".into()), vec!["a.txt".into()], false).unwrap();
+        let blocked = git_checkpoint_rewind_impl(
+            cwd.clone(),
+            "chain/baseline".into(),
+            Some("chain/rewound".into()),
+            vec!["a.txt".into()],
+            false,
+        )
+        .unwrap();
         assert!(!blocked.ok);
         assert_eq!(blocked.files[0].state, "modified");
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().trim_end(), "EXTERNAL");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .trim_end(),
+            "EXTERNAL"
+        );
 
         std::fs::remove_file(dir.join("a.txt")).unwrap();
         std::fs::create_dir(dir.join("a.txt")).unwrap();
-        let mismatch = git_checkpoint_preview_impl(cwd.clone(), "chain/two".into(), vec!["a.txt".into()]).unwrap();
+        let mismatch =
+            git_checkpoint_preview_impl(cwd.clone(), "chain/two".into(), vec!["a.txt".into()])
+                .unwrap();
         assert_eq!(mismatch[0].state, "type-mismatch");
 
-        assert!(git_checkpoint_preview_impl(cwd.clone(), "chain/missing".into(), vec!["new.txt".into()]).is_err());
-        assert!(git_checkpoint_rewind_impl(cwd.clone(), "chain/missing".into(), None, vec!["new.txt".into()], false).is_err());
+        assert!(git_checkpoint_preview_impl(
+            cwd.clone(),
+            "chain/missing".into(),
+            vec!["new.txt".into()]
+        )
+        .is_err());
+        assert!(git_checkpoint_rewind_impl(
+            cwd.clone(),
+            "chain/missing".into(),
+            None,
+            vec!["new.txt".into()],
+            false
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3596,7 +3839,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "omp-ckpt-concurrent-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = Some(dir.to_string_lossy().to_string());
@@ -3606,17 +3852,27 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "A\n").unwrap();
         ckpt_git(&dir, &["add", "."]);
         ckpt_git(&dir, &["commit", "-qm", "init"]);
-        git_checkpoint_snapshot_with_kind(cwd.clone(), "concurrent/baseline".into(), "baseline").unwrap();
+        git_checkpoint_snapshot_with_kind(cwd.clone(), "concurrent/baseline".into(), "baseline")
+            .unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-        let workers: Vec<_> = (0..8).map(|index| {
-            let cwd = cwd.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                git_checkpoint_snapshot_with_kind(cwd, format!("concurrent/node-{index}"), "change").unwrap();
+        let workers: Vec<_> = (0..8)
+            .map(|index| {
+                let cwd = cwd.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    git_checkpoint_snapshot_with_kind(
+                        cwd,
+                        format!("concurrent/node-{index}"),
+                        "change",
+                    )
+                    .unwrap();
+                })
             })
-        }).collect();
-        for worker in workers { worker.join().unwrap(); }
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
         let manifest = load_checkpoint_manifest(&locate_repo(&dir).unwrap(), "concurrent").unwrap();
         assert_eq!(manifest.entries.len(), 9, "并发快照不能丢检查点节点");
         let _ = std::fs::remove_dir_all(&dir);
