@@ -72,7 +72,13 @@ const app = createApp(App)
 app.config.errorHandler = (err, instance, info) => {
   const type = (instance as { type?: { name?: string; __name?: string } } | null)?.type
   const component = type?.name ?? type?.__name
-  logError('vue', `组件异常：${info}${component ? `（${component}）` : ''}`, err instanceof Error ? { message: err.message, stack: err.stack } : String(err))
+  logError(
+    'vue',
+    `组件异常：${info}${component ? `（${component}）` : ''}`,
+    err instanceof Error
+      ? { component, name: err.name, message: err.message, stack: err.stack }
+      : { component, detail: String(err) },
+  )
 }
 app.config.warnHandler = (msg, instance, trace) => {
   const type = (instance as { type?: { name?: string; __name?: string } } | null)?.type

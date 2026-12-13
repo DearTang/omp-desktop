@@ -29,6 +29,7 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const ERROR_WINDOW_MS: i64 = 5 * 60 * 1000;
 const MAX_ERROR_KEYS: usize = 32;
 const MAX_ERROR_UNITS_PER_DAY: u32 = 500;
+const MAX_ERROR_COUNT_PER_EVENT: u64 = 1000;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -94,6 +95,7 @@ pub(crate) enum ErrorScope {
     App,
     Window,
     Logger,
+    #[serde(rename = "app_update")]
     AppUpdate,
     Telemetry,
     Ipc,
@@ -118,8 +120,163 @@ pub struct TelemetryErrorInput {
     code: ErrorCode,
     scope: ErrorScope,
     stage: ErrorStage,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
     http_status: Option<u16>,
+    #[serde(default)]
     retryable: Option<bool>,
+}
+
+const APP_ERROR_REASONS: [&str; 20] = [
+    "not_found",
+    "timeout",
+    "network",
+    "tls",
+    "auth",
+    "permission",
+    "missing_config",
+    "parse",
+    "io",
+    "process",
+    "rate_limited",
+    "server_error",
+    "invalid_input",
+    "type_error",
+    "reference_error",
+    "dom_error",
+    "aborted",
+    "panic",
+    "unclean_exit",
+    "unknown",
+];
+
+fn sanitize_action(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    let bytes = s.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || !bytes[0].is_ascii_alphanumeric()
+        || bytes.iter().all(u8::is_ascii_digit)
+        || s.contains("..")
+    {
+        return None;
+    }
+    if bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn sanitize_reason(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if APP_ERROR_REASONS.contains(&s) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+/// 仅接受本应用编译期静态相对坐标：`assets/...:行[:列]` 或 `src/...:行[:列]`。
+fn sanitize_location(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.len() > 96 || !s.is_ascii() {
+        return None;
+    }
+    if !(s.starts_with("assets/") || s.starts_with("src/")) {
+        return None;
+    }
+    if s.contains("..") || s.contains("//") || s.contains('\\') {
+        return None;
+    }
+    let mut parts = s.split(':');
+    let path = parts.next()?;
+    let line = parts.next()?;
+    let col = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if path.len() > 80
+        || path.ends_with('/')
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+    {
+        return None;
+    }
+    let valid_pos = |n: &str| {
+        !n.is_empty()
+            && n.len() <= 6
+            && matches!(n.as_bytes()[0], b'1'..=b'9')
+            && n.bytes().all(|b| b.is_ascii_digit())
+    };
+    if valid_pos(line) && col.map_or(true, valid_pos) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+/// 从编译期 `Location::file()` 与行号归一化出本 crate 脱敏相对坐标，排除第三方依赖与编译器路径。
+pub(crate) fn format_rust_location(file: &str, line: u32) -> Option<String> {
+    if line == 0 {
+        return None;
+    }
+    let normalized = file.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    if lower.contains("/.cargo/")
+        || lower.contains("/cargo_cache/")
+        || lower.contains("/registry/src/")
+        || lower.contains("/rustc/")
+    {
+        return None;
+    }
+    let rel = if normalized.starts_with("src/") {
+        normalized.as_str()
+    } else if let Some(rest) = normalized
+        .strip_prefix("src-tauri/")
+        .filter(|rest| rest.starts_with("src/"))
+    {
+        rest
+    } else if let Some(idx) = normalized.rfind("/src-tauri/src/") {
+        &normalized[idx + "/src-tauri/".len()..]
+    } else {
+        return None;
+    };
+    let candidate = format!("{rel}:{line}");
+    sanitize_location(Some(&candidate))
+}
+
+fn compute_error_fingerprint(
+    kind: &str,
+    code: &str,
+    scope: &str,
+    stage: &str,
+    action: Option<&str>,
+    reason: Option<&str>,
+    location: Option<&str>,
+    http_status: Option<u16>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let status = http_status.map(|s| s.to_string()).unwrap_or_default();
+    let payload = format!(
+        "v1|{kind}|{code}|{scope}|{stage}|{}|{}|{}|{status}",
+        action.unwrap_or(""),
+        reason.unwrap_or(""),
+        location.unwrap_or("")
+    );
+    hasher.update(payload.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -336,13 +493,23 @@ impl State {
             .ok()
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_else(|| "runtime".into());
+        let action = sanitize_action(input.action.as_deref());
+        let reason = sanitize_reason(input.reason.as_deref());
+        let location = sanitize_location(input.location.as_deref());
         let http_status = input
             .http_status
             .filter(|status| (100..=599).contains(status));
-        let key = match http_status {
-            Some(status) => format!("{code}:{scope}:{stage}:{status}"),
-            None => format!("{code}:{scope}:{stage}:"),
-        };
+        let fingerprint = compute_error_fingerprint(
+            "app_error",
+            &code,
+            &scope,
+            &stage,
+            action.as_deref(),
+            reason.as_deref(),
+            location.as_deref(),
+            http_status,
+        );
+        let key = fingerprint.clone();
         if self.error_windows.len() >= MAX_ERROR_KEYS && !self.error_windows.contains_key(&key) {
             return;
         }
@@ -353,11 +520,7 @@ impl State {
             .unwrap_or(1);
         let queued_position = if self.error_windows.contains_key(&key) {
             self.queue.iter().rposition(|event| {
-                event["name"] == "app_error"
-                    && event["properties"]["code"] == code
-                    && event["properties"]["scope"] == scope
-                    && event["properties"]["stage"] == stage
-                    && event["properties"]["httpStatus"].as_u64() == http_status.map(u64::from)
+                event["name"] == "app_error" && error_key(event) == key
             })
         } else {
             None
@@ -365,7 +528,12 @@ impl State {
         let previous_count = queued_position
             .and_then(|position| self.queue[position]["properties"]["count"].as_u64())
             .unwrap_or(0);
-        let next_count = previous_count.saturating_add(1);
+        if previous_count >= MAX_ERROR_COUNT_PER_EVENT {
+            return;
+        }
+        let next_count = previous_count
+            .saturating_add(1)
+            .min(MAX_ERROR_COUNT_PER_EVENT);
         let added_units = next_count
             .saturating_sub(previous_count)
             .min(u32::MAX as u64) as u32;
@@ -377,8 +545,18 @@ impl State {
             "code": code,
             "scope": scope,
             "stage": stage,
+            "fingerprint": fingerprint,
             "count": 1,
         });
+        if let Some(action) = action {
+            properties["action"] = json!(action);
+        }
+        if let Some(reason) = reason {
+            properties["reason"] = json!(reason);
+        }
+        if let Some(location) = location {
+            properties["location"] = json!(location);
+        }
         if let Some(status) = http_status {
             properties["httpStatus"] = json!(status);
         }
@@ -634,8 +812,14 @@ fn sanitize_flush_error(error: &str) -> String {
     "上报传输失败".to_string()
 }
 
-/// app_error 的聚合键：同键事件共用一条队列项与窗口计数（区分不同 httpStatus）。
+/// app_error 的聚合键：优先用聚类指纹，兼容升级前队列里无 fingerprint 的旧事件。
 fn error_key(event: &Value) -> String {
+    if let Some(fp) = event["properties"]["fingerprint"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        return fp.to_string();
+    }
     let status = event["properties"]["httpStatus"]
         .as_u64()
         .map(|value| value.to_string())
@@ -749,7 +933,25 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
         state.last_heartbeat_day = today();
     }
     if crash_count > 0 && state.notice_shown {
-        state.push("app_crash", json!({ "count": crash_count }));
+        let count = crash_count.min(MAX_ERROR_COUNT_PER_EVENT as usize);
+        let fp = compute_error_fingerprint(
+            "app_crash",
+            "",
+            "app",
+            "startup",
+            None,
+            Some("unclean_exit"),
+            None,
+            None,
+        );
+        state.push(
+            "app_crash",
+            json!({
+                "count": count,
+                "reason": "unclean_exit",
+                "fingerprint": fp,
+            }),
+        );
     }
     if !state.last_version.is_empty() && state.last_version != env!("CARGO_PKG_VERSION") {
         state.push(
@@ -871,19 +1073,60 @@ pub(crate) fn record_internal_error(
     code: ErrorCode,
     scope: ErrorScope,
     stage: ErrorStage,
+    action: Option<&str>,
+    reason: Option<&str>,
     retryable: Option<bool>,
 ) {
     record_error(TelemetryErrorInput {
         code,
         scope,
         stage,
+        action: action.map(str::to_string),
+        reason: reason.map(str::to_string),
+        location: None,
         http_status: None,
         retryable,
     });
 }
 
 /// panic 钩子专用非阻塞记录：只尝试 `try_lock`，拿不到锁直接跳过，避免 panic 发生在持锁期间引发死锁。
-pub(crate) fn record_panic_nonblocking() {
+/// 仅记录 `app_crash` 的静态编译相对坐标与封闭原因，绝不携带 panic 载荷原文。
+fn record_panic_into(state: &mut State, location: Option<String>) -> bool {
+    if !state.enabled || !state.notice_shown {
+        return false;
+    }
+    if state.error_day != today() {
+        state.error_day = today();
+        state.error_units_today = 0;
+    }
+    if state.error_units_today >= MAX_ERROR_UNITS_PER_DAY {
+        return false;
+    }
+    state.error_units_today = state.error_units_today.saturating_add(1);
+    let clean_location = sanitize_location(location.as_deref());
+    let fp = compute_error_fingerprint(
+        "app_crash",
+        "",
+        "app",
+        "runtime",
+        None,
+        Some("panic"),
+        clean_location.as_deref(),
+        None,
+    );
+    let mut properties = json!({
+        "count": 1,
+        "reason": "panic",
+        "fingerprint": fp,
+    });
+    if let Some(loc) = clean_location {
+        properties["location"] = json!(loc);
+    }
+    state.enqueue("app_crash", properties);
+    true
+}
+
+pub(crate) fn record_panic_nonblocking(location: Option<String>) {
     if !configured() {
         return;
     }
@@ -893,44 +1136,56 @@ pub(crate) fn record_panic_nonblocking() {
     let Some(state) = guard.as_mut() else {
         return;
     };
-    state.record_error(TelemetryErrorInput {
-        code: ErrorCode::Unclassified,
-        scope: ErrorScope::App,
-        stage: ErrorStage::Runtime,
-        http_status: None,
-        retryable: Some(false),
-    });
-    let _ = save(state);
+    if record_panic_into(state, location) {
+        let _ = save(state);
+    }
 }
 
-/// 发送失败只保留本地分类；经同一个已确认的队列上报，避免递归和原始错误外泄。
-pub fn record_flush_failure(result: &Result<(), String>) {
-    let (code, retryable) = match result {
-        Ok(()) => return,
+fn classify_flush_failure(result: &Result<(), String>) -> Option<TelemetryErrorInput> {
+    let http_status = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.strip_prefix("HTTP ")?.parse::<u16>().ok());
+    let (code, reason, retryable) = match result {
+        Ok(()) => return None,
         Err(error) if error.starts_with("HTTP ") => {
-            let status = error.trim_start_matches("HTTP ").parse::<u16>().ok();
+            let reason = match http_status {
+                Some(404) => "not_found",
+                Some(429) => "rate_limited",
+                Some(401 | 403) => "auth",
+                Some(s) if s >= 500 => "server_error",
+                _ => "invalid_input",
+            };
             (
                 ErrorCode::TelemetryHttp,
-                status.is_none_or(|status| status == 429 || status >= 500),
+                reason,
+                http_status.is_none_or(|status| status == 429 || status >= 500),
             )
         }
         Err(error)
             if error.contains("响应") || error.contains("拒绝") || error.contains("不完整") =>
         {
-            (ErrorCode::TelemetryResponse, false)
+            (ErrorCode::TelemetryResponse, "parse", false)
         }
-        Err(_) => (ErrorCode::TelemetryTransport, true),
+        Err(_) => (ErrorCode::TelemetryTransport, "network", true),
     };
-    record_error(TelemetryErrorInput {
+    Some(TelemetryErrorInput {
         code,
         scope: ErrorScope::Telemetry,
         stage: ErrorStage::Flush,
-        http_status: result
-            .as_ref()
-            .err()
-            .and_then(|error| error.strip_prefix("HTTP ")?.parse::<u16>().ok()),
+        action: Some("telemetry_flush".into()),
+        reason: Some(reason.into()),
+        location: None,
+        http_status,
         retryable: Some(retryable),
-    });
+    })
+}
+
+/// 发送失败只保留本地分类；经同一个已确认的队列上报，避免递归和原始错误外泄。
+pub fn record_flush_failure(result: &Result<(), String>) {
+    if let Some(input) = classify_flush_failure(result) {
+        record_error(input);
+    }
 }
 
 pub fn update_check() {
@@ -1061,6 +1316,9 @@ mod tests {
             code: ErrorCode::Update,
             scope: ErrorScope::AppUpdate,
             stage: ErrorStage::Update,
+            action: Some("check_update".into()),
+            reason: Some("server_error".into()),
+            location: Some("src/update.rs:88".into()),
             http_status: Some(503),
             retryable: Some(true),
         }
@@ -1216,12 +1474,23 @@ mod tests {
         assert!(event["properties"].get("path").is_none());
         assert!(serde_json::to_string(event).unwrap().len() < 2048);
 
-        // 不同 httpStatus 独立聚合，不能互相覆盖。
+        assert_eq!(event["properties"]["scope"], "app_update");
+        assert_eq!(event["properties"]["action"], "check_update");
+        assert_eq!(event["properties"]["reason"], "server_error");
+        assert_eq!(event["properties"]["location"], "src/update.rs:88");
+        let fp = event["properties"]["fingerprint"].as_str().unwrap();
+        assert_eq!(fp.len(), 16);
+        assert!(fp.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+
+        // 不同 httpStatus 或不同 action 独立聚合，不能互相覆盖。
         state.record_error_at(
             TelemetryErrorInput {
                 code: ErrorCode::Update,
                 scope: ErrorScope::AppUpdate,
                 stage: ErrorStage::Update,
+                action: Some("check_update".into()),
+                reason: Some("rate_limited".into()),
+                location: None,
                 http_status: Some(429),
                 retryable: Some(true),
             },
@@ -1232,6 +1501,97 @@ mod tests {
         assert_eq!(state.queue[0]["properties"]["count"], 2);
         assert_eq!(state.queue[1]["properties"]["httpStatus"], 429);
         assert_eq!(state.queue[1]["properties"]["count"], 1);
+        assert_ne!(
+            state.queue[0]["properties"]["fingerprint"],
+            state.queue[1]["properties"]["fingerprint"]
+        );
+    }
+
+    #[test]
+    fn diagnostic_fields_drop_sensitive_paths_tokens_and_unknown_reasons() {
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        state.error_day = today();
+        state.record_error_at(
+            TelemetryErrorInput {
+                code: ErrorCode::Ipc,
+                scope: ErrorScope::Ipc,
+                stage: ErrorStage::Ipc,
+                action: Some("read C:\\Users\\alice\\secret.txt".into()),
+                reason: Some("Bearer sk-secret-123456".into()),
+                location: Some("C:/Users/alice/app/src/main.rs:42".into()),
+                http_status: None,
+                retryable: Some(false),
+            },
+            2_000,
+        );
+        assert_eq!(state.queue.len(), 1);
+        let props = &state.queue[0]["properties"];
+        assert!(props.get("action").is_none());
+        assert!(props.get("reason").is_none());
+        assert!(props.get("location").is_none());
+        let raw = serde_json::to_string(props).unwrap();
+        assert!(!raw.contains("alice") && !raw.contains("secret") && !raw.contains("Bearer"));
+
+        // Rust 编译器 panic 路径归一化：剥离工作区与盘符前缀，只留 src/...:行号
+        assert_eq!(
+            format_rust_location("F:\\personalProject\\ompDesktop\\src-tauri\\src\\telemetry.rs", 412),
+            Some("src/telemetry.rs:412".into())
+        );
+        assert_eq!(
+            format_rust_location("src\\logging.rs", 143),
+            Some("src/logging.rs:143".into())
+        );
+        assert_eq!(
+            format_rust_location("src-tauri\\src\\telemetry.rs", 412),
+            Some("src/telemetry.rs:412".into())
+        );
+        assert_eq!(
+            format_rust_location("C:\\Users\\alice\\secret.rs", 12),
+            None
+        );
+        let flush_404 = classify_flush_failure(&Err("HTTP 404".into())).expect("HTTP 404 应产出错误分类");
+        assert_eq!(flush_404.reason.as_deref(), Some("not_found"));
+        assert_eq!(flush_404.http_status, Some(404));
+        assert_eq!(flush_404.retryable, Some(false));
+        // 第三方依赖 crate、编译器路径与零行号必须拒绝，避免误报为本项目源码
+        assert_eq!(
+            format_rust_location(
+                "C:\\Users\\alice\\.cargo\\registry\\src\\index.crates.io-123\\tokio-1.0.0\\src\\runtime\\mod.rs",
+                88
+            ),
+            None
+        );
+        assert_eq!(
+            format_rust_location("/rustc/abc123/library/core/src/panicking.rs", 42),
+            None
+        );
+        assert_eq!(format_rust_location("src/logging.rs", 0), None);
+        assert_eq!(sanitize_action(Some("C:Users")), None);
+        assert_eq!(sanitize_action(Some("123456")), None);
+        assert_eq!(sanitize_location(Some("assets/app.js:0:1")), None);
+        assert_eq!(sanitize_location(Some("assets/app.js:12:0")), None);
+    }
+
+    #[test]
+    fn merged_error_count_caps_at_server_limit_and_panic_respects_daily_quota() {
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        state.error_day = today();
+        state.record_error_at(error_input(), 1_000);
+        // 模拟跨日场景下旧队列项已到服务端 1000 上限：后续报错不得将其推高到 1001 导致 400 拒收
+        state.queue[0]["properties"]["count"] = json!(MAX_ERROR_COUNT_PER_EVENT);
+        state.record_error_at(error_input(), 2_000);
+        assert_eq!(
+            state.queue[0]["properties"]["count"].as_u64(),
+            Some(MAX_ERROR_COUNT_PER_EVENT)
+        );
+
+        // panic 记录必须受每日配额约束，防止 catch_unwind 循环打爆离线队列
+        state.error_units_today = MAX_ERROR_UNITS_PER_DAY;
+        let queued_before = state.queue.len();
+        assert!(!record_panic_into(&mut state, Some("src/logging.rs:143".into())));
+        assert_eq!(state.queue.len(), queued_before);
     }
 
     #[test]
@@ -1330,16 +1690,15 @@ mod tests {
         .is_err());
     }
 
-    /// ErrorScope 是 `#[serde(rename_all = "lowercase")]`：AppUpdate 的线上值
-    /// 是 `appupdate`，不带下划线。前端映射与这里不一致会静默反序列化失败。
+    /// ErrorScope::AppUpdate 显式映射为 `app_update`，与 OmniDo analytics 白名单一致。
     #[test]
-    fn error_scope_uses_lowercase_without_underscore() {
+    fn error_scope_app_update_matches_collector_contract() {
         assert!(serde_json::from_value::<TelemetryErrorInput>(json!({
-            "code": "UPDATE", "scope": "appupdate", "stage": "update"
+            "code": "UPDATE", "scope": "app_update", "stage": "update"
         }))
         .is_ok());
         assert!(serde_json::from_value::<TelemetryErrorInput>(json!({
-            "code": "UPDATE", "scope": "app_update", "stage": "update"
+            "code": "UPDATE", "scope": "appupdate", "stage": "update"
         }))
         .is_err());
     }

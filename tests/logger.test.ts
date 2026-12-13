@@ -114,6 +114,13 @@ describe('logger 元数据与全局错误采集', () => {
     const { installLogger, flushLogWritesForTest } = await import('@/services/logger')
     installLogger()
 
+    const img = document.createElement('img')
+    img.setAttribute('src', 'https://cdn.example/broken.png')
+    document.body.appendChild(img)
+    // 真实浏览器中资源加载失败的 error 事件不冒泡，只能由 window 捕获阶段监听截获
+    img.dispatchEvent(new Event('error', { bubbles: false }))
+    img.remove()
+
     const resourceEvent = new Event('error')
     Object.defineProperty(resourceEvent, 'target', { value: resourceTarget('STYLE', 'https://cdn.example/app.css') })
     window.dispatchEvent(resourceEvent)
@@ -129,13 +136,27 @@ describe('logger 元数据与全局错误采集', () => {
     window.dispatchEvent(cspEvent)
 
     const errorLogs = nativeError.mock.calls.map(([line]) => String(line))
-    expect(errorLogs[0]).toContain('[resource] 资源加载失败：style: https://cdn.example/app.css')
-    expect(errorLogs[1]).toContain('app.js:9:4')
-    expect(errorLogs[1]).toContain('脚本 stack 标识')
-    expect(errorLogs[2]).toContain('[csp] 内容安全策略违规')
-    expect(errorLogs[2]).toContain('script-src')
-    expect(errorLogs[2]).toContain('blocked.example')
+    expect(errorLogs[0]).toContain('[resource] 资源加载失败：img: https://cdn.example/broken.png')
+    expect(errorLogs[1]).toContain('[resource] 资源加载失败：style: https://cdn.example/app.css')
+    expect(errorLogs[2]).toContain('app.js:9:4')
+    expect(errorLogs[2]).toContain('脚本 stack 标识')
+    expect(errorLogs[3]).toContain('[csp] 内容安全策略违规')
+    expect(errorLogs[3]).toContain('script-src')
+    expect(errorLogs[3]).toContain('blocked.example')
     await flushLogWritesForTest()
+  })
+
+  it('捕获阶段忽略非资源子元素的 error 事件，不误报为 window 脚本异常', async () => {
+    const { installLogger, flushLogWritesForTest } = await import('@/services/logger')
+    installLogger()
+
+    const div = document.createElement('div')
+    document.body.appendChild(div)
+    div.dispatchEvent(new Event('error', { bubbles: false }))
+    div.remove()
+    await flushLogWritesForTest()
+
+    expect(nativeError).not.toHaveBeenCalled()
   })
 
   it('ResizeObserver 循环告警不落盘：它是浏览器良性提示', async () => {

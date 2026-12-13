@@ -97,7 +97,7 @@ export async function invokeCommand<T>(cmd: string, args?: EventPayload): Promis
     if (isExpectedFailure(cmd, err.message)) {
       logExpectedFailure(cmd, err.message)
     } else {
-      logError('invoke', `命令 ${cmd} 失败`, { message: err.message })
+      logError('invoke', `命令 ${cmd} 失败`, { command: cmd, message: err.message })
     }
     throw err
   }

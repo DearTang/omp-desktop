@@ -130,6 +130,9 @@ pub fn install_panic_hook() {
             .location()
             .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
             .unwrap_or_else(|| "<未知位置>".to_string());
+        let telemetry_location = info
+            .location()
+            .and_then(|loc| crate::telemetry::format_rust_location(loc.file(), loc.line()));
         let message = format!("Rust panic @ {location}：{info}");
         log::error!("{message}");
         // 兜底：直接追加到日志目录下的 panic.log。
@@ -140,7 +143,7 @@ pub fn install_panic_hook() {
         // 线索就丢了（实测 Windows 事件日志里只有 0xc0000409，没有 panic 文本）。
         // 直接用 std::fs 写：不依赖任何插件，且不持锁，abort 前一定落盘。
         write_panic_fallback(&message);
-        crate::telemetry::record_panic_nonblocking();
+        crate::telemetry::record_panic_nonblocking(telemetry_location);
         PANIC_HOOK_ACTIVE.store(0, Ordering::SeqCst);
         previous(info);
     }));

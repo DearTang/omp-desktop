@@ -268,6 +268,8 @@ pub fn run() {
                     telemetry::ErrorCode::Unclassified,
                     telemetry::ErrorScope::App,
                     telemetry::ErrorStage::Startup,
+                    Some("workflow_init"),
+                    Some("io"),
                     Some(false),
                 );
             }

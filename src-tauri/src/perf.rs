@@ -413,6 +413,29 @@ struct ProcUsage {
     commit_bytes: u64,
 }
 
+/// 从 root 向下展开全部后代（含自身），保证父节点排在直接子节点之前。
+///
+/// Windows 下父进程退出后存活子进程的 `th32ParentProcessID` 不会清零，一旦该 PID
+/// 被系统复用到后代进程就会在父子表里成环；必须用 `seen` 判重，否则 DFS 死循环
+/// 把 `Vec<u32>` 撑爆到 64 GiB 触发 `rust_oom`（0xc0000409）直接杀掉桌面端进程。
+#[cfg(any(windows, test))]
+fn collect_tree_pids(root: u32, children: &HashMap<u32, Vec<u32>>) -> Vec<u32> {
+    let mut out = vec![root];
+    let mut seen = HashSet::from([root]);
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        if let Some(kids) = children.get(&cur) {
+            for &kid in kids {
+                if seen.insert(kid) {
+                    out.push(kid);
+                    stack.push(kid);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 按 pid 展开 root 的整棵后代树，把树内各进程的工作集 / 提交量求和。
 ///
 /// 树外的进程一律不算：会话之间不串账（两条会话各自拉起的 MCP 与浏览器
@@ -490,8 +513,9 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::{
-        aggregate_subtree, cpu_percent_of, AppPerfSnapshot, Baseline, PerfCategoryStat,
-        PerfProcess, PerfSession, ProcCategory, ProcSample, ProcUsage, BASELINE, TOP_N,
+        aggregate_subtree, collect_tree_pids, cpu_percent_of, AppPerfSnapshot, Baseline,
+        PerfCategoryStat, PerfProcess, PerfSession, ProcCategory, ProcSample, ProcUsage, BASELINE,
+        TOP_N,
     };
     use crate::lock_util::lock;
     use std::collections::HashMap;
@@ -542,26 +566,6 @@ mod platform {
             CloseHandle(snapshot);
             out
         }
-    }
-
-    /// 从当前进程向下展开全部子孙（含自身）。
-    fn tree_pids(table: &[(u32, u32, String)]) -> Vec<u32> {
-        let root = std::process::id();
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (pid, ppid, _) in table {
-            children.entry(*ppid).or_default().push(*pid);
-        }
-        let mut out = vec![root];
-        let mut stack = vec![root];
-        while let Some(cur) = stack.pop() {
-            if let Some(kids) = children.get(&cur) {
-                for kid in kids {
-                    out.push(*kid);
-                    stack.push(*kid);
-                }
-            }
-        }
-        out
     }
 
     /// 读进程命令行。取不到就返回空串（权限不足 / 已退出）——归类会退回到
@@ -776,12 +780,12 @@ mod platform {
             .map(|(pid, _, name)| (*pid, name.clone()))
             .collect();
         let parents: HashMap<u32, u32> = table.iter().map(|(pid, ppid, _)| (*pid, *ppid)).collect();
-        let pids = tree_pids(&table);
-        // 父子表（pid → 子 pid 列表）：会话子树聚合要用
+        // 父子表（pid → 子 pid 列表）：整树展开与会话子树聚合共用同一份
         let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
         for (pid, ppid, _) in &table {
             children.entry(*ppid).or_default().push(*pid);
         }
+        let pids = collect_tree_pids(std::process::id(), &children);
 
         let mut procs: HashMap<u32, ProcSample> = HashMap::with_capacity(pids.len());
         let mut total_ws = 0u64;
@@ -1108,6 +1112,32 @@ mod tests {
         );
 
         assert_eq!(aggregate_subtree(10, &children, &usage), (2, 2, 2));
+    }
+
+    /// Windows PID 复用会把父子表连成环或自环：整树展开必须去重终止，
+    /// 否则 `Vec<u32>` 无限扩张触发 `rust_oom`（0xc0000409）直接杀进程。
+    #[test]
+    fn 进程树展开遇父子环与自环时不死循环且不重复() {
+        use super::collect_tree_pids;
+        use std::collections::HashMap;
+
+        // 10 -> 11 -> 12，且 12 -> 11（子树内 PID 复用成环）、12 -> 10（回指根）、
+        // 11 -> 11（自环）、10 -> [11, 11, 13]（重复边 + 正常兄弟节点）
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        children.insert(10, vec![11, 11, 13]);
+        children.insert(11, vec![11, 12]);
+        children.insert(12, vec![11, 10]);
+        children.insert(13, vec![14]);
+
+        let pids = collect_tree_pids(10, &children);
+        assert_eq!(pids.len(), 5);
+        assert_eq!(pids[0], 10);
+        // 每个节点只出现一次，且父节点一定出现在其直接子节点之前（供 category 继承）
+        let pos = |p: u32| pids.iter().position(|&x| x == p).expect("节点必须在结果中");
+        assert!(pos(10) < pos(11));
+        assert!(pos(10) < pos(13));
+        assert!(pos(11) < pos(12));
+        assert!(pos(13) < pos(14));
     }
 
     /// 归类判据：MCP 优先于名字特征（codegraph 名字带 "codegraph" 但它是 MCP），

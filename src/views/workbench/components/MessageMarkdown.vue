@@ -40,7 +40,6 @@ function cacheLocalImage(path: string, dataUrl: string): void {
 function resolveLocalImagePath(src: string, cwd: string): string {
   const trimmed = src.trim()
   if (!trimmed || /^(?:data:|https?:|blob:)/i.test(trimmed)) return ''
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^file:/i.test(trimmed)) return ''
   let raw = trimmed
   if (/^file:\/\//i.test(raw)) {
     raw = raw.replace(/^file:\/\//i, '')
@@ -51,6 +50,9 @@ function resolveLocalImagePath(src: string, cwd: string): string {
   } catch {
     // 非法百分号编码保持原样，交给后端报错
   }
+  // `X:` 是 Windows 盘符而不是协议：`F:/tmp/a.png` 与 `C:\pics\a.jpg`（markdown-it
+  // 把反斜杠写成 `%5C`，所以必须解码后再判）都要落到下面的本地路径分支
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw) && !/^[a-z]:[\\/]/i.test(raw)) return ''
   if (/^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('/') || raw.startsWith('\\\\')) return raw
   const base = cwd.trim()
   if (!base) return ''

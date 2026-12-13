@@ -283,6 +283,18 @@ async function loadRenderer(): Promise<(text: string) => string> {
   md.renderer.rules.code_inline = (tokens, idx) => `<code>${linkifyInlineCode(tokens[idx].content)}</code>`
 
   const purify = domPurifyModule.default
+  // 盘符绝对路径的本地图片（`F:/tmp/a.png`）必须原样通过净化：地址白名单只认协议与
+  // 相对地址，`F:` 会被当成未知协议而整个删掉 src，消息里只剩替代文字的破图。
+  // 单字母盘符不可能是可执行协议，所以对且仅对这一个属性跳过地址检查。
+  purify.addHook('uponSanitizeAttribute', (node, hookEvent) => {
+    if (
+      node instanceof HTMLImageElement
+      && hookEvent.attrName === 'src'
+      && /^[a-z]:(?:[\\/]|%5c)/i.test(hookEvent.attrValue.trim())
+    ) {
+      hookEvent.forceKeepAttr = true
+    }
+  })
   // AI 输出中的链接统一新窗口打开：webview 内同窗导航会把整个应用替换掉
   purify.addHook('afterSanitizeAttributes', (node) => {
     if (node instanceof HTMLAnchorElement && node.getAttribute('href')) {

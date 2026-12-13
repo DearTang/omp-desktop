@@ -114,13 +114,28 @@ foreach ($p in $all) {
 }
 
 $tree = New-Object System.Collections.Generic.List[object]
+$seen = @{}
 $stack = New-Object System.Collections.Stack
-foreach ($r in $roots) { $stack.Push($r) }
+foreach ($r in $roots) {
+  $rid = [int]$r.ProcessId
+  if (-not $seen.ContainsKey($rid)) {
+    $seen[$rid] = $true
+    $stack.Push($r)
+  }
+}
 while ($stack.Count -gt 0) {
   $cur = $stack.Pop()
   $tree.Add($cur)
   $key = [int]$cur.ProcessId
-  if ($children.ContainsKey($key)) { foreach ($c in $children[$key]) { $stack.Push($c) } }
+  if ($children.ContainsKey($key)) {
+    foreach ($c in $children[$key]) {
+      $cid = [int]$c.ProcessId
+      if (-not $seen.ContainsKey($cid)) {
+        $seen[$cid] = $true
+        $stack.Push($c)
+      }
+    }
+  }
 }
 
 $totalWs = ($tree | Measure-Object WorkingSetSize -Sum).Sum

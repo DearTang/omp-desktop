@@ -404,7 +404,7 @@ export function resetLogAggregatesForTest(): void {
 }
 
 function emit(level: LogLevel, scope: string, message: string, extra?: unknown): void {
-  if (level === 'error') reportTelemetryError(scope, extra)
+  if (level === 'error') reportTelemetryError(scope, extra, message)
   if ((level === 'warn' || level === 'error') && suppressAggregate(level, scope, message)) return
   const enriched = level === 'warn' || level === 'error' ? withViewContext(extra) : extra
   output(level, scope, message, enriched)
@@ -477,26 +477,35 @@ export function installLogger(): void {
     emit('warn', 'console', args.map(argToString).join(' '))
   }
 
+  // 资源加载失败的 error 事件不冒泡，必须挂在捕获阶段才能截获 <img>/<script>/<link> 失败；
+  // 普通脚本异常直接派发在 window 自身，捕获阶段同样只触发一次。
   window.addEventListener('error', (event) => {
     // ResizeObserver 的循环告警是浏览器良性提示：布局稳定后会自行收敛，不是应用故障。
     // 落盘或上报只会淹没真错误（2026-12 取证：一周 6.5 万条，占 ERROR 总量 95%）
     if (typeof event.message === 'string' && event.message.startsWith('ResizeObserver loop')) return
     const resource = resourceName(event.target)
     if (resource) {
-      emit('error', 'resource', `资源加载失败：${resource}`)
+      const resourceTag = resource.split(':')[0]
+      emit('error', 'resource', `资源加载失败：${resource}`, { resourceTag })
       return
     }
+    // 捕获阶段会收到所有 DOM 子节点的非冒泡 error 事件；非资源标签的节点事件不属于 window 脚本异常。
+    if (event.target instanceof Node) return
     const error = event.error
     emit('error', 'window', event.message || '脚本异常', {
       source: `${event.filename}:${event.lineno}:${event.colno}`,
-      ...(error instanceof Error ? { stack: error.stack } : {}),
+      ...(error instanceof Error
+        ? { name: error.name, message: error.message, stack: error.stack }
+        : { message: event.message }),
     })
-  })
+  }, true)
   window.addEventListener('unhandledrejection', (event) => {
     const reason = event.reason
     // 带上堆栈：只有一行文案时无法定位是谁漏了 catch（现存「会话已关闭」即如此）
     emit('error', 'promise', `未处理的 Promise 拒绝：${argToString(reason)}`, {
-      ...(reason instanceof Error && reason.stack ? { stack: reason.stack } : {}),
+      ...(reason instanceof Error
+        ? { name: reason.name, message: reason.message, ...(reason.stack ? { stack: reason.stack } : {}) }
+        : { message: argToString(reason) }),
     })
   })
   window.addEventListener('securitypolicyviolation', (event) => {

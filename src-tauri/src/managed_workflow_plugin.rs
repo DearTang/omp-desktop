@@ -69,6 +69,8 @@ pub(crate) fn spawn_startup_ensure() {
                 crate::telemetry::ErrorCode::Unclassified,
                 crate::telemetry::ErrorScope::App,
                 crate::telemetry::ErrorStage::Startup,
+                Some("managed_workflow_plugin"),
+                Some("process"),
                 Some(true),
             );
         }

@@ -532,14 +532,21 @@ export interface TelemetryStatus {
 export type TelemetryErrorCode =
   | 'UNCLASSIFIED' | 'IPC' | 'NETWORK' | 'RENDER' | 'RESOURCE' | 'CSP' | 'VUE'
   | 'UPDATE' | 'TELEMETRY_TRANSPORT' | 'TELEMETRY_HTTP' | 'TELEMETRY_RESPONSE' | 'TELEMETRY_STATE'
-export type TelemetryErrorScope = 'app' | 'window' | 'logger' | 'appupdate' | 'telemetry' | 'ipc' | 'ui' | 'unknown'
+export type TelemetryErrorScope = 'app' | 'window' | 'logger' | 'app_update' | 'telemetry' | 'ipc' | 'ui' | 'unknown'
 export type TelemetryErrorStage = 'startup' | 'runtime' | 'update' | 'flush' | 'ipc' | 'render'
+export type TelemetryErrorReason =
+  | 'not_found' | 'timeout' | 'network' | 'tls' | 'auth' | 'permission' | 'missing_config'
+  | 'parse' | 'io' | 'process' | 'rate_limited' | 'server_error' | 'invalid_input'
+  | 'type_error' | 'reference_error' | 'dom_error' | 'aborted' | 'panic' | 'unclean_exit' | 'unknown'
 
-/** 只传分类，不传 message、stack、路径或 URL。 */
+/** 只传封闭分类与脱敏静态坐标，不传 message、stack、路径或 URL。 */
 export interface TelemetryErrorInput {
   code: TelemetryErrorCode
   scope: TelemetryErrorScope
   stage: TelemetryErrorStage
+  action?: string
+  reason?: TelemetryErrorReason
+  location?: string
   httpStatus?: number
   retryable?: boolean
 }
