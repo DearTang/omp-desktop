@@ -151,7 +151,7 @@ let logoutAccountsMock: EventPayload[] = [
     credentialId: 1,
     provider: 'anthropic',
     label: 'Claude Pro',
-    detail: 'argus@example.com',
+    detail: 'demo@example.com',
     type: 'oauth',
     active: true,
   },
@@ -817,7 +817,7 @@ const MOCK_CAPABILITIES: EventPayload = {
   mcpServers: [
     { name: 'example-stdio', transport: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '.'], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
     { name: 'chrome-devtools', transport: 'stdio', command: 'chrome-devtools-mcp', args: [], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
-    { name: 'myshell', transport: 'stdio', command: 'E:\\Program Files\\MyShell\\myshell-mcp.exe', args: [], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
+    { name: 'ssh-gateway', transport: 'stdio', command: 'npx', args: ['-y', '@example/mcp-ssh'], url: null, envKeys: [], enabled: true, source: 'user', filePath: 'C:\\Users\\you\\.omp\\agent\\mcp.json' },
   ],
   skills: [
     { name: 'demo-skill', description: '预览用技能示例（mock）', dir: 'C:\\Users\\you\\.omp\\agent\\skills\\demo-skill', source: 'user', disabled: false },
@@ -1151,7 +1151,7 @@ function buildMockUsageStats(): EventPayload {
     ['claude-sonnet-4-6', 'anthropic'],
     ['gpt-5.2', 'openai'],
   ]
-  const projects = ['F:\\projects\\ompDesktop', 'F:\\work\\data-pipeline', 'C:\\Users\\demo\\scratch']
+  const projects = ['C:\\Users\\demo\\web-app', 'C:\\Users\\demo\\api-service', 'C:\\Users\\demo\\scratch']
   const buckets: EventPayload[] = []
   const sessions: EventPayload[] = []
   const today = new Date()

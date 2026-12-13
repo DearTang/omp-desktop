@@ -2,7 +2,7 @@
  * 从 CHANGELOG.md 抽取指定版本小节，写成 release notes 文件。
  * 用法：node scripts/extract-release-notes.mjs <version>
  */
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 
 const version = process.argv[2]
 if (!version) {
@@ -22,6 +22,7 @@ const rest = text.slice(start + heading.length)
 const next = rest.indexOf('\n## ')
 const section = (next < 0 ? rest : rest.slice(0, next)).trim()
 
-const out = `.release-notes-${version}.md`
+mkdirSync('docs/release-notes', { recursive: true })
+const out = `docs/release-notes/v${version}.md`
 writeFileSync(out, `${heading}${section}\n`)
 console.log(`[extract] ${out}  (${section.length + heading.length} 字符)`)

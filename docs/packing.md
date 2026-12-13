@@ -104,7 +104,10 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
      NSIS 工具链，删掉 `%LOCALAPPDATA%\tauri\nsis-3.13` 后重跑即可。
 5. **提交 + 推送** — release 提交只装 `src-tauri/Cargo.toml`、`package.json`、
    `src-tauri/tauri.conf.json`、`src-tauri/Cargo.lock`、`CHANGELOG.md`、
-   `RELEASE_NOTES_STAGING.md`、`.release-notes-*.md`；**功能代码必须先行单独提交**，
+   `RELEASE_NOTES_STAGING.md` 及对应版本的 release notes 文件（历史版本已统一归档于
+   `docs/release-notes/v<版本号>.md`，`scripts/extract-release-notes.mjs` 默认输出到该目录；
+   全局 `myTools-packageTauri` 技能若未同步修改，发版时仍会在根目录生成 `.release-notes-<版本号>.md`，
+   发完后可随手 `git mv` 归入 `docs/release-notes/`）；**功能代码必须先行单独提交**，
    否则脚本硬拦并列出未提交文件——构建读工作区、tag 只装清单，两者不一致会产出
    「安装包有、仓库没有」的错位版本。commit `release: vX.Y.Z`，push `origin main`，
    打 tag `vX.Y.Z` 一并推送。推送前脚本会再 fetch 一次，远端领先则停下。

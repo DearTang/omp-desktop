@@ -11,3 +11,5 @@
 ## 待发布条目
 
 baseline: v2.8.1
+
+- 🛠️ 整理历史发布说明至 docs/release-notes/，重写 README 主页并补充脱敏演示截图
