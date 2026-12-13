@@ -169,21 +169,9 @@ pnpm check            # 完整发布前门禁（版本 + 双端构建 + 类型 +
 
 ## 架构概览
 
-```mermaid
-flowchart LR
-  UI["Vue 3 工作台 / 设置中心<br/>(桌面 WebView + 远程 Web 共用)"]
-  Bridge["命令与事件桥接层<br/>src/api/omp/"]
-  Rust["Tauri v2 Rust 后端<br/>src-tauri/src/"]
-  OMP["本地 omp --mode rpc<br/>(NDJSON over stdio)"]
-  PTY["portable-pty<br/>本地终端"]
-  Relay["远程中转服务<br/>deploy/remote-relay/"]
-
-  UI <--> Bridge
-  Bridge <-->|"Tauri IPC / 远程通道"| Rust
-  Rust <--> OMP
-  Rust <--> PTY
-  Rust -.->|"外拨加密通道"| Relay
-```
+<p align="center">
+  <img src="docs/screenshots/architecture.svg" alt="OMP Desktop 架构概览" width="100%" />
+</p>
 
 ### 目录结构
 

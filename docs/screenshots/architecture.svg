@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 992 340" width="992" height="340" role="img" aria-label="OMP Desktop 架构概览">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="arrow-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-end-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#10b981"/>
+    </marker>
+    <marker id="arrow-end-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#f59e0b"/>
+    </marker>
+    <style>
+      .t-title { font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 14px; font-weight: 600; fill: #f1f5f9; }
+      .t-sub { font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 11.5px; fill: #94a3b8; }
+      .t-code { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-size: 11px; fill: #7dd3fc; }
+      .t-badge { font-family: ui-monospace, 'Cascadia Code', Consolas, monospace; font-size: 10px; font-weight: 600; letter-spacing: 0.6px; }
+      .t-edge { font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 11px; fill: #cbd5e1; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="990" height="338" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Subtle header caption -->
+  <text x="28" y="32" class="t-badge" fill="#64748b">OMP DESKTOP ARCHITECTURE</text>
+  <line x1="28" y1="42" x2="964" y2="42" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Node 1: UI -->
+  <g>
+    <rect x="28" y="114" width="208" height="124" rx="10" fill="#161b22" stroke="#10b981" stroke-width="1.5"/>
+    <rect x="42" y="128" width="76" height="18" rx="4" fill="#064e3b"/>
+    <text x="80" y="140.5" text-anchor="middle" class="t-badge" fill="#34d399">FRONTEND</text>
+    <text x="132" y="168" text-anchor="middle" class="t-title">Vue 3 工作台 / 设置中心</text>
+    <text x="132" y="191" text-anchor="middle" class="t-sub">桌面 WebView 与远程 Web 共用</text>
+    <text x="132" y="218" text-anchor="middle" class="t-code">src/views/ · src/mobile/</text>
+  </g>
+
+  <!-- Edge: UI <-> Bridge -->
+  <line x1="242" y1="176" x2="278" y2="176" stroke="#10b981" stroke-width="1.8" marker-start="url(#arrow-end-green)" marker-end="url(#arrow-end-green)"/>
+
+  <!-- Node 2: Bridge -->
+  <g>
+    <rect x="284" y="124" width="166" height="104" rx="10" fill="#161b22" stroke="#38bdf8" stroke-width="1.5"/>
+    <rect x="298" y="138" width="60" height="18" rx="4" fill="#0c4a6e"/>
+    <text x="328" y="150.5" text-anchor="middle" class="t-badge" fill="#7dd3fc">BRIDGE</text>
+    <text x="367" y="178" text-anchor="middle" class="t-title">命令与事件桥接层</text>
+    <text x="367" y="206" text-anchor="middle" class="t-code">src/api/omp/</text>
+  </g>
+
+  <!-- Edge: Bridge <-> Rust -->
+  <line x1="456" y1="176" x2="550" y2="176" stroke="#64748b" stroke-width="1.8" marker-start="url(#arrow-end)" marker-end="url(#arrow-end)"/>
+  <text x="503" y="156" text-anchor="middle" class="t-edge">Tauri IPC</text>
+  <text x="503" y="197" text-anchor="middle" class="t-sub">远程指令通道</text>
+
+  <!-- Node 3: Rust Core -->
+  <g>
+    <rect x="556" y="114" width="178" height="124" rx="10" fill="#161b22" stroke="#f59e0b" stroke-width="1.5"/>
+    <rect x="570" y="128" width="96" height="18" rx="4" fill="#451a03"/>
+    <text x="618" y="140.5" text-anchor="middle" class="t-badge" fill="#fbbf24">TAURI CORE</text>
+    <text x="645" y="168" text-anchor="middle" class="t-title">Tauri v2 Rust 后端</text>
+    <text x="645" y="191" text-anchor="middle" class="t-sub">权限分级 · 脱敏 · 进程托管</text>
+    <text x="645" y="218" text-anchor="middle" class="t-code">src-tauri/src/</text>
+  </g>
+
+  <!-- Edges: Rust -> OMP / PTY / Relay -->
+  <path d="M 738 150 C 768 150, 768 96, 798 96" fill="none" stroke="#64748b" stroke-width="1.8" marker-start="url(#arrow-end)" marker-end="url(#arrow-end)"/>
+  <line x1="740" y1="176" x2="796" y2="176" stroke="#64748b" stroke-width="1.8" marker-start="url(#arrow-end)" marker-end="url(#arrow-end)"/>
+  <path d="M 738 202 C 768 202, 768 264, 798 264" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrow-end-amber)"/>
+  <text x="765" y="286" text-anchor="middle" class="t-sub" fill="#fbbf24">外拨加密</text>
+
+  <!-- Node 4a: OMP RPC -->
+  <g>
+    <rect x="802" y="58" width="162" height="76" rx="10" fill="#161b22" stroke="#475569" stroke-width="1.4"/>
+    <text x="883" y="88" text-anchor="middle" class="t-title">omp --mode rpc</text>
+    <text x="883" y="112" text-anchor="middle" class="t-sub">NDJSON over stdio</text>
+  </g>
+
+  <!-- Node 4b: PTY -->
+  <g>
+    <rect x="802" y="146" width="162" height="76" rx="10" fill="#161b22" stroke="#475569" stroke-width="1.4"/>
+    <text x="883" y="176" text-anchor="middle" class="t-title">portable-pty</text>
+    <text x="883" y="200" text-anchor="middle" class="t-sub">本地内嵌终端</text>
+  </g>
+
+  <!-- Node 4c: Relay -->
+  <g>
+    <rect x="802" y="234" width="162" height="76" rx="10" fill="#161b22" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="5 3"/>
+    <text x="883" y="264" text-anchor="middle" class="t-title">远程中转服务</text>
+    <text x="883" y="288" text-anchor="middle" class="t-code">deploy/remote-relay/</text>
+  </g>
+</svg>
