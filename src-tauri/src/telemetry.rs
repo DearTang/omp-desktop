@@ -308,6 +308,9 @@ impl State {
     }
 
     fn record_error(&mut self, input: TelemetryErrorInput) {
+        if !configured() {
+            return;
+        }
         self.record_error_at(input, now_millis());
     }
 
@@ -467,6 +470,9 @@ fn record(name: &str, properties: Value) {
 }
 
 fn record_error(input: TelemetryErrorInput) {
+    if !configured() {
+        return;
+    }
     let Ok(mut guard) = STATE.lock() else { return };
     let Some(state) = guard.as_mut() else { return };
     state.record_error(input);
@@ -878,6 +884,9 @@ pub(crate) fn record_internal_error(
 
 /// panic 钩子专用非阻塞记录：只尝试 `try_lock`，拿不到锁直接跳过，避免 panic 发生在持锁期间引发死锁。
 pub(crate) fn record_panic_nonblocking() {
+    if !configured() {
+        return;
+    }
     let Ok(mut guard) = STATE.try_lock() else {
         return;
     };
@@ -1223,6 +1232,19 @@ mod tests {
         assert_eq!(state.queue[0]["properties"]["count"], 2);
         assert_eq!(state.queue[1]["properties"]["httpStatus"], 429);
         assert_eq!(state.queue[1]["properties"]["count"], 1);
+    }
+
+    #[test]
+    fn unconfigured_build_does_not_queue_errors() {
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        state.error_day = today();
+        state.record_error(error_input());
+        if configured() {
+            assert_eq!(state.queue.len(), 1);
+        } else {
+            assert!(state.queue.is_empty());
+        }
     }
 
     /// 快照后到结算前的聚合不能留下第二条事件：服务端按 eventId 去重会失败，
