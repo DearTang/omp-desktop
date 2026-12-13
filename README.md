@@ -179,10 +179,10 @@ flowchart LR
   Relay["远程中转服务<br/>deploy/remote-relay/"]
 
   UI <--> Bridge
-  Bridge <-->|Tauri IPC / 远程通道| Rust
+  Bridge <-->|"Tauri IPC / 远程通道"| Rust
   Rust <--> OMP
   Rust <--> PTY
-  Rust <-.->|外拨加密通道| Relay
+  Rust -.->|"外拨加密通道"| Relay
 ```
 
 ### 目录结构
