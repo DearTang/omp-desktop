@@ -246,6 +246,40 @@ function remoteRunStateOf(taskId: string): TaskRunState | undefined {
   return remoteRunStates.value[taskId]
 }
 
+/**
+ * 桌面端正在运行的会话文件 id（远程端专用）：index 帧里带 `runtime` 的条目。
+ *
+ * 不并进 `remoteRunStates`：那边的 `stopped` 既可能是「进程在、空闲」，也可能是
+ * 「没进程」，分不清；而「这个文件还能不能再 resume」只看进程在不在。
+ */
+const remoteLiveSessionIds = ref<Record<string, true>>({})
+
+/** 合并 index 帧里在运行的条目。整表替换，与 `injectRemoteRunStates` 同拍。 */
+export function injectRemoteLiveSessions(sessionIds: readonly string[]): void {
+  const next: Record<string, true> = {}
+  for (const id of sessionIds) {
+    if (id) next[id] = true
+  }
+  remoteLiveSessionIds.value = next
+}
+
+/**
+ * 这个会话文件此刻有没有活进程。
+ *
+ * 有就不能再 `--resume` 它：文件被占用，omp 会 fork 出一份副本，同一个会话变成
+ * 两个进程各写各的，侧栏也多一条同名会话。
+ *
+ * 本窗口注册表里有记录（活着，或刚退出还在快照里）就以本地为准：桌面每 2 秒才
+ * 推一轮 index，进程退出后的自动重试不能被上一轮快照挡住；本地完全不认识的
+ * 文件才看桌面下发的清单。
+ */
+export function isSessionFileLive(sessionId: string): boolean {
+  if (!sessionId) return false
+  const local = allSessions().find((session) => session.state.status.sessionId === sessionId)
+  if (local) return !local.isDisposed && !local.state.status.exited && local.state.status.exitCode === null
+  return remoteLiveSessionIds.value[sessionId] === true
+}
+
 /** 注册表代数：register/remove 时递增，让依赖会话清单的 computed 失效重算 */
 const registryTick = ref(0)
 
@@ -596,6 +630,7 @@ export function disposeAllSessions(): void {
   preferredTabId = null
   uiCarrierPreferred.value = null
   taskSessions.value = {}
+  remoteLiveSessionIds.value = {}
   registryTick.value += 1
 }
 

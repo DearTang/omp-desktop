@@ -8,7 +8,7 @@
  */
 import { describe, expect, it, vi } from 'vitest'
 import { classifyRemoteCmd, remoteEventChannelAllowed } from '@/services/omp/remote-cmd-policy'
-import { claimSessionStart, disposeAllSessions, finishSessionStart } from '@/services/omp/session-registry'
+import { claimSessionStart, disposeAllSessions, finishSessionStart, registerSession } from '@/services/omp/session-registry'
 import { OmpSession } from '@/services/omp/rpc-client'
 
 const state = vi.hoisted(() => ({
@@ -167,6 +167,28 @@ describe('远程命令执行器', () => {
     }
   })
 
+  it('桌面原生会话正在运行（没有启动声明）时，远程对同一会话文件的 resume 被拒绝，不再起第二个进程', async () => {
+    const session = new OmpSession('desktop-native')
+    registerSession(session)
+    session.state.status.sessionId = 'sess-native'
+    state.invoked.length = 0
+    state.mirrored.length = 0
+    request({
+      t: 'cmd_request',
+      reqId: 'native-running',
+      cmd: 'agent_start',
+      args: { tabId: 'phone-tab', cwd: 'F:/work/demo', resume: 'sess-native' },
+      viewOnly: false,
+    })
+    await settle()
+
+    expect(state.invoked.filter((item) => item.cmd === 'agent_start')).toHaveLength(0)
+    expect(state.mirrored).toEqual([])
+    expect(sentFrames()[0]).toMatchObject({ reqId: 'native-running', ok: false, error: expect.any(String) })
+    // 被拒时认领的占位已释放：会话结束后可以重新打开
+    expect(claimSessionStart('F:/work/demo', 'sess-native', 'phone-later').owned).toBe(true)
+    disposeAllSessions()
+  })
   it('未授权命令不触达 invokeCommand，也不伪造拒绝应答', async () => {
     state.invoked.length = 0
     // Rust 已拒绝 deny 命令，不会再 emit；即使旧链路误发 false 标记，渲染层也丢弃。

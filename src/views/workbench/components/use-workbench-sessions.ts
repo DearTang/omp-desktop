@@ -1,7 +1,7 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch, type Ref } from 'vue'
 import type { useRoute, useRouter } from 'vue-router'
 import { toast } from '@/components/MyUI'
-import { canInvokeCommands, listenChannel } from '@/api/omp/bridge'
+import { canInvokeCommands, isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 import { REMOTE_SESSION_STARTED_EVENT } from '@/services/omp/remote-mirror'
 import { pickFolder, setMcpSessionOverride, setSessionMcpOverlay } from '@/api/omp/commands'
 import type { SessionMeta } from '@/api/omp/types'
@@ -37,7 +37,7 @@ import type { useOmpHealth } from '@/composables/useOmpHealth'
 import { fetchLiveMcpReloadMinVersion, isLiveMcpReloadSupported } from '@/services/omp/recommended-version'
 import { compareVersions } from '@/services/omp/omp-version'
 import { OMP_CLEAR_CONTEXT_MIN_VERSION } from '@/config/ompInstall'
-import { acknowledgeTaskFailure, allSessions, bindTaskSession, claimSessionStart, dropTaskBinding, finishSessionStart, getRenderSession, getSession, getTaskSession, isSessionBusy, killTaskSession, markSessionPlansViewed, registerSession, rekeySessionKeepAlive, removeSession, setUiCarrierPreferred, takeStashedTodos } from '@/services/omp/session-registry'
+import { acknowledgeTaskFailure, allSessions, bindTaskSession, claimSessionStart, dropTaskBinding, finishSessionStart, getRenderSession, getSession, getTaskSession, isSessionBusy, isSessionFileLive, killTaskSession, markSessionPlansViewed, registerSession, rekeySessionKeepAlive, removeSession, setUiCarrierPreferred, takeStashedTodos } from '@/services/omp/session-registry'
 import { formatDateTime, formatNumber } from '@/utils/format'
 import { composerStateKey, discardComposerState } from './composer-extras'
 import { discardSessionUi } from './session-ui-state'
@@ -412,6 +412,13 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       })
     }
     return { session: reused, ready: reused.waitForInputReady() }
+  }
+  // 同一会话文件已有活进程时再 resume，omp 会因文件被占用 fork 出副本：远程端点开桌面
+  // 正在跑的会话就是这样分叉的（侧栏多一条同名会话，两边各写各的）。
+  if (options.resumeId && !options.remoteHostId && !options.hermesMode && isSessionFileLive(options.resumeId)) {
+    // 本次认领的占位必须释放，否则同会话的下一次启动会一直等这个不会完成的 ready
+    if (claim) finishSessionStart(claim.tabId)
+    throw new Error(t('omp.sessionAlreadyRunning'))
   }
   const tabId = claim?.tabId || ownTabId
   const session = options.hermesGatewayUrl || options.hermesMode
@@ -1419,6 +1426,9 @@ const abnormalOpen = ref(false)
 
 async function promptAbnormalSessions(): Promise<void> {
   if (!settings.startupSessionPickerEnabled) return
+  // 远程端不弹：这是桌面应用启动时的恢复流程，远程页面没有「上次崩溃」；布局一重建
+  // 还会再弹一次，而默认勾选的最新会话往往正在桌面运行，点「打开」就会去 resume 它。
+  if (!isTauriRuntime()) return
   // 记录收成最终态（幂等；侧栏也调，谁先挂载谁生效）
   reconcileOnStart()
   // 标题 / cwd 来自会话列表：冷启动时扫描可能还没回来，等它 settle 再列。

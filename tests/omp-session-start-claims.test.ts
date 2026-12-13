@@ -6,6 +6,8 @@ import {
   disposeAllSessions,
   finishSessionStart,
   getSession,
+  injectRemoteLiveSessions,
+  isSessionFileLive,
   registerSession,
   removeSession,
 } from '@/services/omp/session-registry'
@@ -83,5 +85,26 @@ describe('历史会话恢复声明', () => {
 
     await expect(waiting.ready).resolves.toBeUndefined()
     expect(claimSessionStart('F:/a', 'session-dead', 'tab-c').owned).toBe(true)
+  })
+})
+
+describe('会话文件是否正被进程占用', () => {
+  it('桌面正在运行的会话（index 帧下发）不能再 resume，其余文件放行', () => {
+    injectRemoteLiveSessions(['sess-desktop'])
+
+    expect(isSessionFileLive('sess-desktop')).toBe(true)
+    expect(isSessionFileLive('sess-history')).toBe(false)
+    expect(isSessionFileLive('')).toBe(false)
+  })
+
+  it('本窗口注册表里的会话以本地为准：活着算占用，退出后放行，不被上一轮 index 快照挡住重试', () => {
+    injectRemoteLiveSessions(['sess-mine'])
+    const session = new OmpSession('tab-a')
+    registerSession(session)
+    session.state.status.sessionId = 'sess-mine'
+    expect(isSessionFileLive('sess-mine')).toBe(true)
+
+    session.state.status.exitCode = 1
+    expect(isSessionFileLive('sess-mine')).toBe(false)
   })
 })

@@ -2349,6 +2349,7 @@ export default {
     resumeSession: '历史会话',
     startFailed: '会话启动失败',
     startFailedDetail: '会话启动失败：{detail}',
+    sessionAlreadyRunning: '该会话正在运行，请勿重复打开',
     exitWithReason: '会话进程已退出（code {code}）：{detail}',
     sessionInjectTooLong:
       '本会话注入的人格与记忆共 {total} 字符，超过建议上限 {limit}：每轮请求都会更慢，可精简人格或记忆条目',

@@ -40,7 +40,7 @@ import { RemoteTransport, parseLink, type AuthState, type LinkState, type Remote
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { injectHandledFailures } from '@/services/omp/session-run-log'
-import { injectRemoteRunStates } from '@/services/omp/session-registry'
+import { injectRemoteLiveSessions, injectRemoteRunStates } from '@/services/omp/session-registry'
 import { runStatesOf } from './tab-run-states'
 
 /**
@@ -380,6 +380,8 @@ class MobileRemote {
 
     // 键 = 侧栏行 id = 会话文件 id（toTabView 已把缺失的 sessionId 回落成 id）
     injectRemoteRunStates(runStatesOf(next))
+    // 正在运行的条目：这些会话文件被桌面进程占着，再 resume 会 fork 出副本
+    injectRemoteLiveSessions(next.filter((tab) => tab.sessionId && tab.runtime).map((tab) => tab.sessionId))
 
     if (sidebar) this.applySidebar(sidebar)
 

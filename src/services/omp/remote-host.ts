@@ -11,8 +11,9 @@
  *    `omp-frame` 不在白名单里：会话帧 Rust 已走 data 通道逐帧转发。
  */
 import { invokeCommand, listenChannel } from '@/api/omp/bridge'
+import { i18n } from '@/languages'
 import { mirrorRemoteSession } from './remote-mirror'
-import { claimSessionStart, finishSessionStart } from './session-registry'
+import { claimSessionStart, finishSessionStart, isSessionFileLive } from './session-registry'
 import { logInfo, logWarn } from '@/services/logger'
 
 /** Rust 侧 CMD_REQUEST_EVENT。 */
@@ -295,6 +296,13 @@ async function handleCmdRequest(frame: CmdRequestFrame): Promise<void> {
         }
         result = { tabId: session.tabId, resumed: true }
       } else {
+        // 没有启动声明可复用（桌面原生会话、页面刷新后的远程端）而会话文件正被桌面的
+        // 进程占着：再 resume 会 fork 出副本。远程网页的 createSession 已有同一道拦截，
+        // 这里兜住还没刷新到新网页的客户端。
+        if (resume && isSessionFileLive(resume)) {
+          if (claim?.owned) finishSessionStart(tabId)
+          throw new Error(i18n.global.t('omp.sessionAlreadyRunning'))
+        }
         let session = null
         try {
           result = await invokeCommand(cmd, args)

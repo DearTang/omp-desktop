@@ -2358,6 +2358,7 @@ export default {
     resumeSession: 'History',
     startFailed: 'Failed to start session',
     startFailedDetail: 'Failed to start session: {detail}',
+    sessionAlreadyRunning: 'This session is already running',
     exitWithReason: 'Session process exited (code {code}): {detail}',
     sessionInjectTooLong:
       'This session injects {total} characters of persona and memory, above the suggested limit of {limit}: every turn will be slower — consider trimming the persona or memory entries',

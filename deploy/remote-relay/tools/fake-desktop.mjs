@@ -268,6 +268,8 @@ socket.on('message', (raw) => {
         { id: 'sess-t1', title: '修复配额查询超时', cwd: 'F:/projects/ompDesktop', modified: Date.now() / 1000, model: 'anthropic/claude-sonnet-4-5' },
         { id: 'sess-t2', title: '调研 Tauri 权限模型', cwd: 'F:/projects/ompDesktop', modified: Date.now() / 1000 - 3600, model: '' },
         { id: 'sess-t3', title: '桌宠动画掉帧排查', cwd: 'F:/work/pet', modified: Date.now() / 1000 - 7200, model: '' },
+        // 没在运行的历史会话：点它应当照常发出 agent_start（验证拦截只针对运行中的）
+        { id: 'sess-old', title: '昨天那个会话（未运行）', cwd: 'F:/work/pet', modified: Date.now() / 1000 - 86_400, model: '' },
       ].map((item) => ({
         ...item,
         file: `F:/sessions/${item.id}.jsonl`,
