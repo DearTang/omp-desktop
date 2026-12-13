@@ -37,6 +37,24 @@ interface ChartInfo {
   src: string
 }
 
+/** 字面长度（`920` / `920px`）；百分比、`auto`、缺失都不给图片固有尺寸 */
+const LITERAL_LENGTH = /^\d*\.?\d+(?:px|em|ex|pt|pc|cm|mm|in|q)?$/
+
+/**
+ * 根元素的 width / height 缺失或写成百分比时图片没有固有宽度，纸面的
+ * `width: fit-content` 会被压成 0 宽——图加载成功却一个像素都不显示。
+ * 有 viewBox 就按它补成字面尺寸，浏览器据此排版（窄窗口仍由 max-width 等比缩小）；
+ * 没有 viewBox 的写法浏览器自有默认尺寸，不塌陷，不动。
+ */
+function pinIntrinsicSize(svg: Element): void {
+  const viewBox = (svg.getAttribute('viewBox') ?? '').trim().split(/[\s,]+/).map(Number)
+  if (viewBox.length !== 4 || !(viewBox[2] > 0 && viewBox[3] > 0)) return
+  const width = (svg.getAttribute('width') ?? '').trim()
+  const height = (svg.getAttribute('height') ?? '').trim()
+  if (!LITERAL_LENGTH.test(width)) svg.setAttribute('width', String(viewBox[2]))
+  if (!LITERAL_LENGTH.test(height)) svg.setAttribute('height', String(viewBox[3]))
+}
+
 function utf8Base64(text: string): string {
   const bytes = new TextEncoder().encode(text)
   let binary = ''
@@ -68,6 +86,7 @@ const chart = computed<ChartInfo | null>(() => {
   const svg = doc.documentElement
   if (!svg || svg.nodeName.toLowerCase() !== 'svg') return null
   if (!svg.getAttribute('xmlns')) svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+  pinIntrinsicSize(svg)
   const title = svg.querySelector('title')?.textContent?.trim() ?? ''
   const serialized = new XMLSerializer().serializeToString(svg)
   return { title, svg: serialized, src: `data:image/svg+xml;base64,${utf8Base64(serialized)}` }
