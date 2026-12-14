@@ -332,6 +332,14 @@ fn start_bridge(settings: &ProxySettings) -> Option<u16> {
         Ok(listener) => listener,
         Err(error) => {
             log::error!("SOCKS5 本地桥绑定失败，SOCKS 会话将回落直连：{error}");
+            crate::telemetry::record_internal_error_here!(
+                crate::telemetry::ErrorCode::Network,
+                crate::telemetry::ErrorScope::App,
+                crate::telemetry::ErrorStage::Startup,
+                Some("socks_bridge_bind"),
+                Some("network"),
+                Some(true)
+            );
             return None;
         }
     };
@@ -366,6 +374,14 @@ fn start_bridge(settings: &ProxySettings) -> Option<u16> {
             Ok(listener) => listener,
             Err(error) => {
                 log::error!("SOCKS5 本地桥监听器转换失败：{error}");
+                crate::telemetry::record_internal_error_here!(
+                    crate::telemetry::ErrorCode::Network,
+                    crate::telemetry::ErrorScope::App,
+                    crate::telemetry::ErrorStage::Startup,
+                    Some("socks_bridge_listen"),
+                    Some("network"),
+                    Some(true)
+                );
                 clear_bridge_port(port);
                 return;
             }

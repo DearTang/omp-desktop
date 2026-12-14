@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -60,6 +60,43 @@ static RETENTION_DAYS: AtomicU64 = AtomicU64::new(DEFAULT_RETENTION_DAYS);
 /// panic 钩子的重入保护：panic 发生在日志写入路径里时，钩子再走一次日志就是死锁。
 /// 这里用标志位挡住重入，第二次 panic 退回 stderr。
 static PANIC_HOOK_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+/// 由 setup 写入的真实日志目录（跟随正式包 / `.test` 标识与跨平台目录）。
+static PANIC_LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_panic_log_dir(dir: PathBuf) {
+    let _ = PANIC_LOG_DIR.set(dir);
+}
+
+fn non_empty_path(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.filter(|p| !p.as_os_str().is_empty())
+}
+
+fn fallback_panic_log_dir_from(
+    local_app_data: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    is_windows: bool,
+    is_macos: bool,
+) -> Option<PathBuf> {
+    if is_windows {
+        return non_empty_path(local_app_data)
+            .map(|d| d.join("com.argustang.ompdesktop").join("logs"));
+    }
+    let home = non_empty_path(home);
+    if is_macos {
+        return home.map(|h| {
+            h.join("Library")
+                .join("Logs")
+                .join("com.argustang.ompdesktop")
+        });
+    }
+    // 按 XDG Base Directory 规范，仅接受绝对路径的 XDG_DATA_HOME，相对路径忽略并回落到 $HOME/.local/share。
+    non_empty_path(xdg_data_home)
+        .filter(|p| p.as_os_str().as_encoded_bytes().starts_with(b"/"))
+        .or_else(|| home.map(|h| h.join(".local").join("share")))
+        .map(|base| base.join("com.argustang.ompdesktop").join("logs"))
+}
 
 /// 远程日志去重窗口：相同级别、上下文与消息前缀十秒内只记一次。
 static REMOTE_LOG_SEEN: Mutex<Option<HashMap<(String, String, String), Instant>>> =
@@ -149,17 +186,24 @@ pub fn install_panic_hook() {
     }));
 }
 
-/// panic 兜底落盘：`%LOCALAPPDATA%\<identifier>\logs\panic.log`
-///
-/// 与 `system::mark_launch` 同一目录口径（硬编码正式 identifier）。
+/// panic 兜底落盘：优先使用 setup 缓存的 `app_log_dir()`，初始化前按平台回落。
 fn write_panic_fallback(message: &str) {
     use std::io::Write;
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-        return;
+    let dir = match PANIC_LOG_DIR.get().cloned() {
+        Some(dir) => dir,
+        None => {
+            let Some(fallback) = fallback_panic_log_dir_from(
+                std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+                std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+                std::env::var_os("HOME").map(PathBuf::from),
+                cfg!(windows),
+                cfg!(target_os = "macos"),
+            ) else {
+                return;
+            };
+            fallback
+        }
     };
-    let dir = std::path::PathBuf::from(local)
-        .join("com.argustang.ompdesktop")
-        .join("logs");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -1029,5 +1073,57 @@ mod tests {
     fn 目录不存在时尾部读取不炸() {
         let missing = std::env::temp_dir().join("ompdesktop-logtest-不存在-zzz");
         assert_eq!(read_log_tail(&missing, 4096), "");
+    }
+
+    #[test]
+    fn panic兜底日志目录跨平台回落正确() {
+        assert_eq!(
+            fallback_panic_log_dir_from(
+                Some(PathBuf::from("C:/Users/a/AppData/Local")),
+                None,
+                None,
+                true,
+                false,
+            ),
+            Some(PathBuf::from(
+                "C:/Users/a/AppData/Local/com.argustang.ompdesktop/logs"
+            ))
+        );
+        assert_eq!(
+            fallback_panic_log_dir_from(Some(PathBuf::from("")), None, None, true, false),
+            None
+        );
+        assert_eq!(
+            fallback_panic_log_dir_from(
+                None,
+                Some(PathBuf::from("/tmp/xdg-data")),
+                Some(PathBuf::from("/home/u")),
+                false,
+                false,
+            ),
+            Some(PathBuf::from("/tmp/xdg-data/com.argustang.ompdesktop/logs"))
+        );
+        assert_eq!(
+            fallback_panic_log_dir_from(
+                None,
+                Some(PathBuf::from("relative/xdg")),
+                Some(PathBuf::from("/home/u")),
+                false,
+                false,
+            ),
+            Some(PathBuf::from(
+                "/home/u/.local/share/com.argustang.ompdesktop/logs"
+            ))
+        );
+        assert_eq!(
+            fallback_panic_log_dir_from(None, None, Some(PathBuf::from("")), false, false),
+            None
+        );
+        assert_eq!(
+            fallback_panic_log_dir_from(None, None, Some(PathBuf::from("/Users/u")), false, true),
+            Some(PathBuf::from(
+                "/Users/u/Library/Logs/com.argustang.ompdesktop"
+            ))
+        );
     }
 }

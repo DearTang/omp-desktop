@@ -203,6 +203,14 @@ fn pty_start_impl(
         })
         .map_err(|e| {
             log::error!("创建 PTY 失败 tab={tab_id}: {e}");
+            crate::telemetry::record_internal_error_here!(
+                crate::telemetry::ErrorCode::Unclassified,
+                crate::telemetry::ErrorScope::App,
+                crate::telemetry::ErrorStage::Runtime,
+                Some("pty_open"),
+                Some("process"),
+                Some(true)
+            );
             format!("创建 PTY 失败：{e}")
         })?;
 
@@ -236,6 +244,14 @@ fn pty_start_impl(
 
     let child = pair.slave.spawn_command(command).map_err(|e| {
         log::error!("启动 shell 失败 tab={tab_id} shell={shell}: {e}");
+        crate::telemetry::record_internal_error_here!(
+            crate::telemetry::ErrorCode::Unclassified,
+            crate::telemetry::ErrorScope::App,
+            crate::telemetry::ErrorStage::Runtime,
+            Some("pty_spawn_shell"),
+            Some("process"),
+            Some(true)
+        );
         format!("启动 shell 失败：{e}")
     })?;
     drop(pair.slave);
@@ -247,10 +263,26 @@ fn pty_start_impl(
 
     let reader = pair.master.try_clone_reader().map_err(|e| {
         log::error!("读取终端失败 tab={tab_id}: {e}");
+        crate::telemetry::record_internal_error_here!(
+            crate::telemetry::ErrorCode::Unclassified,
+            crate::telemetry::ErrorScope::App,
+            crate::telemetry::ErrorStage::Runtime,
+            Some("pty_reader"),
+            Some("io"),
+            Some(false)
+        );
         format!("读取终端失败：{e}")
     })?;
     let writer = pair.master.take_writer().map_err(|e| {
         log::error!("写入终端失败 tab={tab_id}: {e}");
+        crate::telemetry::record_internal_error_here!(
+            crate::telemetry::ErrorCode::Unclassified,
+            crate::telemetry::ErrorScope::App,
+            crate::telemetry::ErrorStage::Runtime,
+            Some("pty_writer"),
+            Some("io"),
+            Some(false)
+        );
         format!("写入终端失败：{e}")
     })?;
 

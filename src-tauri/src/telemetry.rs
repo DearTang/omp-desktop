@@ -3,8 +3,9 @@
 //! 地址和采集密钥在编译期注入；未配置时只保留本地状态，不发起网络请求。
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static FLUSH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -30,9 +31,12 @@ const ERROR_WINDOW_MS: i64 = 5 * 60 * 1000;
 const MAX_ERROR_KEYS: usize = 32;
 const MAX_ERROR_UNITS_PER_DAY: u32 = 500;
 const MAX_ERROR_COUNT_PER_EVENT: u64 = 1000;
+const MAX_EARLY_ERRORS: usize = 32;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// `telemetry::initialize` 完成前发生的启动期错误暂存区，锁序恒为 `STATE -> EARLY_ERRORS`。
+static EARLY_ERRORS: Mutex<Vec<TelemetryErrorInput>> = Mutex::new(Vec::new());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -222,6 +226,138 @@ fn sanitize_location(raw: Option<&str>) -> Option<String> {
         Some(s.to_string())
     } else {
         None
+    }
+}
+
+/// 仅接受低基数受控系统环境标签（如 `win-10.0.26100`、`linux-ubuntu-24.04-wayland`），≤40 字节纯 ASCII。
+fn sanitize_os_version(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 40
+        || !bytes[0].is_ascii_alphanumeric()
+        || s.contains("..")
+    {
+        return None;
+    }
+    if bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+/// 从 `/etc/os-release` 正文与受控 `XDG_SESSION_TYPE` 生成低基数 Linux 环境标签。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_os_release(content: &str, session_type: Option<&str>) -> Option<String> {
+    let mut id: Option<String> = None;
+    let mut version_id: Option<String> = None;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let cleaned = val
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_ascii_lowercase();
+        if cleaned.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "ID" => id = Some(cleaned),
+            "VERSION_ID" => version_id = Some(cleaned),
+            _ => {}
+        }
+    }
+    let distro = id.filter(|v| {
+        !v.is_empty()
+            && v.len() <= 16
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    })?;
+    let mut parts = vec!["linux".to_string(), distro];
+    if let Some(ver) = version_id.filter(|v| {
+        !v.is_empty()
+            && v.len() <= 12
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }) {
+        parts.push(ver);
+    }
+    if let Some(sess) = session_type.map(|s| s.trim().to_ascii_lowercase()) {
+        if matches!(sess.as_str(), "wayland" | "x11" | "tty") {
+            parts.push(sess);
+        }
+    }
+    sanitize_os_version(&parts.join("-"))
+}
+
+#[cfg(target_os = "windows")]
+fn detect_os_version_tag() -> Option<String> {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    }
+    let mut info = OsVersionInfoW {
+        dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
+        dw_major_version: 0,
+        dw_minor_version: 0,
+        dw_build_number: 0,
+        dw_platform_id: 0,
+        sz_csd_version: [0; 128],
+    };
+    // SAFETY: info 是栈上有效结构体且 dw_os_version_info_size 已按 ABI 填好；
+    // RtlGetVersion 绕过应用 manifest 兼容伪装，直接返回真实 Windows 主次版本与 build 号。
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status != 0 || info.dw_major_version == 0 {
+        return None;
+    }
+    sanitize_os_version(&format!(
+        "win-{}.{}.{}",
+        info.dw_major_version, info.dw_minor_version, info.dw_build_number
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn detect_os_version_tag() -> Option<String> {
+    let content = std::fs::read_to_string("/etc/os-release").ok()?;
+    let session = std::env::var("XDG_SESSION_TYPE").ok();
+    parse_linux_os_release(&content, session.as_deref())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn detect_os_version_tag() -> Option<String> {
+    None
+}
+
+fn os_version_tag() -> Option<&'static str> {
+    static OS_VERSION: LazyLock<Option<String>> = LazyLock::new(detect_os_version_tag);
+    OS_VERSION.as_deref()
+}
+
+fn attach_os_version(properties: &mut Value) {
+    if let Some(tag) = os_version_tag() {
+        if let Some(map) = properties.as_object_mut() {
+            map.insert("osVersion".to_string(), json!(tag));
+        }
     }
 }
 
@@ -563,6 +699,7 @@ impl State {
         if let Some(retryable) = input.retryable {
             properties["retryable"] = json!(retryable);
         }
+        attach_os_version(&mut properties);
         if let Some(position) = queued_position {
             properties["count"] = json!(next_count);
             self.queue[position] = self.event("app_error", properties);
@@ -604,7 +741,9 @@ impl State {
             self.error_windows.clear();
         } else {
             if first_notice {
-                self.push("app_start", json!({}));
+                let mut start_props = json!({});
+                attach_os_version(&mut start_props);
+                self.push("app_start", start_props);
             }
             if configured() {
                 self.push("$heartbeat", json!({}));
@@ -647,15 +786,42 @@ fn record(name: &str, properties: Value) {
     }
 }
 
+fn record_error_with_buffer(
+    slot: &mut Option<State>,
+    early: &mut Vec<TelemetryErrorInput>,
+    input: TelemetryErrorInput,
+) -> bool {
+    if let Some(state) = slot.as_mut() {
+        state.record_error(input);
+        true
+    } else {
+        if early.len() < MAX_EARLY_ERRORS {
+            early.push(input);
+        }
+        false
+    }
+}
+
+fn drain_early_errors_into(state: &mut State, early: &mut Vec<TelemetryErrorInput>) {
+    for input in early.drain(..) {
+        state.record_error(input);
+    }
+}
+
 fn record_error(input: TelemetryErrorInput) {
-    if !configured() {
+    if !configured() || !enabled_in_build() {
         return;
     }
     let Ok(mut guard) = STATE.lock() else { return };
-    let Some(state) = guard.as_mut() else { return };
-    state.record_error(input);
-    if let Err(error) = save(state) {
-        log::warn!("遥测错误状态写入失败：{error}");
+    let Ok(mut early) = EARLY_ERRORS.lock() else {
+        return;
+    };
+    if record_error_with_buffer(&mut guard, &mut early, input) {
+        if let Some(state) = guard.as_ref() {
+            if let Err(error) = save(state) {
+                log::warn!("遥测错误状态写入失败：{error}");
+            }
+        }
     }
 }
 
@@ -729,6 +895,154 @@ fn rejected_indexes(
     Ok(indexes.into_iter().map(|index| index as usize).collect())
 }
 
+enum AttemptError {
+    /// 代理链路故障（传输、超时、TLS、代理网关状态码或非采集协议响应），允许降级直连。
+    FallbackEligible(String),
+    /// 本地客户端构造失败或采集端已给出明确协议/业务裁决，不再降级直连。
+    Terminal(String),
+}
+
+impl AttemptError {
+    fn into_error(self) -> String {
+        match self {
+            Self::FallbackEligible(error) | Self::Terminal(error) => error,
+        }
+    }
+}
+
+fn env_proxy_keys_for(url: &str) -> &'static [&'static str] {
+    if url.starts_with("https://") {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    }
+}
+
+fn has_env_proxy_with<F>(url: &str, mut lookup: F) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    env_proxy_keys_for(url)
+        .iter()
+        .any(|key| lookup(key).is_some_and(|value| !value.trim().is_empty()))
+}
+
+fn has_active_proxy(url: &str) -> bool {
+    crate::proxy::effective_url(None).is_some()
+        || has_env_proxy_with(url, |key| std::env::var(key).ok())
+}
+
+fn is_settled_flush_result(result: &Result<(), String>) -> bool {
+    result.is_ok()
+        || result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.starts_with("partial:"))
+}
+
+fn is_proxy_gateway_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 300..=399 | 407 | 502..=504)
+}
+
+async fn send_batch_once(
+    builder: Result<reqwest::ClientBuilder, String>,
+    url: &str,
+    payload: &Value,
+    event_count: usize,
+    timeout: Duration,
+) -> Result<(), AttemptError> {
+    let client = builder
+        .map_err(AttemptError::Terminal)?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| AttemptError::Terminal(error.to_string()))?;
+    let mut response = client
+        .post(url)
+        .timeout(timeout)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|error| AttemptError::FallbackEligible(error.to_string()))?;
+    let status = response.status();
+    let mut body = Vec::new();
+    if let Some(length) = response.content_length() {
+        if length > MAX_RESPONSE_BYTES as u64 {
+            return Err(AttemptError::FallbackEligible("上报响应超过大小上限".into()));
+        }
+    }
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| AttemptError::FallbackEligible(error.to_string()))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(AttemptError::FallbackEligible("上报响应超过大小上限".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            let message = if !status.is_success() {
+                format!("HTTP {}", status.as_u16())
+            } else {
+                format!("上报响应非有效 JSON：{error}")
+            };
+            return Err(AttemptError::FallbackEligible(message));
+        }
+    };
+    let indexes = match rejected_indexes(status, &body, event_count) {
+        Ok(indexes) => indexes,
+        Err(error) => {
+            return Err(if is_proxy_gateway_status(status) || status.is_success() {
+                AttemptError::FallbackEligible(error)
+            } else {
+                AttemptError::Terminal(error)
+            });
+        }
+    };
+    // 2xx 中的逐条拒绝是最终结果，不能无限重试堵死后续事件。
+    if indexes.is_empty() {
+        Ok(())
+    } else {
+        Err(AttemptError::Terminal(format!(
+            "partial:{}",
+            serde_json::to_string(&indexes).unwrap_or_default()
+        )))
+    }
+}
+
+async fn post_events_with_fallback(
+    url: &str,
+    payload: &Value,
+    event_count: usize,
+    timeout: Duration,
+    proxy_builder: Option<Result<reqwest::ClientBuilder, String>>,
+    direct_builder: impl FnOnce() -> Result<reqwest::ClientBuilder, String>,
+) -> Result<(), String> {
+    if let Some(proxy_builder) = proxy_builder {
+        match send_batch_once(proxy_builder, url, payload, event_count, timeout).await {
+            Ok(()) => return Ok(()),
+            Err(AttemptError::Terminal(error)) => return Err(error),
+            Err(AttemptError::FallbackEligible(_)) => {
+                let direct_result =
+                    send_batch_once(direct_builder(), url, payload, event_count, timeout)
+                        .await
+                        .map_err(AttemptError::into_error);
+                if is_settled_flush_result(&direct_result) {
+                    log::warn!("遥测经网络代理上报失败，已降级直连发送完成");
+                } else {
+                    log::warn!("遥测经网络代理上报失败，降级直连重试仍失败");
+                }
+                return direct_result;
+            }
+        }
+    }
+    send_batch_once(direct_builder(), url, payload, event_count, timeout)
+        .await
+        .map_err(AttemptError::into_error)
+}
+
 async fn flush() {
     flush_with_timeout(FLUSH_TIMEOUT).await;
 }
@@ -745,49 +1059,18 @@ async fn flush_with_timeout(timeout: Duration) {
         return;
     };
     let url = format!("{}/collect/api/v1/events", endpoint.trim_end_matches('/'));
-    let result = async {
-        let mut response = crate::telemetry_tls::client_builder()?
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| error.to_string())?
-            .post(&url)
-            .timeout(timeout)
-            .json(&json!({ "website": SITE, "key": key, "events": events }))
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        let status = response.status();
-        let mut body = Vec::new();
-        if let Some(length) = response.content_length() {
-            if length > MAX_RESPONSE_BYTES as u64 {
-                return Err("上报响应超过大小上限".into());
-            }
-        }
-        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err("上报响应超过大小上限".into());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let body: Value = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
-        let indexes = rejected_indexes(status, &body, events.len())?;
-        // 2xx 中的逐条拒绝是最终结果，不能无限重试堵死后续事件。
-        if indexes.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "partial:{}",
-                serde_json::to_string(&indexes).unwrap_or_default()
-            ))
-        }
-    }
+    let payload = json!({ "website": SITE, "key": key, "events": events });
+    let proxy_builder = has_active_proxy(&url).then(crate::telemetry_tls::client_builder);
+    let result = post_events_with_fallback(
+        &url,
+        &payload,
+        events.len(),
+        timeout,
+        proxy_builder,
+        crate::telemetry_tls::direct_client_builder,
+    )
     .await;
-    if result.is_ok()
-        || result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.starts_with("partial:"))
-    {
+    if is_settled_flush_result(&result) {
         // 本批已有明确逐条结果：接受、重复与拒绝都不再重试。
         update_after_flush(Ok(()), &events);
     } else {
@@ -927,7 +1210,9 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
     let session_id = random_id();
     let mut state = load(session_id.clone());
     apply_installation_policy(&mut state, &app.config().identifier, allow_test_build());
-    state.push("app_start", json!({}));
+    let mut start_props = json!({});
+    attach_os_version(&mut start_props);
+    state.push("app_start", start_props);
     if state.last_heartbeat_day != today() && state.enabled && state.notice_shown && configured() {
         state.push("$heartbeat", json!({}));
         state.last_heartbeat_day = today();
@@ -944,14 +1229,13 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
             None,
             None,
         );
-        state.push(
-            "app_crash",
-            json!({
-                "count": count,
-                "reason": "unclean_exit",
-                "fingerprint": fp,
-            }),
-        );
+        let mut crash_props = json!({
+            "count": count,
+            "reason": "unclean_exit",
+            "fingerprint": fp,
+        });
+        attach_os_version(&mut crash_props);
+        state.push("app_crash", crash_props);
     }
     if !state.last_version.is_empty() && state.last_version != env!("CARGO_PKG_VERSION") {
         state.push(
@@ -964,10 +1248,18 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
         );
     }
     state.last_version = env!("CARGO_PKG_VERSION").to_string();
-    if let Err(error) = save(&state) {
-        log::warn!("遥测初始化失败：{error}");
+    {
+        // 与 record_error 保持固定锁序（STATE -> EARLY_ERRORS），避免启动期并发回放漏单或死锁。
+        let mut guard = STATE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut early = EARLY_ERRORS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        drain_early_errors_into(&mut state, &mut early);
+        if let Err(error) = save(&state) {
+            log::warn!("遥测初始化失败：{error}");
+        }
+        *guard = Some(state);
     }
-    *STATE.lock().unwrap_or_else(|error| error.into_inner()) = Some(state);
     tauri::async_runtime::spawn(async {
         flush().await;
         let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -999,14 +1291,22 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
     });
 }
 
+/// 在同步退出回调里限时执行异步任务：`tokio::time::timeout` 必须在 async 块内部
+/// 构造，放在 `block_on` 参数位置会先于 runtime 上下文求值并在主线程直接 panic。
+fn block_on_with_timeout<F: Future<Output = ()>>(timeout: Duration, future: F) {
+    let _ = tauri::async_runtime::block_on(async move {
+        let _ = tokio::time::timeout(timeout, future).await;
+    });
+}
+
 pub fn shutdown() {
     record("app_exit", json!({}));
     if configured() {
         // 退出阶段最多等待 2 秒（含锁竞争与网络），超时直接退出，未发出的事件留在本地队列下次补发。
-        let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+        block_on_with_timeout(
             SHUTDOWN_FLUSH_TIMEOUT,
             flush_with_timeout(SHUTDOWN_FLUSH_TIMEOUT),
-        ));
+        );
     }
 }
 
@@ -1075,6 +1375,7 @@ pub(crate) fn record_internal_error(
     stage: ErrorStage,
     action: Option<&str>,
     reason: Option<&str>,
+    location: Option<String>,
     retryable: Option<bool>,
 ) {
     record_error(TelemetryErrorInput {
@@ -1083,11 +1384,27 @@ pub(crate) fn record_internal_error(
         stage,
         action: action.map(str::to_string),
         reason: reason.map(str::to_string),
-        location: None,
+        location,
         http_status: None,
         retryable,
     });
 }
+
+/// 在 Rust 后端故障点一键上报脱敏错误，自动附带编译期静态相对坐标 `src/...:行号`。
+macro_rules! record_internal_error_here {
+    ($code:expr, $scope:expr, $stage:expr, $action:expr, $reason:expr, $retryable:expr) => {
+        crate::telemetry::record_internal_error(
+            $code,
+            $scope,
+            $stage,
+            $action,
+            $reason,
+            crate::telemetry::format_rust_location(file!(), line!()),
+            $retryable,
+        )
+    };
+}
+pub(crate) use record_internal_error_here;
 
 /// panic 钩子专用非阻塞记录：只尝试 `try_lock`，拿不到锁直接跳过，避免 panic 发生在持锁期间引发死锁。
 /// 仅记录 `app_crash` 的静态编译相对坐标与封闭原因，绝不携带 panic 载荷原文。
@@ -1122,6 +1439,7 @@ fn record_panic_into(state: &mut State, location: Option<String>) -> bool {
     if let Some(loc) = clean_location {
         properties["location"] = json!(loc);
     }
+    attach_os_version(&mut properties);
     state.enqueue("app_crash", properties);
     true
 }
@@ -1701,6 +2019,457 @@ mod tests {
             "code": "UPDATE", "scope": "appupdate", "stage": "update"
         }))
         .is_err());
+    }
+
+    async fn spawn_http_responder(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), hits, handle)
+    }
+
+    fn unreachable_loopback_port() -> u16 {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn proxy_client_builder(proxy_url: &str) -> Result<reqwest::ClientBuilder, String> {
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(|error| error.to_string())?;
+        Ok(reqwest::Client::builder().proxy(proxy))
+    }
+
+    #[test]
+    fn env_proxy_detection_matches_scheme_and_ignores_blank_values() {
+        assert!(has_env_proxy_with("https://collector.example/api", |key| {
+            (key == "HTTPS_PROXY").then(|| "http://proxy.local:8080".into())
+        }));
+        assert!(!has_env_proxy_with("https://collector.example/api", |key| {
+            (key == "HTTP_PROXY").then(|| "http://proxy.local:8080".into())
+        }));
+        assert!(has_env_proxy_with("https://collector.example/api", |key| {
+            (key == "all_proxy").then(|| "socks5://proxy.local:1080".into())
+        }));
+        assert!(has_env_proxy_with("http://127.0.0.1:8080/api", |key| {
+            (key == "http_proxy").then(|| "http://proxy.local:8080".into())
+        }));
+        assert!(!has_env_proxy_with("https://collector.example/api", |key| {
+            (key == "HTTPS_PROXY").then(|| "   ".into())
+        }));
+    }
+
+    #[tokio::test]
+    async fn proxy_success_does_not_fall_back_to_direct() {
+        use std::sync::atomic::Ordering;
+
+        let ok_body = r#"{"accepted":1,"duplicates":0,"rejected":[]}"#;
+        let (proxy_base, proxy_hits, proxy_server) =
+            spawn_http_responder(vec![("200 OK", ok_body)]).await;
+        let (collector_base, direct_hits, collector_server) =
+            spawn_http_responder(vec![("200 OK", ok_body)]).await;
+        let url = format!("{collector_base}/collect/api/v1/events");
+        let payload = json!({ "website": SITE, "key": "k", "events": [{}] });
+
+        let result = post_events_with_fallback(
+            &url,
+            &payload,
+            1,
+            Duration::from_secs(3),
+            Some(proxy_client_builder(&proxy_base)),
+            crate::telemetry_tls::direct_client_builder,
+        )
+        .await;
+
+        assert!(result.is_ok(), "代理成功应直接返回 Ok，实际：{result:?}");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
+        proxy_server.abort();
+        collector_server.abort();
+    }
+
+    #[tokio::test]
+    async fn unreachable_proxy_falls_back_to_direct_and_succeeds() {
+        use std::sync::atomic::Ordering;
+
+        let ok_body = r#"{"accepted":1,"duplicates":0,"rejected":[]}"#;
+        let dead_proxy = format!("http://127.0.0.1:{}", unreachable_loopback_port());
+        let (collector_base, direct_hits, collector_server) =
+            spawn_http_responder(vec![("200 OK", ok_body)]).await;
+        let url = format!("{collector_base}/collect/api/v1/events");
+        let payload = json!({ "website": SITE, "key": "k", "events": [{}] });
+
+        let result = post_events_with_fallback(
+            &url,
+            &payload,
+            1,
+            Duration::from_secs(3),
+            Some(proxy_client_builder(&dead_proxy)),
+            crate::telemetry_tls::direct_client_builder,
+        )
+        .await;
+
+        assert!(result.is_ok(), "代理不可达应降级直连成功，实际：{result:?}");
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        collector_server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_gateway_or_html_intercept_falls_back_to_direct() {
+        use std::sync::atomic::Ordering;
+
+        let ok_body = r#"{"accepted":1,"duplicates":0,"rejected":[]}"#;
+        let (proxy_base, proxy_hits, proxy_server) = spawn_http_responder(vec![(
+            "407 Proxy Authentication Required",
+            "<html>Proxy Auth Required</html>",
+        )])
+        .await;
+        let (collector_base, direct_hits, collector_server) =
+            spawn_http_responder(vec![("200 OK", ok_body)]).await;
+        let url = format!("{collector_base}/collect/api/v1/events");
+        let payload = json!({ "website": SITE, "key": "k", "events": [{}] });
+
+        let result = post_events_with_fallback(
+            &url,
+            &payload,
+            1,
+            Duration::from_secs(3),
+            Some(proxy_client_builder(&proxy_base)),
+            crate::telemetry_tls::direct_client_builder,
+        )
+        .await;
+
+        assert!(result.is_ok(), "代理返回 407 拦截页应降级直连成功，实际：{result:?}");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        proxy_server.abort();
+        collector_server.abort();
+    }
+
+    #[tokio::test]
+    async fn collector_terminal_responses_do_not_trigger_direct_retry() {
+        use std::sync::atomic::Ordering;
+
+        let (proxy_base, proxy_hits, proxy_server) = spawn_http_responder(vec![
+            ("429 Too Many Requests", r#"{"error":"rate_limited"}"#),
+            (
+                "400 Bad Request",
+                r#"{"accepted":0,"duplicates":0,"rejected":[{"index":0,"error":"bad"}]}"#,
+            ),
+        ])
+        .await;
+        let (collector_base, direct_hits, collector_server) =
+            spawn_http_responder(vec![("200 OK", r#"{"accepted":1,"duplicates":0,"rejected":[]}"#)])
+                .await;
+        let url = format!("{collector_base}/collect/api/v1/events");
+        let payload = json!({ "website": SITE, "key": "k", "events": [{}] });
+
+        let rate_limited = post_events_with_fallback(
+            &url,
+            &payload,
+            1,
+            Duration::from_secs(3),
+            Some(proxy_client_builder(&proxy_base)),
+            crate::telemetry_tls::direct_client_builder,
+        )
+        .await;
+        assert_eq!(rate_limited.unwrap_err(), "HTTP 429");
+
+        let partial = post_events_with_fallback(
+            &url,
+            &payload,
+            1,
+            Duration::from_secs(3),
+            Some(proxy_client_builder(&proxy_base)),
+            crate::telemetry_tls::direct_client_builder,
+        )
+        .await;
+        assert_eq!(partial.unwrap_err(), "partial:[0]");
+
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
+        proxy_server.abort();
+        collector_server.abort();
+    }
+
+    #[tokio::test]
+    async fn no_proxy_sends_only_once_even_on_failure() {
+        use std::sync::atomic::Ordering;
+
+        let (collector_base, direct_hits, collector_server) =
+            spawn_http_responder(vec![("502 Bad Gateway", "bad gateway")]).await;
+        let url = format!("{collector_base}/collect/api/v1/events");
+        let payload = json!({ "website": SITE, "key": "k", "events": [{}] });
+
+        let result = post_events_with_fallback(
+            &url,
+            &payload,
+            1,
+            Duration::from_secs(3),
+            None,
+            crate::telemetry_tls::direct_client_builder,
+        )
+        .await;
+
+        assert_eq!(result.unwrap_err(), "HTTP 502");
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        collector_server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_and_direct_both_failing_preserves_sanitized_error() {
+        let dead_proxy = format!("http://user:secret@127.0.0.1:{}", unreachable_loopback_port());
+        let dead_collector = format!(
+            "http://127.0.0.1:{}/collect/api/v1/events",
+            unreachable_loopback_port()
+        );
+        let payload = json!({ "website": SITE, "key": "k", "events": [{}] });
+
+        let result = post_events_with_fallback(
+            &dead_collector,
+            &payload,
+            1,
+            Duration::from_secs(3),
+            Some(proxy_client_builder(&dead_proxy)),
+            crate::telemetry_tls::direct_client_builder,
+        )
+        .await;
+
+        let err = result.unwrap_err();
+        let sanitized = sanitize_flush_error(&err);
+        assert_eq!(sanitized, "上报传输失败");
+        assert!(!sanitized.contains("secret"));
+    }
+
+    /// 退出回调运行在无 Tokio reactor 的主线程：超时包装必须在 `block_on` 内部创建，
+    /// 否则每次正常退出与自动更新退出都会触发 `there is no reactor running` panic。
+    #[test]
+    fn shutdown_timeout_runs_without_calling_thread_reactor() {
+        let handle = std::thread::spawn(|| {
+            block_on_with_timeout(Duration::from_millis(20), std::future::pending());
+        });
+        handle
+            .join()
+            .expect("无 Tokio reactor 的线程调用退出超时刷新不得 panic");
+    }
+
+    #[test]
+    fn os_version_sanitization_and_linux_os_release_parsing() {
+        assert_eq!(
+            sanitize_os_version("win-10.0.26100").as_deref(),
+            Some("win-10.0.26100")
+        );
+        assert_eq!(
+            parse_linux_os_release(
+                "NAME=\"Ubuntu\"\nID=ubuntu\nVERSION_ID=\"24.04\"\n",
+                Some("wayland"),
+            )
+            .as_deref(),
+            Some("linux-ubuntu-24.04-wayland")
+        );
+        assert_eq!(
+            parse_linux_os_release("ID=\"arch\"\n", Some("x11")).as_deref(),
+            Some("linux-arch-x11")
+        );
+        assert_eq!(
+            parse_linux_os_release("ID=debian\nVERSION_ID=\"12\"\n", Some("custom-evil"))
+                .as_deref(),
+            Some("linux-debian-12")
+        );
+        assert_eq!(sanitize_os_version("../etc/passwd"), None);
+        assert_eq!(sanitize_os_version("win 11 secret"), None);
+        assert_eq!(sanitize_os_version(&"a".repeat(41)), None);
+
+        #[cfg(target_os = "windows")]
+        {
+            let tag = os_version_tag().expect("Windows 上应能读取真实版本号");
+            assert!(tag.starts_with("win-"), "实际值：{tag}");
+        }
+    }
+
+    #[test]
+    fn error_and_panic_attach_os_version_without_altering_fingerprint() {
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        let loc = format_rust_location("src-tauri/src/pty.rs", 205);
+        assert_eq!(loc.as_deref(), Some("src/pty.rs:205"));
+        state.record_error_at(
+            TelemetryErrorInput {
+                code: ErrorCode::Unclassified,
+                scope: ErrorScope::App,
+                stage: ErrorStage::Runtime,
+                action: Some("pty_open".into()),
+                reason: Some("io".into()),
+                location: loc.clone(),
+                http_status: None,
+                retryable: Some(false),
+            },
+            1_000_000,
+        );
+        assert_eq!(state.queue.len(), 1);
+        let props = &state.queue[0]["properties"];
+        assert_eq!(props["location"], "src/pty.rs:205");
+        assert_eq!(
+            props["fingerprint"],
+            compute_error_fingerprint(
+                "app_error",
+                "UNCLASSIFIED",
+                "app",
+                "runtime",
+                Some("pty_open"),
+                Some("io"),
+                Some("src/pty.rs:205"),
+                None,
+            )
+        );
+        if let Some(tag) = os_version_tag() {
+            assert_eq!(props["osVersion"], tag);
+        }
+
+        assert!(record_panic_into(&mut state, Some("src/agent.rs:42".into())));
+        let crash_props = &state.queue[1]["properties"];
+        assert_eq!(crash_props["location"], "src/agent.rs:42");
+        if let Some(tag) = os_version_tag() {
+            assert_eq!(crash_props["osVersion"], tag);
+        }
+    }
+
+    #[test]
+    fn early_startup_errors_buffered_before_init_are_replayed_respecting_policy() {
+        let mut slot: Option<State> = None;
+        let mut early = Vec::new();
+        for idx in 0..(MAX_EARLY_ERRORS + 5) {
+            let persisted = record_error_with_buffer(
+                &mut slot,
+                &mut early,
+                TelemetryErrorInput {
+                    code: ErrorCode::Unclassified,
+                    scope: ErrorScope::App,
+                    stage: ErrorStage::Startup,
+                    action: Some(format!("startup_step_{idx}")),
+                    reason: Some("io".into()),
+                    location: Some(format!("src/lib.rs:{}", idx + 1)),
+                    http_status: None,
+                    retryable: Some(false),
+                },
+            );
+            assert!(!persisted, "初始化前不应直接落盘，应暂存在启动缓冲");
+        }
+        assert_eq!(early.len(), MAX_EARLY_ERRORS, "启动缓冲应受上限约束");
+
+        // 未确认隐私说明的全新安装：回放时遵守同意策略，不悄悄入队。
+        let mut unconsented = State::new(random_id());
+        let mut unconsented_early = vec![TelemetryErrorInput {
+            code: ErrorCode::Network,
+            scope: ErrorScope::App,
+            stage: ErrorStage::Startup,
+            action: Some("socks_bridge_bind".into()),
+            reason: Some("network".into()),
+            location: Some("src/proxy.rs:335".into()),
+            http_status: None,
+            retryable: Some(true),
+        }];
+        drain_early_errors_into(&mut unconsented, &mut unconsented_early);
+        assert!(unconsented_early.is_empty());
+        assert!(unconsented.queue.is_empty());
+
+        // 已确认的老安装：初始化回放应完整进入队列。
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        drain_early_errors_into(&mut state, &mut early);
+        assert!(early.is_empty());
+        assert_eq!(state.queue.len(), MAX_EARLY_ERRORS);
+        assert_eq!(state.queue[0]["properties"]["action"], "startup_step_0");
+        assert_eq!(state.queue[0]["properties"]["location"], "src/lib.rs:1");
+    }
+
+    #[tokio::test]
+    async fn non_json_http_and_2xx_responses_preserve_status_and_response_category() {
+        let (collector_base, _, server) = spawn_http_responder(vec![
+            ("500 Internal Server Error", "<html>500 Error</html>"),
+            ("429 Too Many Requests", ""),
+            ("200 OK", "<html>Captive Portal</html>"),
+        ])
+        .await;
+        let url = format!("{collector_base}/collect/api/v1/events");
+        let payload = json!({ "website": SITE, "key": "k", "events": [{}] });
+
+        let err_500 = post_events_with_fallback(
+            &url,
+            &payload,
+            1,
+            Duration::from_secs(3),
+            None,
+            crate::telemetry_tls::direct_client_builder,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_500, "HTTP 500");
+        assert_eq!(sanitize_flush_error(&err_500), "HTTP 500");
+        let classified_500 = classify_flush_failure(&Err(err_500)).unwrap();
+        assert!(matches!(classified_500.code, ErrorCode::TelemetryHttp));
+        assert_eq!(classified_500.http_status, Some(500));
+        assert_eq!(classified_500.reason.as_deref(), Some("server_error"));
+
+        let err_429 = post_events_with_fallback(
+            &url,
+            &payload,
+            1,
+            Duration::from_secs(3),
+            None,
+            crate::telemetry_tls::direct_client_builder,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_429, "HTTP 429");
+        let classified_429 = classify_flush_failure(&Err(err_429)).unwrap();
+        assert!(matches!(classified_429.code, ErrorCode::TelemetryHttp));
+        assert_eq!(classified_429.http_status, Some(429));
+        assert_eq!(classified_429.reason.as_deref(), Some("rate_limited"));
+
+        let err_200_html = post_events_with_fallback(
+            &url,
+            &payload,
+            1,
+            Duration::from_secs(3),
+            None,
+            crate::telemetry_tls::direct_client_builder,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(sanitize_flush_error(&err_200_html), "上报响应无效");
+        let classified_html = classify_flush_failure(&Err(err_200_html)).unwrap();
+        assert!(matches!(classified_html.code, ErrorCode::TelemetryResponse));
+        assert_eq!(classified_html.reason.as_deref(), Some("parse"));
+
+        server.abort();
     }
 
     /// 需要本地遥测配置与网络；会向接收端真实发送一条 app_start。

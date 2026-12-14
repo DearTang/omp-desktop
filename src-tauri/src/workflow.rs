@@ -509,6 +509,14 @@ pub fn initialize(app: &AppHandle) -> Result<(), String> {
             json!({"reason": "app_restart"}),
         ) {
             log::error!("恢复中断工作流 {run_id} 失败：{error}");
+            crate::telemetry::record_internal_error_here!(
+                crate::telemetry::ErrorCode::Unclassified,
+                crate::telemetry::ErrorScope::App,
+                crate::telemetry::ErrorStage::Startup,
+                Some("workflow_recover"),
+                Some("io"),
+                Some(false)
+            );
         }
     }
     Ok(())
@@ -2037,6 +2045,14 @@ fn fail_scheduler(
         json!({"reason": error, "persistence": true}),
     ) {
         log::error!("持久化工作流失败终态失败：{event_error}");
+        crate::telemetry::record_internal_error_here!(
+            crate::telemetry::ErrorCode::Unclassified,
+            crate::telemetry::ErrorScope::App,
+            crate::telemetry::ErrorStage::Runtime,
+            Some("workflow_persist_failed"),
+            Some("io"),
+            Some(false)
+        );
         if let Err(snapshot_error) = persist_snapshot(app, &snapshot) {
             log::error!("保存工作流失败快照失败：{snapshot_error}");
         }

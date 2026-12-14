@@ -315,6 +315,14 @@ pub fn recover_interrupted_migration(app: &tauri::AppHandle) {
     if let Err(error) = recover_impl(&marker) {
         // 恢复不了就保留标记，下次启动再试
         log::error!("omp 配置目录迁移中断恢复失败：{error}");
+        crate::telemetry::record_internal_error_here!(
+            crate::telemetry::ErrorCode::Unclassified,
+            crate::telemetry::ErrorScope::App,
+            crate::telemetry::ErrorStage::Startup,
+            Some("omp_config_recover"),
+            Some("io"),
+            Some(false)
+        );
         return;
     }
     if !PathBuf::from(&marker.source).exists() {

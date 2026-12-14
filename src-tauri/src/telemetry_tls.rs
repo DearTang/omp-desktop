@@ -20,6 +20,11 @@ pub fn client_builder() -> Result<reqwest::ClientBuilder, String> {
     apply(crate::http::client_builder())
 }
 
+/// 强制直连构建器：显式禁用应用与环境变量代理，仍完整套用遥测 TLS 与证书校验策略。
+pub fn direct_client_builder() -> Result<reqwest::ClientBuilder, String> {
+    apply(reqwest::Client::builder().no_proxy())
+}
+
 pub fn apply(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, String> {
     let config = Configuration::from_env()?;
     if config.endpoint_configured {
@@ -310,5 +315,40 @@ mod tests {
             b"-----BEGIN CERTIFICATE-----\nnot-valid-der\n-----END CERTIFICATE-----\n"
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_client_builder_disables_redirects_and_reaches_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let read = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            req
+        });
+
+        let client = direct_client_builder().unwrap().build().unwrap();
+        let response = client
+            .get(format!("http://127.0.0.1:{}/collect", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert!(
+            request.starts_with("GET /collect"),
+            "直连请求行应为原始相对路径，实际：{request:?}"
+        );
     }
 }

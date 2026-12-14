@@ -140,6 +140,8 @@ export default defineConfig(({ mode }) => ({
   build: {
     outDir: resolve(import.meta.dirname, 'dist-mobile'),
     emptyOutDir: true,
+    // 同桌面端：仅由 build-web.mjs 显式开启并立即移出归档，绝不留在公网 dist-mobile 中。
+    sourcemap: process.env.OMP_SOURCEMAP === '1' ? 'hidden' : false,
     rollupOptions: {
       input: resolve(import.meta.dirname, 'src/mobile/index.html'),
       output: {

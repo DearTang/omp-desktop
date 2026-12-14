@@ -60,6 +60,14 @@ impl RemoteSessionMeta {
                     "远端会话清理重试仍失败 workspace={}: {retry}",
                     self.workspace
                 );
+                crate::telemetry::record_internal_error_here!(
+                    crate::telemetry::ErrorCode::Network,
+                    crate::telemetry::ErrorScope::App,
+                    crate::telemetry::ErrorStage::Runtime,
+                    Some("remote_lease_cleanup"),
+                    Some("network"),
+                    Some(true)
+                );
             } else {
                 cleaned = removed;
             }
@@ -1025,6 +1033,14 @@ pub(crate) fn start_agent_process(
                 remote.cleanup();
             }
             log::error!("omp 启动失败 tab={tab_id}: {error}");
+            crate::telemetry::record_internal_error_here!(
+                crate::telemetry::ErrorCode::Unclassified,
+                crate::telemetry::ErrorScope::App,
+                crate::telemetry::ErrorStage::Runtime,
+                Some("omp_spawn"),
+                Some("process"),
+                Some(true)
+            );
             return Err(format!("启动 omp 失败：{error}"));
         }
     };
@@ -1129,6 +1145,14 @@ pub(crate) fn start_agent_process(
             Ok(status) => status,
             Err(error) => {
                 log::error!("omp 退出状态读取失败 tab={watch_tab}: {error}");
+                crate::telemetry::record_internal_error_here!(
+                    crate::telemetry::ErrorCode::Unclassified,
+                    crate::telemetry::ErrorScope::App,
+                    crate::telemetry::ErrorStage::Runtime,
+                    Some("omp_wait"),
+                    Some("process"),
+                    Some(false)
+                );
                 Some(SessionExit { code: None })
             }
         };

@@ -30,6 +30,7 @@ for (const file of files.filter((name) => name.endsWith('.js'))) {
 }
 
 const mockChunks = files.filter((name) => /^mock-.*\.js$/i.test(name))
+const leakedMaps = files.filter((name) => name.endsWith('.map'))
 
 const metadata = JSON.parse(await readFile(new URL('version.json', distDir), 'utf8'))
 const validMetadata = ['buildId', 'semver', 'buildTime'].every((key) => typeof metadata[key] === 'string' && metadata[key])
@@ -99,6 +100,9 @@ if (echartsGzip > limits.echartsGzip) throw new Error(`ECharts 超预算：${ech
 if (oversized.length) throw new Error(`存在超过 600 KB 的 JS chunk：${oversized.join(', ')}`)
 // mock 只服务 pnpm dev 的浏览器预览。bridge.ts 的 loadMock 用 import.meta.env.DEV
 // 做编译期守卫，生产构建应当把它整块摇掉；chunk 一旦重新出现，说明守卫失效。
+if (leakedMaps.length) {
+  throw new Error(`dist/assets 中残留未归档的 SourceMap 文件：${leakedMaps.slice(0, 5).join(', ')}`)
+}
 if (mockChunks.length) {
   throw new Error(
     `浏览器预览用的 mock 被打进了生产产物：${mockChunks.join(', ')}。` +

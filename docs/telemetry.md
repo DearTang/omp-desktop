@@ -5,10 +5,10 @@
 按应用版本、发布渠道、应用端、操作系统与架构统计去重安装数。用户数使用客户端持久化的随机 128 位安装 ID；服务端只保存 `sha256(site|installationId)` 的前 16 字节，不保存安装 ID 明文。
 
 - `$heartbeat`：每自然日最多一条（应用启动、首次确认及常驻期间每 6 小时检查跨日时补发），用于活跃安装统计。
-- `app_start` / `app_exit`：启动与正常退出。
-- `app_crash`：上次异常退出次数或 Rust panic 事件，仅含次数、封闭原因（`panic` / `unclean_exit`）、可选脱敏静态坐标（`src/...:行号`）与 16 位聚类指纹。
+- `app_start` / `app_exit`：启动与正常退出；`app_start` 附带低基数系统环境标签 `osVersion`（如 `win-10.0.26100`、`linux-ubuntu-24.04-wayland`）。
+- `app_crash`：上次异常退出次数或 Rust panic 事件，仅含次数、封闭原因（`panic` / `unclean_exit`）、可选脱敏静态坐标（`src/...:行号`）、16 位聚类指纹与 `osVersion`。Linux 下通过 `/proc/<pid>/stat` 与 `/proc/stat` 判定进程存活与开机时刻，消除正常关机误报。
 - `update_check` / `update_result`：更新检查与固定分类结果，不含下载地址或原始错误。
-- `app_error`：仅含白名单错误分类、阶段、可选静态动作名（如 Tauri 命令名、Vue 组件名或 CSP 指令）、封闭原因枚举、脱敏应用内静态相对坐标（`assets/...:行:列` / `src/...:行号`）、16 位聚类指纹、可选 HTTP 状态/可重试标记与聚合次数。
+- `app_error`：仅含白名单错误分类、阶段、可选静态动作名（如 Tauri 命令名、Vue 组件名、CSP 指令或 Rust 内部故障点名）、封闭原因枚举、脱敏应用内静态相对坐标（`assets/...:行:列` / `src/...:行号`）、16 位聚类指纹、低基数 `osVersion`、可选 HTTP 状态/可重试标记与聚合次数。
 
 统计以服务端 `count(distinct visitor)` 为准，同一安装跨多次启动不会重复计数。重装系统、清理应用数据或更换设备会生成新安装 ID，因此结果是去重安装数，不是严格自然人人数；完全离线期间不会上报。
 
@@ -69,6 +69,16 @@ OMP_TELEMETRY_ALLOW_TEST=1
 
 改完证书或端点后复验：`cargo test --manifest-path src-tauri/Cargo.toml telemetry -- --ignored live_flush`，会真实发送一条 `app_start`。
 
+## 异常分析与前端坐标反解
+
+- OmniDo `analytics` 服务端提供「异常诊断」面板与对应查询接口：`/actions/errors`（按平台、架构、版本、发布渠道、事件类型与错误码交叉筛选的指纹聚类排行）、`/actions/error-detail`（单指纹按平台/版本/`buildId`/`osVersion` 下钻及脱敏样本）、`/actions/session-timeline`（单会话事件序列回溯）、`/actions/version-health`（跨版本崩溃率与错误率回归对比）、`/actions/error-digest`（供平台定时任务与脚本消费的结构化异常摘要）。
+- 前端正式构建（`pnpm build:web`）会以 `sourcemap: 'hidden'` 生成映射文件，并在构建结束前自动移出 `dist/` 与 `dist-mobile/` 私有归档至仓库根 `.sourcemaps/<buildId>/{desktop,mobile}/`（已被 `.gitignore` 忽略，绝不进入安装包或公网产物）。
+- 定位线上前端报错坐标时，使用本地脚本反解原始源码行：
+
+```bash
+node scripts/resolve-telemetry-location.mjs <buildId> <assets/xxx.js:行:列> [--target desktop|mobile]
+```
+
 ## 本地状态与失败行为
 
-本地状态上限 256 KiB、最多 100 条事件、每批最多 16 条；发送失败采用 30 秒至 1 小时指数退避，保留事件并以 eventId 去重。正常退出时补发超时收紧为 2 秒，超时后未发事件保留在本地队列于下次启动补发，不拖死应用退出。关闭时立即清空待发队列。状态保存、网络或采集端故障均不阻塞应用启动、会话或设置使用。
+本地状态上限 256 KiB、最多 100 条事件、每批最多 16 条。上报优先使用当前生效的网络代理（含设置页代理与进程代理环境变量）；若代理发送出现传输错误、代理网关异常（HTTP 407/502/503/504、重定向）或非采集协议响应，会自动改走显式禁用代理（`.no_proxy()`）的直连通道重发同一批次，并保持完全相同的 HTTPS、禁止重定向与根证书/SPKI pin 校验；未配置代理时仅直连发送一次，采集端明确返回的业务错误（如 401/404/429 或协议内逐条拒绝）不触发重复直连。发送失败采用 30 秒至 1 小时指数退避，保留事件并以 eventId 去重。正常退出时补发超时收紧为 2 秒，超时后未发事件保留在本地队列于下次启动补发，不拖死应用退出。关闭时立即清空待发队列。状态保存、网络或采集端故障均不阻塞应用启动、会话或设置使用。

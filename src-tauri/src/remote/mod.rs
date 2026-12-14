@@ -1187,6 +1187,14 @@ impl RemoteHub {
             );
         }
         log::error!("远程安全锁定：{reason}（累计 {attempts} 次）");
+        crate::telemetry::record_internal_error_here!(
+            crate::telemetry::ErrorCode::Network,
+            crate::telemetry::ErrorScope::App,
+            crate::telemetry::ErrorStage::Runtime,
+            Some("remote_lockout"),
+            Some("auth"),
+            Some(false)
+        );
         self.shutdown_with_error(reason);
         // 单独再发一次：前端要据此弹提醒，状态快照里只有 message 容易被忽略
         let _ = self.app.emit(
@@ -1811,6 +1819,14 @@ impl RemoteHub {
                                     fatal_handshake_error(&code, &message, *handshake_failures)
                                 {
                                     log::error!("远程握手连续失败，已停用远程控制：{fatal}");
+                                    crate::telemetry::record_internal_error_here!(
+                                        crate::telemetry::ErrorCode::Network,
+                                        crate::telemetry::ErrorScope::App,
+                                        crate::telemetry::ErrorStage::Runtime,
+                                        Some("remote_handshake_fatal"),
+                                        Some("auth"),
+                                        Some(false)
+                                    );
                                     self.shutdown_with_error(&fatal);
                                     break Err(fatal);
                                 }

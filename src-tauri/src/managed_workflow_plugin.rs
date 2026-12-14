@@ -65,13 +65,13 @@ pub(crate) fn spawn_startup_ensure() {
         if result.status == "skipped"
             && (result.reason.contains("失败") || result.reason.contains("异常"))
         {
-            crate::telemetry::record_internal_error(
+            crate::telemetry::record_internal_error_here!(
                 crate::telemetry::ErrorCode::Unclassified,
                 crate::telemetry::ErrorScope::App,
                 crate::telemetry::ErrorStage::Startup,
                 Some("managed_workflow_plugin"),
                 Some("process"),
-                Some(true),
+                Some(true)
             );
         }
         let _ = tx.send(true);

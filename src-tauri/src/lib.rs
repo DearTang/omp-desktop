@@ -214,6 +214,7 @@ pub fn run() {
             // 必须放在 setup 最前面 —— 它要在日志插件接管后第一时间把
             // 「上次是被强杀的」这条关键证据落进 app.log，否则下次再发生仍然无痕。
             let crash_findings = if let Ok(log_dir) = app.path().app_log_dir() {
+                logging::set_panic_log_dir(log_dir.clone());
                 let findings = crash_marker::mark_started(&log_dir);
                 for finding in &findings {
                     log::error!("{finding}");
@@ -264,13 +265,13 @@ pub fn run() {
             }
             if let Err(error) = workflow::initialize(app.handle()) {
                 log::error!("工作流存储初始化失败：{error}");
-                telemetry::record_internal_error(
+                telemetry::record_internal_error_here!(
                     telemetry::ErrorCode::Unclassified,
                     telemetry::ErrorScope::App,
                     telemetry::ErrorStage::Startup,
                     Some("workflow_init"),
                     Some("io"),
-                    Some(false),
+                    Some(false)
                 );
             }
             // 启动窗口尺寸；屏幕放不下时直接铺满（最大化）

@@ -79,6 +79,9 @@ pnpm-debug.log*
 .codegraph/
 .tmp_ref/
 
+# 前端构建私有 SourceMap 归档（按 buildId 存放，仅用于本地反解遥测坐标，绝不入库）
+/.sourcemaps/
+
 # xrepo 自动化产物（部署私钥/应用私钥/令牌），不可上传
 .xrepo/
 remote-web-*.tar.gz

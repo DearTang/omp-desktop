@@ -452,17 +452,40 @@ async fn download_app_update_inner(
 /// 为什么不把路径写进脚本：脚本文件按 UTF-8 落盘，而 cmd 以本地代码页（简中 GBK）
 /// 解析批处理，路径里一旦有中文就会乱码；改为 `%~1..%~3` 走命令行（CreateProcessW
 /// 传的是 UTF-16，cmd 能正确拿到 Unicode 参数）就绕开了编码问题。
+///
+/// 与 Linux 分支对称写入 `update-apply.log`（每次覆盖，避免无限增长）：
+/// 杀软/EDR 短暂扫描旧 exe 时 NSIS `/S` 可能返回非 0，间隔 2 秒重试最多 3 次
+/// （不用 `timeout /t`：在 `Stdio::null()` 重定向输入下它会立刻报错退出不等待）；
+/// 若安装钩子已把旧 exe 移成 `.old` 而安装失败，重启前自动还原避免应用丢失。
 #[cfg(windows)]
 const APPLY_SCRIPT: &str = "@echo off\r\n\
 setlocal\r\n\
 set \"TARGET_PID=%~1\"\r\n\
 set \"INSTALLER=%~2\"\r\n\
 set \"APP=%~3\"\r\n\
-rem 等主进程退出：NSIS 要替换正在运行的 exe，文件锁必须先释放\r\n\
+set \"LOG=%~dp0update-apply.log\"\r\n\
+echo === update apply %DATE% %TIME% === > \"%LOG%\"\r\n\
+echo pid=%TARGET_PID% installer=\"%INSTALLER%\" app=\"%APP%\" >> \"%LOG%\"\r\n\
+rem Wait for main process to exit before NSIS replaces the exe\r\n\
 powershell -NoProfile -Command \"Wait-Process -Id %TARGET_PID% -ErrorAction SilentlyContinue\" >nul 2>&1\r\n\
-\"%INSTALLER%\" /S\r\n\
+set \"ATTEMPT=0\"\r\n\
+set \"INSTALL_RC=1\"\r\n\
+:install_loop\r\n\
+set /a ATTEMPT+=1\r\n\
+echo attempt %ATTEMPT% running installer >> \"%LOG%\"\r\n\
+\"%INSTALLER%\" /S >> \"%LOG%\" 2>&1\r\n\
+set \"INSTALL_RC=%ERRORLEVEL%\"\r\n\
+echo attempt %ATTEMPT% exit=%INSTALL_RC% >> \"%LOG%\"\r\n\
+if \"%INSTALL_RC%\"==\"0\" goto :install_done\r\n\
+if %ATTEMPT% GEQ 3 goto :install_done\r\n\
+ping -n 3 127.0.0.1 >nul 2>&1\r\n\
+goto :install_loop\r\n\
+:install_done\r\n\
+if not exist \"%APP%\" if exist \"%APP%.old\" move /y \"%APP%.old\" \"%APP%\" >> \"%LOG%\" 2>&1\r\n\
+if exist \"%APP%.old\" del /f /q \"%APP%.old\" >nul 2>&1\r\n\
+echo launching app exit=%INSTALL_RC% >> \"%LOG%\"\r\n\
 start \"\" \"%APP%\"\r\n\
-del /f /q \"%~f0\" >nul 2>&1\r\n";
+(goto) 2>nul & del /f /q \"%~f0\" >nul 2>&1\r\n";
 
 /// Linux 侧的更新应用脚本（纯 ASCII，路径全部由命令行参数传入）。
 ///
@@ -792,6 +815,87 @@ mod tests {
             suffixes.iter().any(|suffix| file_name.ends_with(suffix)),
             "落盘文件名必须以本平台后缀结尾：{file_name}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_apply_script_is_ascii_and_avoids_stdin_dependent_timeout() {
+        assert!(
+            super::APPLY_SCRIPT.is_ascii(),
+            "Windows 批处理必须纯 ASCII，避免按 GBK 解析 UTF-8 时出错"
+        );
+        assert!(
+            !super::APPLY_SCRIPT.to_ascii_lowercase().contains("timeout /t"),
+            "Stdio::null() 下 timeout /t 会立即报错退出而不等待，必须改用 ping 等无 stdin 依赖的延时"
+        );
+        assert!(super::APPLY_SCRIPT.contains("update-apply.log"));
+    }
+
+    /// 真实拉起 `cmd /c update-apply.cmd` 验证：安装器返回非 0 时会重试 3 次、
+    /// 写入 `update-apply.log`，且在主程序缺失时自动把 `.old` 备份还原。
+    #[cfg(windows)]
+    #[test]
+    fn windows_apply_script_retries_logs_and_restores_backup_on_failure() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-apply-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("创建测试目录");
+
+        let script = dir.join("update-apply.cmd");
+        fs::write(&script, super::APPLY_SCRIPT).expect("写测试脚本");
+        let log_path = dir.join("update-apply.log");
+
+        // 用系统自带 whoami.exe 做安全无副作用的假主程序备份，收到 start 也会无窗立刻退出；
+        // 用 cmd.exe 不行，这里选 whoami.exe 传 `/S` 同样会稳定返回非 0（无效参数）以触发重试。
+        let system_whoami = std::path::PathBuf::from(
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string()),
+        )
+        .join(r"System32\whoami.exe");
+        let fake_app = dir.join("ompdesktop.exe");
+        let fake_old = dir.join("ompdesktop.exe.old");
+        fs::copy(&system_whoami, &fake_old).expect("复制测试 exe 为 .old 备份");
+
+        // 不存在的 PID 让 Wait-Process 立即跳过；installer 传 whoami.exe，`/S` 使其返回非 0
+        let status = std::process::Command::new("cmd")
+            .arg("/c")
+            .arg(&script)
+            .arg("999999")
+            .arg(&system_whoami)
+            .arg(&fake_app)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("执行更新脚本");
+        assert!(status.success(), "cmd 包装脚本应正常执行收尾");
+
+        // 中文 Windows 下被调用命令与 move 的输出为本地代码页（GBK），按 lossy 解码检查 ASCII 标记即可
+        let log_bytes = fs::read(&log_path).expect("应生成 update-apply.log");
+        let log_text = String::from_utf8_lossy(&log_bytes);
+        assert!(log_text.contains("attempt 1 exit="), "日志缺第 1 次尝试：{log_text}");
+        assert!(log_text.contains("attempt 2 exit="), "日志缺第 2 次重试：{log_text}");
+        assert!(log_text.contains("attempt 3 exit="), "日志缺第 3 次重试：{log_text}");
+        assert!(fake_app.exists(), "全部失败后必须把 .old 还原为主程序");
+        assert!(!fake_old.exists(), "还原后不应保留 .old");
+        assert!(!script.exists(), "执行完成后脚本应自删");
+
+        // 稍等假主程序退出后再清理目录
+        for _ in 0..20 {
+            if fs::remove_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     /// Linux 安装脚本的提权顺序：pkexec 必须排在 sudo 之前。

@@ -399,6 +399,14 @@ pub fn spawn(app: tauri::AppHandle) {
         };
         if let Err(error) = axum::serve(listener, router).await {
             log::error!("zcode-proxy 服务退出：{error}");
+            crate::telemetry::record_internal_error_here!(
+                crate::telemetry::ErrorCode::Network,
+                crate::telemetry::ErrorScope::App,
+                crate::telemetry::ErrorStage::Runtime,
+                Some("zcode_proxy_serve"),
+                Some("network"),
+                Some(true)
+            );
         }
     });
     log::info!("zcode-proxy 已启动：127.0.0.1:{port} → 套餐通道转发");

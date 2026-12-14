@@ -69,6 +69,8 @@ export default defineConfig(({ mode }) => ({
     },
   },
   build: {
+    // 仅由 build-web.mjs 显式开启并立刻移出归档到 .sourcemaps/<buildId>/，不进入安装包也不在 JS 留注释。
+    sourcemap: process.env.OMP_SOURCEMAP === '1' ? 'hidden' : false,
     // CSS 压缩的浏览器目标：按 WebView2 的实际内核（Chromium 156）取。
     //
     // 起因是一次真实事故：项目里 `backdrop-filter` 与 `-webkit-backdrop-filter`

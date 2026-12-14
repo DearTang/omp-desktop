@@ -32,8 +32,8 @@
 //! - 标记放在日志目录，扫描时按日志保留期兜底清理，不会无限增长。
 //! - pid 会被系统回收复用：标记里额外记下进程创建时刻，靠它区分「上次那个
 //!   进程还在跑」与「pid 现在归了别人」。两者对不上即删除标记。
-//! - 非 Windows 上 `process_alive` 与开机时刻都取不到，这两条判据退化为
-//!   「有残留就报」——那边没有关机消息可依赖，宁可多报一次。
+//! - Windows 与 Linux 均支持 `process_alive`、进程创建身份与系统启动时刻判定；
+//!   其余平台取不到这些信息，退化为「有残留就报」——宁可多报一次。
 
 use std::path::{Path, PathBuf};
 
@@ -43,7 +43,7 @@ const MARKER_PREFIX: &str = "crash-marker-";
 /// 标记文件后缀
 const MARKER_SUFFIX: &str = ".txt";
 
-/// 标记内容：第一行启动时刻（Unix 毫秒），第二行本进程的创建时刻（Windows 才有）。
+/// 标记内容：第一行启动时刻（Unix 毫秒），第二行本进程的创建标识（Windows / Linux 有）。
 ///
 /// 创建时刻是**身份**：pid 会被系统回收复用，光凭 pid 无法区分「上次那个进程
 /// 还活着」与「这个 pid 现在归别人了」。第一行旧格式（单行）仍能读，创建时刻
@@ -195,12 +195,56 @@ fn process_creation_millis(pid: u32) -> Option<u64> {
         .map(|since| since / 10_000)
 }
 
-#[cfg(not(target_os = "windows"))]
+/// 从 Linux `/proc/<pid>/stat` 解析出 (进程状态字符, 启动时刻 starttime ticks)。
+///
+/// comm 字段被括号包裹且自身可能含空格与 `)`，必须从最后一个 `)` 之后切分。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_proc_stat(content: &str) -> Option<(char, u64)> {
+    let close = content.rfind(')')?;
+    let rest = content.get(close + 1..)?.trim_start();
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // 括号后第 1 个字段是 stat 第 3 列（state），starttime 是第 22 列 → 再跳过 18 个取第 20 个（索引 19）。
+    let starttime = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((state, starttime))
+}
+
+/// 从 Linux `/proc/stat` 提取系统启动时刻 `btime`（Unix 毫秒）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_boot_time_millis(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("btime ") {
+            if let Ok(secs) = rest.trim().parse::<u64>() {
+                return secs.checked_mul(1000);
+            }
+        }
+    }
+    None
+}
+
+/// Linux 上存的是 `/proc/<pid>/stat` 的 `starttime`（开机后时钟滴答数）：
+/// 同一进程恒等，PID 复用必然不同，无需额外依赖 libc 查询 CLK_TCK。
+#[cfg(target_os = "linux")]
+fn process_creation_millis(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_proc_stat(&text).map(|(_, starttime)| starttime)
+}
+
+#[cfg(target_os = "linux")]
+fn process_alive(pid: u32) -> bool {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // 僵尸/死亡态（Z/X/x）视为已退出，避免僵尸进程挡住异常退出检出。
+    parse_linux_proc_stat(&text).is_some_and(|(state, _)| !matches!(state, 'Z' | 'X' | 'x'))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn process_creation_millis(_pid: u32) -> Option<u64> {
     None
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn process_alive(_pid: u32) -> bool {
     false
 }
@@ -222,7 +266,13 @@ fn system_boot_time_millis() -> Option<u64> {
     Some(now_ms.saturating_sub(unsafe { GetTickCount64() }))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn system_boot_time_millis() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    parse_linux_boot_time_millis(&text)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn system_boot_time_millis() -> Option<u64> {
     None
 }
@@ -288,7 +338,7 @@ fn collect_leftovers(dir: &Path) -> Vec<String> {
             // pid 上被误报成「上次进程未正常结束」）。
             //
             // **两种「取不到」都必须保守**（宁可漏报，不要误删证据）：
-            // - 标记里没记创建时刻（旧格式 / 非 Windows）：无法区分 → 保留；
+            // - 标记里没记创建时刻（旧格式 / 未实现平台）：无法区分 → 保留；
             // - 现在读不到创建时刻（权限不足、进程刚好退出）：同样无法区分 → 保留。
             //   只有「读到了、且与记录不符」才删除。
             let same_process = match (recorded_created, process_creation_millis(pid)) {
@@ -352,13 +402,13 @@ mod tests {
         let content = marker_content();
         let (epoch, created) = parse_marker(&content);
         assert!(epoch > 0, "首行应为毫秒时间戳，实际：{content}");
-        // Windows 上应带第二行的创建时刻（身份判据）；非 Windows 只有一行
-        #[cfg(target_os = "windows")]
+        // Windows 与 Linux 上应带第二行的进程创建标识（身份判据）；其余平台只有一行
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         assert!(
             created.is_some(),
-            "Windows 上标记应包含进程创建时刻，实际：{content}"
+            "Windows/Linux 上标记应包含进程创建标识，实际：{content}"
         );
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         assert!(created.is_none());
     }
 
@@ -569,6 +619,23 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_proc_stat_handles_parens_in_comm_and_zombie_state() {
+        let sample = "4321 (Web Content (1)) S 100 4321 4321 0 -1 4194304 1 0 0 0 12 3 0 0 20 0 4 0 9876543 12345 100";
+        assert_eq!(parse_linux_proc_stat(sample), Some(('S', 9_876_543)));
+
+        let zombie = "4322 (omp-desktop) Z 1 4322 4322 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555 0 0";
+        assert_eq!(parse_linux_proc_stat(zombie), Some(('Z', 555)));
+        assert_eq!(parse_linux_proc_stat("broken"), None);
+
+        let proc_stat = "cpu 1 2 3\nintr 0\nbtime 1765000000\nprocesses 123\n";
+        assert_eq!(
+            parse_linux_boot_time_millis(proc_stat),
+            Some(1_765_000_000_000)
+        );
+        assert_eq!(parse_linux_boot_time_millis("cpu 1 2 3\n"), None);
     }
 
     /// **回归**：真实进程被终止后，必须判为「不在了」。

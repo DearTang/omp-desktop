@@ -111,10 +111,13 @@ export function sanitizeTelemetryAction(value: unknown): string | undefined {
   return trimmed
 }
 
-/** 从静态 source 或 JS stack 提取本应用相对坐标（`assets/...:行[:列]` / `src/...:行[:列]`），拒绝绝对路径与外链。 */
+const WRAPPER_FRAME_RE = /(?:^|\/)(?:bridge|logger|telemetry-errors)(?:-[A-Za-z0-9_-]+)?\.(?:js|ts)$/
+
+/** 从静态 source 或 JS stack 提取本应用相对坐标（`assets/...:行[:列]` / `src/...:行[:列]`），优先跳过公共封装帧指向业务调用点。 */
 export function sanitizeTelemetryLocation(value: unknown): string | undefined {
   if (typeof value !== 'string' || !value) return undefined
-  for (const rawLine of value.split(/\r?\n/).slice(0, 8)) {
+  let fallback: string | undefined
+  for (const rawLine of value.split(/\r?\n/).slice(0, 12)) {
     const line = rawLine.trim()
     if (!line || line.includes('..') || line.includes('\\')) continue
     const match = FRAME_EXTRACT_RE.exec(line)
@@ -123,9 +126,10 @@ export function sanitizeTelemetryLocation(value: unknown): string | undefined {
     if (!STATIC_LOCATION_RE.test(candidate)) continue
     const path = candidate.slice(0, candidate.indexOf(':'))
     if (path.length > 80 || path.endsWith('/')) continue
-    return candidate
+    if (!WRAPPER_FRAME_RE.test(path)) return candidate
+    fallback ??= candidate
   }
-  return undefined
+  return fallback
 }
 
 function localDiagnosticTexts(extra: unknown, fallbackMessage?: string): string[] {

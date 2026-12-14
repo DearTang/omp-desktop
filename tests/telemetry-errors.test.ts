@@ -75,6 +75,12 @@ describe('前端错误结构化分类与限流', () => {
         'TypeError: Cannot read\n    at foo (http://tauri.localhost/assets/Workbench-abc123.js:18:90)',
       ),
     ).toBe('assets/Workbench-abc123.js:18:90')
+    // 多帧堆栈优先跳过公共封装帧（bridge/logger/telemetry-errors），直指业务调用方；含连字符哈希亦须识别
+    expect(
+      sanitizeTelemetryLocation(
+        'Error: invoke failed\n    at invokeCommand (http://tauri.localhost/assets/bridge-CJ-6Hbc9.js:2:120)\n    at logError (http://tauri.localhost/assets/logger-a-b1.js:8:4)\n    at sendPrompt (http://tauri.localhost/assets/Workbench-abc123.js:44:12)',
+      ),
+    ).toBe('assets/Workbench-abc123.js:44:12')
     expect(sanitizeTelemetryLocation('http://tauri.localhost/assets/app.js:0:0')).toBeUndefined()
     expect(sanitizeTelemetryLocation('C:/Users/alice/app/src/main.ts:42:5')).toBeUndefined()
     expect(sanitizeTelemetryLocation('file:///Users/alice/src/main.ts:42:5')).toBeUndefined()
