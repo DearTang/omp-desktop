@@ -11,5 +11,7 @@
 ## 待发布条目
 
 - 🛠️ 打包发布流水线按令牌自动同步 GitHub 镜像：有 `github` 远端且能取到令牌时随 `push`/`clear` 补推 `main` 与当版 tag，取不到令牌明确跳过，镜像失败不阻断发布
+- ✨ 发布流水线同步创建 GitHub Release：附件与 Gitee 对齐（安装包、网页包、SHA256SUMS 与签名），本地预检同源，失败不阻断可重跑补齐
+- ✨ GitHub Actions 门禁：push/PR 跑类型检查、四个门禁测试、双端构建与产物预算，Windows runner 跑 Rust 单测，每周日四片跑全量前端测试
 
 baseline: v2.9.0

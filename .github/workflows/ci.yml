@@ -1,0 +1,101 @@
+# GitHub Actions 门禁：与 .workflow/ci.yml（Gitee Go）同口径。
+#
+# 为什么不直接搬 `pnpm check`：那条命令包含 `test` 全量（347 个文件约 11 分钟）
+# 与 Rust 全量测试，push 路径跑不完也不必要。全量前端测试在 full-tests.yml 里
+# 每周分片跑；这里只做「类型检查 + 四个门禁文件 + 双端构建 + 产物预算」。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: 前端门禁
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # corepack 按 package.json 的 packageManager 固定 pnpm，避免版本漂移
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.5.1
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # myui 走 gitee 的 git tag 依赖，首次安装偶发网络失败时重试一次
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+
+      - name: 类型检查
+        run: pnpm test:typecheck
+
+      # 四个门禁文件：转录预算、远程命令白名单、设计红线、
+      # Rust 命令表 ↔ 前端分级表一致性
+      - name: 门禁测试
+        run: >-
+          npx vitest run
+          tests/omp-transcript.test.ts
+          tests/omp-remote-cmd-policy.test.ts
+          tests/design-red-lines.test.ts
+          tests/remote-cmd-coverage.test.ts
+
+      - name: 构建双端前端
+        run: pnpm build && pnpm build:mobile
+
+      - name: 产物预算
+        run: pnpm check:bundle
+
+  audit:
+    name: 依赖审计
+    runs-on: ubuntu-latest
+    # 与 Gitee Go 一致：先积累两周告警噪音，再决定是否提为阻塞
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.5.1
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+      - run: pnpm audit --prod --audit-level=high
+
+  rust:
+    name: Rust 单测（Windows）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.5.1
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # tauri::generate_context! 在编译期读 frontendDist，缺 dist/ 会直接编译失败
+      - name: 构建前端产物
+        run: pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: cargo test
+        run: cargo test --manifest-path src-tauri/Cargo.toml

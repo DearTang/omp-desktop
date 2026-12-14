@@ -120,7 +120,7 @@ async function validateInstaller(installerPath, version) {
   return { path: absolutePath, stats }
 }
 
-function resolveCargoTargetDir() {
+export function resolveCargoTargetDir() {
   const envTarget = process.env.CARGO_TARGET_DIR?.trim()
   if (envTarget) return resolve(envTarget)
   const metadata = JSON.parse(

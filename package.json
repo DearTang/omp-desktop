@@ -22,7 +22,7 @@
     "test:frontend": "vitest run",
     "test:shard": "vitest run --shard",
     "test:browser": "playwright test",
-    "test:scripts": "node --test scripts/version-sync.test.mjs scripts/publish-gitee-release.test.mjs scripts/build-web.test.mjs",
+    "test:scripts": "node --test scripts/version-sync.test.mjs scripts/publish-gitee-release.test.mjs scripts/publish-github-release.test.mjs scripts/build-web.test.mjs",
     "test": "pnpm test:frontend && pnpm test:scripts",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "check:bundle": "node scripts/check-bundle.mjs",

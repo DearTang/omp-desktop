@@ -50,17 +50,29 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
 - **Gitee** 私人令牌（`projects`/release 权限）：
   - 环境变量 `$GITEE_TOKEN`，或
   - 仓库根 `.gitee-token.json`（字段 `access_token`；旧约定 `.gitee-token` 文本文件仍兼容）。
-- **GitHub** 访问令牌（镜像推送/API 用）：
-  - 环境变量 `$GITHUB_TOKEN`，或仓库根 `.github-token.json`（字段 `access_token`）。
-- 远端：`origin` = `gitee.com/argustang/omp-desktop`（发布平台）；
-  `github` = `github.com/DearTang/omp-desktop`（私有镜像）。
+- **GitHub** 访问令牌（镜像推送 / Release / API 用）：
+  - 环境变量 `$GITHUB_TOKEN`（或 `$GH_TOKEN`），或仓库根 `.github-token.json`
+    （纯文本令牌，或 `access_token` 字段），旧约定 `.github-token` 文本文件仍兼容。
+  - 权限：经典令牌需要 `repo` + `workflow`（`workflow` 只在要推送
+    `.github/workflows/` 时必需）；细粒度令牌需要 `Contents: read and write`
+    与 `Workflows: write`。
+- 远端：`origin` = `gitee.com/argustang/omp-desktop`（发布主平台）；
+  `github` = `github.com/DearTang/omp-desktop`（公开镜像，Actions 不计私有额度）。
 
 镜像推送**按令牌门禁**：仓库同时有 `github` 远端、且脚本能取到 GitHub 令牌
 （`$GITHUB_TOKEN` / `$GH_TOKEN` / 仓库根 `.github-token.json`）时，`push` 与 `clear`
 两步顺带把 `main` 与当版 tag 推到镜像；取不到令牌则跳过并打印原因，不报错。
 令牌只用于拼认证头经环境变量交给 git 子进程，不进 argv、不写 `.git/config`、不打印。
 镜像推送失败**不阻断**发布（Gitee 是主通道），输出以 `【镜像未同步】` 标出，
-修好后重跑 `push` 补齐。GitHub 侧不建 Release，只同步 git 引用。
+修好后重跑 `push` 补齐。
+
+GitHub Release 由 `scripts/publish-github-release.mjs` 负责（同样按令牌门禁）：
+Gitee 发布成功、且仓库有 `github` 远端与该脚本时，流水线顺带建同名 tag 的
+GitHub Release，附件与 Gitee 对齐（安装包、`remote-web-<版本>.tar.gz`、
+`SHA256SUMS`、`SHA256SUMS.sig`）。本地预检与 Gitee 侧同源（版本号精确匹配安装器、
+两端 `buildId` 一致、网页包版本一致），签名复用同一把更新私钥。失败**不阻断**
+（输出 `【GitHub Release 未发布】`），修好后重跑 `publish` 补齐；脚本幂等：
+release 已存在则复用，附件同名同体积跳过、同名不同体积先删再传。
 
 令牌值**绝不**读取、打印、转述或写进 commit；脚本自己从环境变量/文件读。
 缺失时**停在该步**问用户如何创建并放置，不要虚构，也不要继续注定失败的推送。
@@ -119,6 +131,8 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
    有 `github` 远端与令牌时，同一步顺带同步镜像（见上文「前置条件」）。
 6. **发布 Release** — `node scripts/publish-gitee-release.mjs <version> <notes文件>`
    （自动附上本机构建的发布产物，内置网络重试）。报告 release URL；失败如实报告。
+   随后按令牌门禁跑 `node scripts/publish-github-release.mjs <version> <notes文件>`
+   发同名 GitHub Release（同一批附件与签名清单）；失败不阻断，重跑 `publish` 补齐。
    - **渠道区分**：脚本按扩展名识别产物——`*-setup.exe`（Windows NSIS）或 `*.deb`
      （Linux），省略路径时在 `bundle/nsis` 与 `bundle/deb` 两个目录里按版本号精确
      匹配，本机构建了哪端就走哪端；两端都有候选时要求显式传入路径。
@@ -135,6 +149,9 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
 7. **清空暂存区** — `RELEASE_NOTES_STAGING.md`：清空「待发布条目」（保留标题与
    baseline 结构），`baseline:` 更新为刚发布的版本。commit + push
    （`chore: clear release staging after vX.Y.Z`）。
+   GitHub Actions 门禁在 `.github/workflows/`（与 Gitee Go 的 `.workflow/` 同口径：
+   push/PR 跑类型检查 + 四个门禁文件 + 双端构建 + 产物预算，Windows runner 跑 Rust
+   单测，每周日四片跑全量前端测试）。
    上一次清空若 commit 成功但 push 失败，重跑 `clear` 会补推那笔提交（暂存区已空
    也照推），不会永久卡在本地。
 8. **文档同步** — README 没有更新日志节，不镜像 changelog；确认功能特性描述仍准确。

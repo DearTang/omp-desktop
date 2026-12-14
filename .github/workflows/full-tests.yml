@@ -1,0 +1,36 @@
+# 全量前端测试：每周日 18:00 UTC（北京周一 02:00）分四片并行。
+#
+# 为什么分片：347 个测试文件单跑约 11 分钟；四片并行把墙钟压到 ~4 分钟，
+# 代价是四份 pnpm install。与 .workflow/full-tests.yml（Gitee Go）同口径。
+name: Full tests
+
+on:
+  schedule:
+    # 5 段式 cron（分 时 日 月 周）
+    - cron: '0 18 * * 0'
+  workflow_dispatch:
+
+concurrency:
+  group: full-tests
+  cancel-in-progress: true
+
+jobs:
+  shard:
+    name: 全量测试 ${{ matrix.shard }}/4
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.5.1
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
+      - run: npx vitest run --shard=${{ matrix.shard }}/4
