@@ -299,7 +299,7 @@ describe('AboutUpdateSection 实际渲染', () => {
     healthStatus.value = 'managed'
     healthManagedBy.value = 'Tern'
     healthCurrent.value = '19.0.1'
-    healthPath.value = 'C:\\Users\\argus\\AppData\\Local\\Tern\\omp\\bin\\omp.exe'
+    healthPath.value = 'C:\\Users\\example\\AppData\\Local\\Tern\\omp\\bin\\omp.exe'
     const wrapper = mountSection()
     await wrapper.vm.$nextTick()
     await wrapper.vm.$nextTick()

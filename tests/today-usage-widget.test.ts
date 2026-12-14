@@ -144,6 +144,49 @@ describe('今日用量 · 展示', () => {
     wrapper.unmount()
   })
 
+  it('多模型比例条按用量降序，分段无文字，悬停提示包含短名与用量', async () => {
+    const stats = statsOf(300_000, 12)
+    stats.buckets = [
+      { ...stats.buckets[0]!, model: 'auto/glm-5.4', provider: 'zhipu-coding-plan', total: 50_000, input: 50_000 },
+      { ...stats.buckets[0]!, model: 'stepfun/step-5', provider: 'stepfun', total: 250_000, input: 250_000 },
+    ]
+    getUsageStats.mockResolvedValue(stats)
+    const wrapper = await mountWidget()
+
+    const segments = wrapper.findAll('.wb-usage-bar-seg')
+    expect(segments.map((segment) => segment.text())).toEqual(['', ''])
+    expect(segments.map((segment) => segment.attributes('title'))).toEqual([
+      'step-5 250K tokens · 83.3%',
+      'glm-5.4 50K tokens · 16.7%',
+    ])
+    expect(wrapper.findAll('.wb-usage-row.is-model .wb-usage-name').map((row) => row.text())).toEqual(['step-5', 'glm-5.4'])
+    expect(wrapper.get('.wb-usage-bar').attributes('aria-label')).toContain('step-5 250K tokens 83.3%')
+    wrapper.unmount()
+  })
+
+  it('小占比分段同样无文字，悬停给出模型名和占比', async () => {
+    const stats = statsOf(1_000_000, 10)
+    stats.buckets = [
+      { ...stats.buckets[0]!, model: 'auto/glm-5.4', provider: 'zhipu-coding-plan', total: 970_000, input: 970_000 },
+      { ...stats.buckets[0]!, model: 'stepfun/step-5', provider: 'stepfun', total: 30_000, input: 30_000 },
+    ]
+    getUsageStats.mockResolvedValue(stats)
+    const wrapper = await mountWidget()
+
+    const small = wrapper.findAll('.wb-usage-bar-seg')[1]!
+    expect(small.text()).toBe('')
+    expect(small.attributes('title')).toBe('step-5 30K tokens · 3%')
+    wrapper.unmount()
+  })
+
+  it('点「类型」后比例条恢复无文字细分段', async () => {
+    const wrapper = await mountWidget()
+    await wrapper.get('.wb-usage-tabs button:first-child').trigger('click')
+    expect(wrapper.findAll('.wb-usage-bar-seg').every((segment) => segment.text() === '')).toBe(true)
+    expect(wrapper.get('.wb-usage-bar-seg').attributes('style')).not.toContain('background')
+    wrapper.unmount()
+  })
+
   it('点「类型」切回四类构成', async () => {
     const wrapper = await mountWidget()
     await wrapper.get('.wb-usage-tabs button:first-child').trigger('click')

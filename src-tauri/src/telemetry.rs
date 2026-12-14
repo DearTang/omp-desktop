@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::{atomic::AtomicBool, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static FLUSH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -22,6 +23,7 @@ const MAX_STATE_BYTES: u64 = 256 * 1024;
 // 服务端批次上限 64 KiB；16 条给单事件元数据留足余量。
 const MAX_BATCH: usize = 16;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const HEALTH_FLUSH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_BASE_SECS: i64 = 30;
@@ -32,6 +34,9 @@ const MAX_ERROR_KEYS: usize = 32;
 const MAX_ERROR_UNITS_PER_DAY: u32 = 500;
 const MAX_ERROR_COUNT_PER_EVENT: u64 = 1000;
 const MAX_EARLY_ERRORS: usize = 32;
+const MAX_URGENT_EVENTS: usize = 64;
+const MAX_URGENT_BYTES: u64 = 128 * 1024;
+static URGENT_FLUSH_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -55,6 +60,10 @@ struct State {
     #[serde(skip)]
     release_channel: String,
     queue: Vec<Value>,
+    #[serde(default)]
+    urgent_queue: Vec<Value>,
+    #[serde(default)]
+    health: BTreeMap<String, u64>,
     last_heartbeat_day: String,
     #[serde(default)]
     last_version: String,
@@ -190,7 +199,7 @@ fn sanitize_reason(raw: Option<&str>) -> Option<String> {
 }
 
 /// 仅接受本应用编译期静态相对坐标：`assets/...:行[:列]` 或 `src/...:行[:列]`。
-fn sanitize_location(raw: Option<&str>) -> Option<String> {
+pub(crate) fn sanitize_location(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if s.is_empty() || s.len() > 96 || !s.is_ascii() {
         return None;
@@ -348,7 +357,7 @@ fn detect_os_version_tag() -> Option<String> {
     None
 }
 
-fn os_version_tag() -> Option<&'static str> {
+pub(crate) fn os_version_tag() -> Option<&'static str> {
     static OS_VERSION: LazyLock<Option<String>> = LazyLock::new(detect_os_version_tag);
     OS_VERSION.as_deref()
 }
@@ -427,6 +436,10 @@ pub struct TelemetryStatus {
     pending: usize,
     last_sent_at: i64,
     last_error: String,
+}
+
+pub(crate) fn now_millis_public() -> i64 {
+    now_millis()
 }
 
 fn now_millis() -> i64 {
@@ -517,6 +530,8 @@ impl State {
             mandatory: false,
             release_channel: String::new(),
             queue: Vec::new(),
+            urgent_queue: Vec::new(),
+            health: BTreeMap::new(),
             last_heartbeat_day: String::new(),
             last_version: String::new(),
             last_sent_at: 0,
@@ -580,6 +595,29 @@ impl State {
         }
     }
 
+    fn enqueue_urgent(&mut self, event: Value) {
+        if !self.enabled || !self.notice_shown || !configured() {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&event) else { return };
+        if bytes.len() as u64 > MAX_URGENT_BYTES / 2 {
+            self.health_drop("queued_dropped");
+            return;
+        }
+        let mut used = self.urgent_queue.iter().map(|event| serde_json::to_vec(event).map_or(0, |bytes| bytes.len() as u64)).sum::<u64>();
+        while !self.urgent_queue.is_empty()
+            && (self.urgent_queue.len() >= MAX_URGENT_EVENTS || used + bytes.len() as u64 > MAX_URGENT_BYTES)
+        {
+            used = used.saturating_sub(serde_json::to_vec(&self.urgent_queue.remove(0)).map_or(0, |bytes| bytes.len() as u64));
+            self.health_drop("queued_dropped");
+        }
+        self.urgent_queue.push(event);
+    }
+
+    fn health_drop(&mut self, metric: &str) {
+        *self.health.entry(metric.to_string()).or_default() += 1;
+    }
+
     fn enqueue_event(&mut self, event: Value) {
         let size = serde_json::to_vec(&event)
             .map(|body| body.len())
@@ -596,6 +634,7 @@ impl State {
                 return;
             }
             self.queue.remove(0);
+            self.health_drop("queued_dropped");
         }
         self.queue.push(event);
     }
@@ -647,6 +686,7 @@ impl State {
         );
         let key = fingerprint.clone();
         if self.error_windows.len() >= MAX_ERROR_KEYS && !self.error_windows.contains_key(&key) {
+            self.health_drop("quota_exhausted");
             return;
         }
         let units = self
@@ -665,6 +705,7 @@ impl State {
             .and_then(|position| self.queue[position]["properties"]["count"].as_u64())
             .unwrap_or(0);
         if previous_count >= MAX_ERROR_COUNT_PER_EVENT {
+            self.health_drop("quota_exhausted");
             return;
         }
         let next_count = previous_count
@@ -674,6 +715,7 @@ impl State {
             .saturating_sub(previous_count)
             .min(u32::MAX as u64) as u32;
         if self.error_units_today.saturating_add(added_units) > MAX_ERROR_UNITS_PER_DAY {
+            self.health_drop("quota_exhausted");
             return;
         }
         self.error_units_today = self.error_units_today.saturating_add(added_units);
@@ -705,10 +747,10 @@ impl State {
             self.queue[position] = self.event("app_error", properties);
             // 窗口计数与队列里的 count 同步增长：units 是窗口维度的累计单位，
             // 只在入队时写一次会让它永远停在 1（后续判断/统计读到的是过期值）。
-            if let Some(window) = self.error_windows.get_mut(&key) {
-                window.units = units;
-            }
-        } else {
+        if let Some(window) = self.error_windows.get_mut(&key) {
+            window.units = units;
+        }
+    } else {
             // 上一窗口的计数已发送；新一轮从 1 开始，不能跨窗口重复累计。
             self.error_windows.insert(
                 key.clone(),
@@ -738,6 +780,8 @@ impl State {
         };
         if !self.enabled {
             self.queue.clear();
+            self.urgent_queue.clear();
+            self.health.clear();
             self.error_windows.clear();
         } else {
             if first_notice {
@@ -811,6 +855,35 @@ fn drain_early_errors_into(state: &mut State, early: &mut Vec<TelemetryErrorInpu
     }
 }
 
+pub(crate) fn record_v2_event(name: String, properties: Value) -> Result<(), String> {
+    if !configured() || !enabled_in_build() {
+        return Err("遥测未配置".into());
+    }
+    let mut guard = STATE.lock().map_err(|_| "遥测状态不可用".to_string())?;
+    let Some(state) = guard.as_mut() else { return Err("遥测未初始化".into()) };
+    if !state.enabled || !state.notice_shown {
+        return Err("遥测未启用".into());
+    }
+    let mut event = state.event(&name, properties);
+    event["schemaVersion"] = json!(2);
+    state.enqueue_urgent(event);
+    save(state)?;
+    drop(guard);
+    schedule_urgent_flush();
+    Ok(())
+}
+
+fn schedule_urgent_flush() {
+    if URGENT_FLUSH_SCHEDULED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        URGENT_FLUSH_SCHEDULED.store(false, Ordering::SeqCst);
+        flush().await;
+    });
+}
+
 fn record_error(input: TelemetryErrorInput) {
     if !configured() || !enabled_in_build() {
         return;
@@ -839,22 +912,24 @@ fn snapshot_batch() -> Option<Vec<Value>> {
     {
         return None;
     }
+    let mut batch = state.urgent_queue.iter().take(8).cloned().collect::<Vec<_>>();
     let mut errors_sent = 0;
-    let batch = state
-        .queue
-        .iter()
-        .filter(|event| {
-            if event["name"] != "app_error" {
-                return true;
-            }
-            errors_sent += 1;
-            errors_sent <= 5
-        })
-        .take(MAX_BATCH)
-        .cloned()
-        .collect::<Vec<_>>();
+    batch.extend(
+        state
+            .queue
+            .iter()
+            .filter(|event| {
+                if event["name"] != "app_error" {
+                    return true;
+                }
+                errors_sent += 1;
+                errors_sent <= 5
+            })
+            .take(MAX_BATCH - batch.len())
+            .cloned(),
+    );
     (!batch.is_empty()).then_some(batch)
-}
+ }
 
 fn rejected_indexes(
     status: reqwest::StatusCode,
@@ -1075,6 +1150,12 @@ async fn flush_with_timeout(timeout: Duration) {
     .await;
     if is_settled_flush_result(&result) {
         // 本批已有明确逐条结果：接受、重复与拒绝都不再重试。
+        if let Err(error) = &result {
+            if let Some(indexes) = error.strip_prefix("partial:") {
+                let count = indexes.matches(',').count() + 1;
+                record_health("rejected", count as u64);
+            }
+        }
         update_after_flush(Ok(()), &events);
     } else {
         record_flush_failure(&result);
@@ -1099,6 +1180,39 @@ fn sanitize_flush_error(error: &str) -> String {
 }
 
 /// app_error 的聚合键：优先用聚类指纹，兼容升级前队列里无 fingerprint 的旧事件。
+pub(crate) fn diagnostics_snapshot() -> Value {
+    let guard = STATE.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(state) = guard.as_ref() else { return json!({"configured": configured()}) };
+    json!({
+        "configured": configured(),
+        "enabled": state.enabled,
+        "noticeShown": state.notice_shown,
+        "pending": state.queue.len() + state.urgent_queue.len(),
+        "urgentPending": state.urgent_queue.len(),
+        "lastSentAt": state.last_sent_at,
+        "lastError": state.last_error,
+        "failures": state.failures,
+        "health": state.health,
+        "events": state.queue.iter().chain(state.urgent_queue.iter()).cloned().collect::<Vec<_>>(),
+    })
+}
+
+pub(crate) fn record_health(metric: &str, value: u64) {
+    if !configured() || !enabled_in_build() {
+        return;
+    }
+    let Ok(mut guard) = STATE.lock() else { return };
+    let Some(state) = guard.as_mut() else { return };
+    if !state.enabled || !state.notice_shown {
+        return;
+    }
+    *state.health.entry(metric.to_string()).or_default() =
+        state.health.get(metric).copied().unwrap_or(0).saturating_add(value.min(1000));
+    if let Err(error) = save(state) {
+        log::warn!("遥测健康状态写入失败：{error}");
+    }
+}
+
 fn error_key(event: &Value) -> String {
     if let Some(fp) = event["properties"]["fingerprint"]
         .as_str()
@@ -1139,16 +1253,22 @@ fn settle_flush(state: &mut State, result: Result<(), String>, events: &[Value])
                 }
                 !(event["name"] == "app_error" && error_keys.contains(&error_key(event)))
             });
+            state.urgent_queue.retain(|event| {
+                !event["eventId"].as_str().is_some_and(|id| ids.contains(id))
+            });
             // 已发送或最终拒绝的错误都不再累计；避免下一窗口重复叠加同一批 count。
             for key in error_keys {
                 state.error_windows.remove(&key);
             }
-            state.last_sent_at = now_millis();
+            let now = now_millis();
+            enqueue_delayed_health(state, events, now);
+            state.last_sent_at = now;
             state.failures = 0;
             state.next_retry_at = 0;
             state.last_error.clear();
         }
         Err(error) => {
+            state.health_drop("send_failed");
             state.failures = state.failures.saturating_add(1);
             let delay = RETRY_BASE_SECS
                 .saturating_mul(2_i64.pow(state.failures.min(7) - 1))
@@ -1268,9 +1388,14 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.tick().await;
         let mut heartbeat_check_at = now_millis() + HEARTBEAT_INTERVAL.as_millis() as i64;
+        let mut health_check_at = now_millis() + HEALTH_FLUSH_INTERVAL.as_millis() as i64;
         loop {
             interval.tick().await;
             let now = now_millis();
+            if now >= health_check_at {
+                health_check_at = now + HEALTH_FLUSH_INTERVAL.as_millis() as i64;
+                flush_health_if_needed();
+            }
             if now >= heartbeat_check_at {
                 heartbeat_check_at = now + HEARTBEAT_INTERVAL.as_millis() as i64;
                 if let Ok(mut guard) = STATE.lock() {
@@ -1296,6 +1421,43 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
 
 /// 在同步退出回调里限时执行异步任务：`tokio::time::timeout` 必须在 async 块内部
 /// 构造，放在 `block_on` 参数位置会先于 runtime 上下文求值并在主线程直接 panic。
+fn flush_health_if_needed() {
+    let Ok(mut guard) = STATE.lock() else { return };
+    let Some(state) = guard.as_mut() else { return };
+    if !state.enabled || !state.notice_shown || state.health.is_empty() {
+        return;
+    }
+    let metrics = std::mem::take(&mut state.health);
+    for (metric, value) in metrics {
+        let value = value.clamp(1, 1000);
+        let properties = json!({
+            "component": "telemetry",
+            "operation": "telemetry_health",
+            "reason": metric,
+            "window": "hour",
+            "metric": metric,
+            "value": value,
+            "osVersion": crate::telemetry::os_version_tag(),
+        });
+        let mut properties = properties;
+        properties["fingerprint"] = json!(crate::telemetry_v2::fingerprint(
+            crate::telemetry_v2::EVENT_TELEMETRY_HEALTH,
+            "telemetry",
+            "telemetry_health",
+            &metric,
+        ));
+        properties["enqueuedAt"] = json!(now_millis());
+        if let Ok(properties) = crate::telemetry_v2::validate(crate::telemetry_v2::EVENT_TELEMETRY_HEALTH, &properties) {
+            let mut event = state.event(crate::telemetry_v2::EVENT_TELEMETRY_HEALTH, properties);
+            event["schemaVersion"] = json!(2);
+            state.enqueue_urgent(event);
+        }
+    }
+    if let Err(error) = save(state) {
+        log::warn!("遥测健康状态写入失败：{error}");
+    }
+}
+
 fn block_on_with_timeout<F: Future<Output = ()>>(timeout: Duration, future: F) {
     let _ = tauri::async_runtime::block_on(async move {
         let _ = tokio::time::timeout(timeout, future).await;
@@ -1525,7 +1687,42 @@ pub fn update_result(result: &str, reason: &str) {
     record("update_result", update_payload(result, reason));
 }
 
+/// v2 发送延迟按分桶汇总；v1 没有入队时间，不参与统计。
+fn delayed_health_counts(events: &[Value], now: i64) -> Vec<(&'static str, u64)> {
+    let delayed = events.iter().filter(|event| event["schemaVersion"] == 2).filter_map(|event| {
+        let properties = &event["properties"];
+        let enqueued = properties["enqueuedAt"].as_i64()?;
+        (now - enqueued >= 60_000).then_some(crate::telemetry_v2::delay_bucket(now - enqueued))
+    }).fold(std::collections::BTreeMap::<&str, u64>::new(), |mut counts, bucket| {
+        *counts.entry(bucket).or_default() += 1;
+        counts
+    });
+    delayed.into_iter().collect()
+}
+
+fn enqueue_delayed_health(state: &mut State, events: &[Value], now: i64) {
+    for (bucket, count) in delayed_health_counts(events, now) {
+        let metric = "send_delayed";
+        let mut properties = json!({
+            "component": "telemetry", "operation": "telemetry_health", "reason": metric,
+            "window": "day", "metric": metric, "value": count.min(1000),
+            "delayBucket": bucket, "osVersion": os_version_tag(),
+        });
+        properties["fingerprint"] = json!(crate::telemetry_v2::fingerprint(crate::telemetry_v2::EVENT_TELEMETRY_HEALTH, "telemetry", "telemetry_health", metric));
+        properties["enqueuedAt"] = json!(now);
+        if let Ok(properties) = crate::telemetry_v2::validate(crate::telemetry_v2::EVENT_TELEMETRY_HEALTH, &properties) {
+            let mut event = state.event(crate::telemetry_v2::EVENT_TELEMETRY_HEALTH, properties);
+            event["schemaVersion"] = json!(2);
+            state.enqueue_urgent(event);
+        }
+    }
+}
+
 #[cfg(test)]
+pub(crate) fn test_delayed_health_counts(events: &[Value], now: i64) -> Vec<(&'static str, u64)> {
+    delayed_health_counts(events, now)
+}
+
 mod tests {
     use super::*;
 
@@ -1856,7 +2053,7 @@ mod tests {
 
         // Rust 编译器 panic 路径归一化：剥离工作区与盘符前缀，只留 src/...:行号
         assert_eq!(
-            format_rust_location("F:\\personalProject\\ompDesktop\\src-tauri\\src\\telemetry.rs", 412),
+            format_rust_location("F:\\work\\ompDesktop\\src-tauri\\src\\telemetry.rs", 412),
             Some("src/telemetry.rs:412".into())
         );
         assert_eq!(

@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::approval_overlay::OverlayLockExt;
@@ -112,6 +113,10 @@ fn wants_memory_off(excluded_tools: Option<&[String]>) -> bool {
     })
 }
 
+fn has_no_tools(flags: Option<&[String]>) -> bool {
+    flags.is_some_and(|flags| flags.iter().any(|flag| flag.trim() == "--no-tools"))
+}
+
 /// 费用参数与 omp CLI 使用同一校验：有限正数，None 不传参数。
 fn push_cost_flag(args: &mut Vec<String>, value: Option<f64>, flag: &str) -> Result<(), String> {
     let Some(value) = value else { return Ok(()) };
@@ -187,6 +192,8 @@ pub struct AgentStartOptions {
     pub remote_force: Option<bool>,
     /// 跨项目协作派生深度（普通桌面会话为 0；由 A 会话拉起的 B 会话为 1，不再挂载跨项目工具防循环）。
     pub cross_session_depth: u32,
+    /// 仅用于低敏退出遥测，不进入日志或 RPC。
+    pub telemetry_resumed: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -208,6 +215,7 @@ pub struct ExitEvent {
     #[serde(rename = "tabId")]
     pub tab_id: String,
     pub code: Option<i32>,
+    pub detail: Option<String>,
 }
 
 pub struct AgentProcess {
@@ -293,6 +301,133 @@ fn emit_frame(app: &AppHandle, tab_id: &str, line: &str) {
 /// message_update 帧前缀：omp 的 NDJSON 固定把 type 放首位（实测 10k+ 帧全部命中）。
 /// 前缀不命中时合流自动失效、退化为逐帧直传——失败模式是「没优化」而不是「丢内容」。
 const MESSAGE_UPDATE_PREFIX: &str = "{\"type\":\"message_update\"";
+const RPC_CHUNK_PREFIX: &str = "{\"type\":\"rpc_chunk\"";
+const RPC_CHUNK_BYTES: usize = 256 * 1024;
+const RPC_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// 协议 v2 的大帧在 Rust 合流前重组；否则分片绕过合流，GUI 卡顿时读线程被逐片堵住。
+struct RpcChunkReassembler {
+    chunk_id: String,
+    count: usize,
+    byte_length: usize,
+    next_index: usize,
+    chunks: Vec<Vec<u8>>,
+    received: usize,
+}
+
+impl Default for RpcChunkReassembler {
+    fn default() -> Self {
+        Self {
+            chunk_id: String::new(),
+            count: 0,
+            byte_length: 0,
+            next_index: 0,
+            chunks: Vec::new(),
+            received: 0,
+        }
+    }
+}
+
+impl RpcChunkReassembler {
+    fn clear(&mut self) {
+        self.chunk_id.clear();
+        self.count = 0;
+        self.byte_length = 0;
+        self.next_index = 0;
+        self.chunks.clear();
+        self.received = 0;
+    }
+
+    fn push(&mut self, line: &str) -> Option<String> {
+        if !line.starts_with(RPC_CHUNK_PREFIX) {
+            self.clear();
+            return Some(line.to_string());
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            self.clear();
+            log::warn!("omp rpc_chunk 非法 JSON，丢弃残片");
+            return None;
+        };
+        let number = |key: &str| value.get(key).and_then(Value::as_u64).map(|n| n as usize);
+        let (Some(chunk_id), Some(index), Some(count), Some(byte_length), Some(data)) = (
+            value.get("chunkId").and_then(Value::as_str),
+            number("index"),
+            number("count"),
+            number("byteLength"),
+            value.get("data").and_then(Value::as_str),
+        ) else {
+            self.clear();
+            return None;
+        };
+        if chunk_id.is_empty()
+            || chunk_id.len() > 128
+            || count < 2
+            || count > RPC_MAX_FRAME_BYTES.div_ceil(RPC_CHUNK_BYTES)
+            || index >= count
+            || byte_length < RPC_CHUNK_BYTES
+            || byte_length < 1024 * 1024
+            || byte_length > RPC_MAX_FRAME_BYTES
+        {
+            self.clear();
+            return None;
+        }
+        use base64::Engine as _;
+        let Ok(chunk) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            self.clear();
+            return None;
+        };
+        if chunk.is_empty() || chunk.len() > RPC_CHUNK_BYTES {
+            self.clear();
+            return None;
+        }
+        if index == 0 {
+            if self.next_index == index && self.chunk_id == chunk_id {
+                return None;
+            }
+            self.clear();
+            self.chunk_id = chunk_id.to_string();
+            self.count = count;
+            self.byte_length = byte_length;
+        } else if self.next_index == 0
+            || self.chunk_id != chunk_id
+            || self.count != count
+            || self.byte_length != byte_length
+            || self.next_index != index
+        {
+            self.clear();
+            log::warn!("omp rpc_chunk 序列不连续，丢弃残片");
+            return None;
+        }
+        if chunk.len() > byte_length.saturating_sub(self.received) {
+            self.clear();
+            return None;
+        }
+        self.received += chunk.len();
+        self.next_index += 1;
+        self.chunks.push(chunk);
+        if self.next_index < self.count {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(self.received);
+        for chunk in self.chunks.drain(..) {
+            bytes.extend_from_slice(&chunk);
+        }
+        let received = self.received;
+        self.clear();
+        if received != byte_length {
+            log::warn!("omp rpc_chunk 重组长度不符，丢弃残片");
+            return None;
+        }
+        match String::from_utf8(bytes) {
+            Ok(line) => Some(line),
+            Err(_) => {
+                log::warn!("omp rpc_chunk 不是合法 UTF-8，丢弃残片");
+                None
+            }
+        }
+    }
+}
+
 /// 冲刷间隔随帧大小自适应：interval ≈ 最新帧字节数 / 1000（约 1MB/s 的编译垃圾预算）。
 /// 下限 120ms（与前端流式 markdown 的防抖同频，再密没有观感收益），
 /// 上限 2s（再大的帧也得让 UI 两秒内动一次）。
@@ -398,8 +533,12 @@ fn enqueue_outgoing(tx: &SyncSender<Outgoing>, item: Outgoing) {
     match tx.try_send(item) {
         Ok(()) => {}
         Err(TrySendError::Full(item)) => match item {
-            Outgoing::Log(_) => {}
-            Outgoing::Frame(line) if line.starts_with(MESSAGE_UPDATE_PREFIX) => {}
+            Outgoing::Log(_) => {
+                crate::telemetry_v2::record_transport("queue_drop", "capacity", 0, OUTGOING_QUEUE_CAPACITY + 1, true, None, Some(1), None);
+            }
+            Outgoing::Frame(line) if line.starts_with(MESSAGE_UPDATE_PREFIX) => {
+                crate::telemetry_v2::record_transport("frame_drop", "backpressure", line.len(), OUTGOING_QUEUE_CAPACITY + 1, true, None, Some(1), Some(line.len() as u64));
+            }
             other => {
                 let _ = tx.send(other);
             }
@@ -464,10 +603,10 @@ fn emit_log(app: &AppHandle, tab_id: &str, line: &str) {
 /// 诊断信息仍可用，内存不再被单行拖垮。
 const MAX_LINE: usize = 1 << 20; // 1 MiB
 
-fn pipe_lines<R, F>(app: AppHandle, tab_id: String, reader: R, on_line: F)
+fn pipe_lines<R, F>(app: AppHandle, tab_id: String, reader: R, mut on_line: F)
 where
     R: Read + Send + 'static,
-    F: Fn(&AppHandle, &str, &str) + Send + Sync + 'static,
+    F: FnMut(&AppHandle, &str, &str) + Send + 'static,
 {
     thread::spawn(move || {
         let mut buffered = BufReader::new(reader);
@@ -702,7 +841,7 @@ pub(crate) fn start_agent_process(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string);
-    for flag in options.cli_flags.unwrap_or_default() {
+    for flag in options.cli_flags.as_deref().unwrap_or_default() {
         let flag = flag.trim();
         if flag.starts_with("--") {
             args.push(flag.into());
@@ -735,7 +874,17 @@ pub(crate) fn start_agent_process(
     // 路径护栏与跨项目协作扩展：把内嵌扩展脚本挂进本机 omp 进程，配置走 env。
     // 远端会话无法挂载本机绝对路径扩展；workflow actor 属内部步骤执行器，不挂跨项目工具。
     let mut extra_env_owned: Vec<(String, String)> = Vec::new();
+    let no_tools = has_no_tools(options.cli_flags.as_deref());
     if remote_host.is_none() {
+        if let Ok(path) = crate::manual_qa_runtime::file_path(&app) {
+            extra_env_owned.push((
+                crate::manual_qa_runtime::RUNTIME_ENV_KEY.to_string(),
+                path.to_string_lossy().to_string(),
+            ));
+        }
+    }
+    // omp 19 拒绝 --no-tools 与显式扩展同时出现；受限一次性会话不挂桌面扩展。
+    if remote_host.is_none() && !no_tools {
         if let Some(json) = crate::path_guard::normalize_guard_paths(options.guard_paths.as_deref()) {
             let extension = crate::path_guard::ensure_extension(&app)?;
             args.push(crate::path_guard::extension_flag(&extension));
@@ -1059,6 +1208,8 @@ pub(crate) fn start_agent_process(
     let workflow_actor = is_workflow_actor_tab_id(&tab_id);
     let stdout_observer = observers.on_stdout.clone();
     let exit_observer = observers.on_exit.clone();
+    let telemetry_resumed = options.telemetry_resumed;
+    let telemetry_source = if remote_meta.is_some() { "remote_ssh" } else { "local" };
     // 退出诊断用：pid 之外的存活时长 + stderr 尾部，进退出日志
     let stderr_tail = StderrTail::default();
     let started_at = std::time::Instant::now();
@@ -1087,34 +1238,38 @@ pub(crate) fn start_agent_process(
     // message_update 合流：omp 每个 token 事件都重发全量消息（实测 142 帧/秒、
     // 一场思考 392MB 帧字节），emit 又是「每帧一段 eval 整包编译」的投递方式，
     // 不合流的话流式期间渲染进程以几十 MB/s 制造编译垃圾直到 V8 堆打满崩溃。
-    // 合流只影响 emit 给 UI 的帧；observer 仍逐行拿原始流（用量/转录归并要全量）。
-    // Mutex 只是过 pipe_lines 的 Sync 约束：锁只有这根读者线程会碰，无争用。
-    let frame_coalescer = Mutex::new(MessageUpdateCoalescer {
-        pending: None,
-        pending_since: None,
-        dropped_bytes: 0,
-    });
+    // 合流只影响 emit 给 UI 的帧；observer 仍拿完整逻辑流（用量/转录归并要全量）。
     // GUI 投递线程：读流线程只入队（见 spawn_frame_dispatcher 的注释）。workflow
     // actor 的帧不投 UI，不需要线程与队列。
     let outgoing = (!workflow_actor).then(|| spawn_frame_dispatcher(app.clone(), tab_id.clone()));
 
     let frame_tx = outgoing.clone();
+    let ready_for_telemetry = Arc::new(AtomicBool::new(false));
+    let ready_observer = ready_for_telemetry.clone();
+    let mut reassembler = RpcChunkReassembler::default();
+    let mut coalescer = MessageUpdateCoalescer {
+        pending: None,
+        pending_since: None,
+        dropped_bytes: 0,
+    };
     pipe_lines(
         app.clone(),
         tab_id.clone(),
         stdout,
         move |_app, _tab, line| {
+            let Some(line) = reassembler.push(line) else {
+                return;
+            };
+            if line.contains("\"type\":\"ready\"") {
+                ready_observer.store(true, Ordering::Relaxed);
+            }
             if let Some(tx) = &frame_tx {
-                // 锁冲突（不该发生）时退化为直传：宁可多发，不可丢帧
-                match frame_coalescer.try_lock() {
-                    Ok(mut coalescer) => coalescer.push(line, Instant::now(), &mut |l| {
-                        enqueue_outgoing(tx, Outgoing::Frame(l.to_string()))
-                    }),
-                    Err(_) => enqueue_outgoing(tx, Outgoing::Frame(line.to_string())),
-                }
+                coalescer.push(&line, Instant::now(), &mut |l| {
+                    enqueue_outgoing(tx, Outgoing::Frame(l.to_string()))
+                });
             }
             if let Some(observer) = &stdout_observer {
-                observer(line.to_string());
+                observer(line);
             }
         },
     );
@@ -1171,18 +1326,34 @@ pub(crate) fn start_agent_process(
                 }
             }
             if removed.is_some() && !is_workflow_actor_tab_id(&watch_tab) {
-                // 先投递给前端（不等 stderr 排空），再落盘退出日志
+                // 先读 CLI 的致命原因：stderr 的早期启动提示会把它淹没。
+                let detail = omp_cli_exit_detail(watch_pid);
+                // 等 stderr 读完后再判启动阶段，避免把尚未消费的 phase 当成未知。
+                thread::sleep(Duration::from_millis(200));
+                let uptime = watch_started.elapsed().as_secs_f64();
+                let startup_phase = crate::telemetry_v2::startup_phase(
+                    ready_for_telemetry.load(Ordering::Relaxed),
+                    watch_tail.joined().as_str(),
+                );
+                crate::telemetry_v2::record_session_exit(
+                    status.code,
+                    telemetry_source,
+                    uptime,
+                    startup_phase,
+                    &crate::omp_env::version_probe_sync(),
+                    telemetry_resumed,
+                    detail.as_deref(),
+                );
+                // 再投递前端，最后落盘退出日志。
                 let _ = watch_app.emit(
                     "omp-exit",
                     ExitEvent {
                         tab_id: watch_tab.clone(),
                         code: status.code,
+                        detail: detail.clone(),
                     },
                 );
-                // 进程已退出但 stderr 管道可能还有缓冲未读完：宽限一小会儿再取尾部，
-                // 否则「启动即退」这类故障（报错就写在最后一行）会正好丢掉原因
-                thread::sleep(Duration::from_millis(200));
-                let uptime = watch_started.elapsed().as_secs_f64();
+                // 进程已退出但 stderr 管道可能还有缓冲未读完：宽限一小会儿再取尾部。
                 let tail = watch_tail.joined();
                 // 秒退（启动即败）无论退出码都升级为告警并带 stderr：
                 // 2026-10-29「命令行太长」事故的形态是 code 1 + 0.5s 退，但
@@ -1191,8 +1362,9 @@ pub(crate) fn start_agent_process(
                 let fast_exit = uptime < FAST_EXIT_SECS;
                 if status.code.is_some_and(|code| code != 0) || fast_exit {
                     log::warn!(
-                        "omp 异常退出 tab={watch_tab} pid={watch_pid} code={:?} uptime={uptime:.1}s stderr={}",
+                        "omp 异常退出 tab={watch_tab} pid={watch_pid} code={:?} uptime={uptime:.1}s detail={:?} stderr={}",
                         status.code,
+                        detail,
                         if tail.is_empty() { "<空>" } else { &tail }
                     );
                 } else {
@@ -1209,6 +1381,42 @@ pub(crate) fn start_agent_process(
 
     log::info!("omp 进程已启动 tab={tab_id} pid={pid}");
     Ok(pid)
+}
+
+/// 进程退出后读取该 pid 的 CLI 日志尾部，优先返回最后的错误事件。
+fn omp_cli_exit_detail(pid: u32) -> Option<String> {
+    use std::io::Seek;
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    let dir = std::path::Path::new(&home).join(".omp").join("logs");
+    let suffix = format!(".{pid}.log");
+    let path = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&suffix))
+        })?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    file.seek(std::io::SeekFrom::Start(size.saturating_sub(16 * 1024)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    cli_error_detail(&String::from_utf8_lossy(&bytes))
+}
+
+fn cli_error_detail(text: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        let record: Value = serde_json::from_str(line).ok()?;
+        if record.get("level")?.as_str()? != "error" {
+            return None;
+        }
+        let message = record.get("message")?.as_str()?;
+        let error = record.get("error").and_then(Value::as_str);
+        Some(error.map_or_else(|| message.to_string(), |error| format!("{message}: {error}")))
+    })
 }
 
 /// 同步向已注册 actor 写一行 NDJSON；调用方应在专用线程中执行。
@@ -1380,6 +1588,7 @@ pub async fn agent_start(
                 tab_id,
                 cwd,
                 model,
+                telemetry_resumed: resume.is_some(),
                 resume,
                 thinking,
                 max_cost,
@@ -1595,6 +1804,161 @@ mod tests {
             "EOF 测试",
         )
         .expect("启动 EOF 测试进程")
+    }
+
+    fn chunk_line(id: &str, index: usize, count: usize, byte_length: usize, bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        format!(
+            r#"{{"type":"rpc_chunk","chunkId":"{id}","index":{index},"count":{count},"byteLength":{byte_length},"data":"{}"}}"#,
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    }
+
+    #[test]
+    fn chunked_message_updates_reassemble_before_coalescing() {
+        let first = mu_line(1024 * 1024);
+        let second = first.replace(&"x".repeat(1024), &"y".repeat(1024));
+        let mut reassembler = RpcChunkReassembler::default();
+        let mut coalescer = MessageUpdateCoalescer {
+            pending: None,
+            pending_since: None,
+            dropped_bytes: 0,
+        };
+        let mut out = Vec::new();
+        for (seq, line) in [&first, &second].into_iter().enumerate() {
+            let bytes = line.as_bytes();
+            let count = bytes.len().div_ceil(RPC_CHUNK_BYTES);
+            for index in 0..count {
+                let chunk = chunk_line(
+                    &format!("rpc-{seq}"),
+                    index,
+                    count,
+                    bytes.len(),
+                    &bytes[index * RPC_CHUNK_BYTES..((index + 1) * RPC_CHUNK_BYTES).min(bytes.len())],
+                );
+                let logical = reassembler.push(&chunk);
+                if index + 1 == count {
+                    let logical = logical.expect("大帧应完整重组");
+                    assert!(logical.starts_with(MESSAGE_UPDATE_PREFIX));
+                    coalescer.push(&logical, Instant::now(), &mut |line| out.push(line.to_string()));
+                } else {
+                    assert!(logical.is_none(), "分片未收齐前不得进入合流器");
+                }
+            }
+        }
+        assert!(out.is_empty(), "两条全量更新应继续合流");
+        coalescer.flush(&mut |line| out.push(line.to_string()));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains(&"y".repeat(1024)));
+    }
+
+    #[test]
+    fn chunk_reassembler_accepts_utf8_split_across_chunks() {
+        let mut bytes = vec![b'a'; 1024 * 1024 - 1];
+        bytes.extend_from_slice("中".as_bytes());
+        let count = bytes.len().div_ceil(RPC_CHUNK_BYTES);
+        let mut reassembler = RpcChunkReassembler::default();
+        let mut output = None;
+        for index in 0..count {
+            let chunk = chunk_line(
+                "utf8",
+                index,
+                count,
+                bytes.len(),
+                &bytes[index * RPC_CHUNK_BYTES..((index + 1) * RPC_CHUNK_BYTES).min(bytes.len())],
+            );
+            output = reassembler.push(&chunk);
+        }
+        let output = output.expect("跨分片 UTF-8 字符应完整重组");
+        assert_eq!(output.len(), bytes.len());
+        assert!(output.ends_with('中'));
+    }
+
+    #[test]
+    fn chunk_reassembler_drops_broken_sequences_and_passes_plain_frames() {
+        let bytes = b"{\"text\":\"".repeat(1024 * 1024);
+        let count = bytes.len().div_ceil(RPC_CHUNK_BYTES);
+        let first = || chunk_line("x", 0, count, bytes.len(), &bytes[..RPC_CHUNK_BYTES]);
+        let push_all = |reassembler: &mut RpcChunkReassembler, id: &str| {
+            let mut output = None;
+            for index in 0..count {
+                output = reassembler.push(&chunk_line(
+                    id,
+                    index,
+                    count,
+                    bytes.len(),
+                    &bytes[index * RPC_CHUNK_BYTES..((index + 1) * RPC_CHUNK_BYTES).min(bytes.len())],
+                ));
+                if index + 1 < count {
+                    assert!(output.is_none(), "分片未收齐前不得输出");
+                }
+            }
+            output
+        };
+        let mut reassembler = RpcChunkReassembler::default();
+        assert!(reassembler.push(&chunk_line("x", 1, count, bytes.len(), &bytes[RPC_CHUNK_BYTES..])).is_none());
+        assert_eq!(reassembler.push("{\"type\":\"ready\"}").as_deref(), Some("{\"type\":\"ready\"}"));
+        assert_eq!(push_all(&mut reassembler, "x").map(|line| line.len()), Some(bytes.len()));
+
+        let mut reassembler = RpcChunkReassembler::default();
+        assert!(reassembler.push(&first()).is_none());
+        assert!(reassembler.push(&first()).is_none(), "重复首片不得重置已收内容");
+        assert_eq!(push_all(&mut reassembler, "x").map(|line| line.len()), Some(bytes.len()));
+
+        let mut reassembler = RpcChunkReassembler::default();
+        assert!(reassembler.push(&chunk_line("a", 0, count, bytes.len(), &bytes[..RPC_CHUNK_BYTES])).is_none());
+        assert_eq!(push_all(&mut reassembler, "b").map(|line| line.len()), Some(bytes.len()), "新序列应覆盖旧序列");
+
+        let mut reassembler = RpcChunkReassembler::default();
+        assert!(reassembler.push(&first()).is_none());
+        assert!(reassembler.push(&chunk_line("x", 1, count, bytes.len() + 1, &bytes[RPC_CHUNK_BYTES..])).is_none());
+        assert_eq!(push_all(&mut reassembler, "x").map(|line| line.len()), Some(bytes.len()));
+        assert!(reassembler.push(&chunk_line("x", 1, count, bytes.len() - 1, &bytes[RPC_CHUNK_BYTES..])).is_none());
+        assert_eq!(reassembler.push("not-json").as_deref(), Some("not-json"));
+        assert!(reassembler.push("{\"type\":\"rpc_chunk\"}").is_none());
+        assert_eq!(reassembler.push("{\"type\":\"ready\"}").as_deref(), Some("{\"type\":\"ready\"}"));
+    }
+
+    #[test]
+    fn full_queue_drops_reassembled_message_update_without_blocking() {
+        let (tx, rx) = sync_channel::<Outgoing>(1);
+        enqueue_outgoing(&tx, Outgoing::Frame("{\"type\":\"message_end\"}".into()));
+        let logical = mu_line(1024 * 1024);
+        let bytes = logical.as_bytes();
+        let count = bytes.len().div_ceil(RPC_CHUNK_BYTES);
+        let mut reassembler = RpcChunkReassembler::default();
+        for index in 0..count {
+            let chunk = chunk_line(
+                "queue",
+                index,
+                count,
+                bytes.len(),
+                &bytes[index * RPC_CHUNK_BYTES..((index + 1) * RPC_CHUNK_BYTES).min(bytes.len())],
+            );
+            if let Some(line) = reassembler.push(&chunk) {
+                enqueue_outgoing(&tx, Outgoing::Frame(line));
+            }
+        }
+        assert!(matches!(rx.try_recv(), Ok(Outgoing::Frame(line)) if line == "{\"type\":\"message_end\"}"));
+        assert!(rx.try_recv().is_err(), "重组后的大帧也必须遵守 message_update 丢弃策略");
+    }
+
+    #[test]
+    fn no_tools_flags_disable_desktop_extensions() {
+        assert!(has_no_tools(Some(&["--no-session".into(), "--no-tools".into()])));
+        assert!(!has_no_tools(Some(&["--no-session".into(), "--no-extensions".into()])));
+        assert!(!has_no_tools(None));
+    }
+
+    #[test]
+    fn cli_exit_detail_prefers_last_error_event() {
+        let text = "{\"level\":\"debug\",\"message\":\"noise\"}\n{\"level\":\"error\",\"message\":\"RPC output delivery failed\",\"error\":\"Error: spool limit exceeded\"}\n";
+        assert_eq!(
+            cli_error_detail(text).as_deref(),
+            Some("RPC output delivery failed: Error: spool limit exceeded")
+        );
+        assert_eq!(cli_error_detail("{\"level\":\"info\",\"message\":\"ok\"}"), None);
+        assert_eq!(cli_error_detail("not json"), None);
     }
 
     #[test]

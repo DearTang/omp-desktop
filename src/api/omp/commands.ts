@@ -79,6 +79,8 @@ import type {
   ImportedProviderInfo,
   LogSettings,
   LogTail,
+  LogExportResult,
+  DiagnosticsPreview,
   MinimaxCreditFallbackResult,
   MinimaxCreditStatus,
   MinimaxResetCard,
@@ -716,6 +718,19 @@ export function setLogRetention(days: number): Promise<LogSettings> {
  */
 export function appLogTail(bytes?: number): Promise<LogTail> {
   return invokeCommand<LogTail>('app_log_tail', { bytes: bytes ?? null })
+}
+
+/** 本地诊断包预览：最近 24 小时 WARN/ERROR + 遥测摘要，全部已脱敏。 */
+export function diagnosticsPreview(): Promise<DiagnosticsPreview> {
+  return invokeCommand<DiagnosticsPreview>('diagnostics_preview')
+}
+
+/** 仅桌面本地导出诊断包；cancelled 为预览中要排除的日志 id。 */
+export function exportDiagnostics(
+  preview: DiagnosticsPreview,
+  cancelled: number[] = [],
+): Promise<LogExportResult> {
+  return invokeCommand<LogExportResult>('export_diagnostics', { preview, cancelled })
 }
 
 /** 会话恢复诊断时间线（固定扫描 ~/.omp/logs/omp.*.log，最多 200 条）。 */

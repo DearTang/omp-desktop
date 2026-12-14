@@ -1693,6 +1693,7 @@ fn run_actor(
             remote_workspace: None,
             remote_force: None,
             cross_session_depth: 0,
+            telemetry_resumed: false,
         },
         AgentObservers {
             on_stdout: Some(stdout_observer),

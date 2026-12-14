@@ -86,6 +86,27 @@ describe('OmpSession runtime 生命周期', () => {
     expect(commands.stopAgent).not.toHaveBeenCalled()
   })
 
+  it('真实退出原因放在 stderr 头部，启动提示不再冒充致命错误', async () => {
+    const session = new OmpSession('spool-exit')
+    const onExit = vi.fn()
+    session.onExit = onExit
+    await session.start({ cwd: 'C:/work' })
+    bridge.handlers['omp-log']?.({
+      tabId: 'spool-exit',
+      line: 'Still starting after 12s — phase: module load / pre-phase work',
+    })
+
+    bridge.handlers['omp-exit']?.({
+      tabId: 'spool-exit',
+      code: 1,
+      detail: 'RPC output delivery failed: Error: RPC output spool limit exceeded',
+    })
+
+    expect(onExit).toHaveBeenCalledWith(1)
+    expect(session.stderrText).toContain('RPC output spool limit exceeded')
+    expect(session.stderrText).toContain('Still starting after 12s')
+  })
+
   it('refreshSubagents 覆盖服务端 running 快照并保留本地终态', async () => {
     const session = new OmpSession('subagent-refresh')
     session.state.subagents = [

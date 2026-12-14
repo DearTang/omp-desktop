@@ -43,7 +43,7 @@ describe('engineering gate contract', () => {
 
     expect(scripts['test:frontend']).toBe('vitest run')
     expect(scripts['test:scripts']).toBe(
-      'node --test scripts/version-sync.test.mjs scripts/publish-gitee-release.test.mjs scripts/build-web.test.mjs',
+      'node --test scripts/version-sync.test.mjs scripts/publish-gitee-release.test.mjs scripts/publish-github-release.test.mjs scripts/build-web.test.mjs scripts/manual-qa.test.mjs',
     )
     expect(scripts.test).toBe('pnpm test:frontend && pnpm test:scripts')
     expect(scripts['test:typecheck']).toBe('vue-tsc -b --force')

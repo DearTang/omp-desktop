@@ -566,6 +566,35 @@ export interface LogSettings {  /** 生效中的保留天数 */
   maxRetentionDays: number
 }
 
+/** 本地诊断包导出结果；仅写入本机，由用户自行附到 Issue。 */
+export interface LogExportResult {
+  ok: boolean
+  path: string
+  files: number
+  error: string
+}
+
+/** 诊断包预览中的一条已脱敏 WARN/ERROR。 */
+export interface DiagnosticsLogEntry {
+  id: number
+  timestamp: string
+  level: string
+  source: string
+  text: string
+}
+
+/** 诊断包预览；导出时重新读取本地数据，不使用前端传入的内容。 */
+export interface DiagnosticsPreview {
+  version: string
+  buildId: string
+  platform: string
+  eventsSummary: Record<string, unknown>
+  health: Record<string, unknown>
+  logs: DiagnosticsLogEntry[]
+  truncated: boolean
+  since: string
+}
+
 /** 日志尾部（反馈弹窗「复制日志」用） */
 export interface LogTail {
   text: string

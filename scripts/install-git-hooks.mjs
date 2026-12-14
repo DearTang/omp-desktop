@@ -1,7 +1,6 @@
-// 安装本地 git 钩子：pre-commit 跑设计红线守卫 + Rust 单测 + 前端类型检查。
+// 安装本地 git 钩子：pre-commit 跑路径/设计红线守卫 + Rust 单测 + 前端类型检查。
 //
-// 为什么需要：仓库没有任何 CI，`test:rust` / `test:typecheck` / 红线守卫
-// 都不会被自动执行。
+// CI 已在 GitHub / Gitee 上运行；本地钩子让提交前更快拿到同一批静态门禁结果。
 // 演化链路的指纹/脱敏/阈值全在 Rust 里，类型契约全在 TS 里，没有钩子等于
 // "写了测试但永不运行"——实测 vue-tsc 曾静默红着积累到 11 处错误。
 //
@@ -26,10 +25,9 @@ if [ "$SKIP_CHECK" = "1" ]; then
   echo "[pre-commit] SKIP_CHECK=1，跳过检查"
   exit 0
 fi
-echo "[pre-commit] 设计红线守卫（tests/design-red-lines.test.ts，秒级，可 Ctrl-C 中止）"
-pnpm vitest run tests/design-red-lines.test.ts || {
-  echo "[pre-commit] 设计红线未通过；按 tests/design-red-lines.test.ts 提示的位置改，"
-  echo "             或存量文件在登记表 LEGACY 里补登记后同步更新 docs/11 的存量估值"
+echo "[pre-commit] 路径与设计红线守卫（秒级，可 Ctrl-C 中止）"
+pnpm vitest run tests/path-portability.test.ts tests/design-red-lines.test.ts || {
+  echo "[pre-commit] 静态守卫未通过；按测试输出的文件与行号修复后重试"
   exit 1
 }
 echo "[pre-commit] pnpm test:typecheck（可 Ctrl-C 中止）"

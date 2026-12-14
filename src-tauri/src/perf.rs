@@ -1237,13 +1237,13 @@ mod tests {
         assert_eq!(categorize(server, "node.exe", None), ProcCategory::Mcp);
 
         // 它拉起的浏览器：命令行里只有 --user-data-dir 指向该 MCP 的配置目录
-        let browser = "C:\\Users\\argus\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe --type=renderer --user-data-dir=C:\\Users\\argus\\.cache\\chrome-devtools-mcp\\chrome-profile";
+        let browser = "C:\\Users\\example\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe --type=renderer --user-data-dir=C:\\Users\\example\\.cache\\chrome-devtools-mcp\\chrome-profile";
         assert!(is_mcp(browser, "chrome.exe"));
         assert_eq!(categorize(browser, "chrome.exe", None), ProcCategory::Mcp);
 
         // 浏览器主进程：命令行不含 profile 目录（只有 --user-data-dir 在别处时），
         // 但包名仍会出现在路径里——两种形态都必须认
-        let browser_root = "C:\\Users\\argus\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe --allow-pre-commit-input --user-data-dir=C:\\Users\\argus\\.cache\\chrome-devtools-mcp\\chrome-profile";
+        let browser_root = "C:\\Users\\example\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe --allow-pre-commit-input --user-data-dir=C:\\Users\\example\\.cache\\chrome-devtools-mcp\\chrome-profile";
         assert_eq!(
             categorize(browser_root, "chrome.exe", None),
             ProcCategory::Mcp

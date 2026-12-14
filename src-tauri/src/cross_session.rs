@@ -357,14 +357,24 @@ struct StartRequest {
     message: String,
     #[serde(default)]
     title: String,
-    #[serde(default)]
     model: String,
+    #[serde(default)]
+    thinking_level: String,
     #[serde(default)]
     timeout_sec: Option<u64>,
     #[serde(default)]
     source_tab_id: String,
     #[serde(default)]
     depth: u32,
+}
+
+impl StartRequest {
+    fn validate(&self) -> Result<(), String> {
+        if self.model.trim().is_empty() {
+            return Err("跨项目会话必须继承发起会话模型，model 不能为空".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -480,6 +490,9 @@ async fn handle_start_session(
             format!("已达到跨项目协作最大嵌套深度上限（{DEFAULT_MAX_DEPTH}），禁止继续派生会话"),
         );
     }
+    if let Err(error) = req.validate() {
+        return err_response(StatusCode::BAD_REQUEST, error);
+    }
     let config = lock(&CONFIG).clone();
     if !config.enabled {
         return err_response(StatusCode::FORBIDDEN, "跨项目会话协作已在设置中关闭");
@@ -537,7 +550,9 @@ async fn handle_start_session(
     let app_for_spawn = runtime.app.clone();
     let managed_for_obs = Arc::clone(&managed);
     let managed_for_exit = Arc::clone(&managed);
-    let model_opt = (!req.model.trim().is_empty()).then(|| req.model.trim().to_string());
+    let model = req.model.trim().to_string();
+    let thinking_opt =
+        (!req.thinking_level.trim().is_empty()).then(|| req.thinking_level.trim().to_string());
     let prompt_append = build_cross_session_prompt(&config.output_language, &req.source_tab_id);
     let target_depth = req.depth.saturating_add(1);
     let spawn_tab = tab_id.clone();
@@ -585,10 +600,12 @@ async fn handle_start_session(
             AgentStartOptions {
                 tab_id: spawn_tab,
                 cwd: spawn_cwd,
-                model: model_opt,
+                model: Some(model),
+                thinking: thinking_opt,
                 append_system_prompt: Some(prompt_append),
                 approval_mode: Some(spawn_approval),
                 cross_session_depth: target_depth,
+                telemetry_resumed: false,
                 ..AgentStartOptions::default()
             },
             observers,
@@ -1143,6 +1160,32 @@ mod tests {
         assert!(src.contains("cross_session_send"));
         assert!(src.contains("cross_session_close"));
         assert!(!src.contains("\r\n"));
+    }
+
+    #[test]
+    fn 跨项目启动要求模型并读取继承的思考等级() {
+        let valid: StartRequest = serde_json::from_value(json!({
+            "projectPath": "F:/workProject/projB",
+            "model": " stepfun/step-5-preview ",
+            "thinkingLevel": "high",
+        }))
+        .expect("完整请求应能解析");
+        valid.validate().expect("非空模型应通过校验");
+        assert_eq!(valid.model, " stepfun/step-5-preview ");
+        assert_eq!(valid.thinking_level, "high");
+
+        assert!(serde_json::from_value::<StartRequest>(json!({
+            "projectPath": "F:/workProject/projB",
+        }))
+        .is_err());
+        for model in ["", "   "] {
+            let invalid: StartRequest = serde_json::from_value(json!({
+                "projectPath": "F:/workProject/projB",
+                "model": model,
+            }))
+            .expect("空模型请求应能解析后再校验");
+            assert!(invalid.validate().is_err());
+        }
     }
 
     #[test]

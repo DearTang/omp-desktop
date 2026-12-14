@@ -1,8 +1,9 @@
 // 对比 models.yml 各版本里各 provider 的 apiKey 是否存在（只打印长度）
 const fs = require('fs')
 const path = require('path')
+const os = require('os')
 
-const dir = 'C:/Users/argus/.omp/agent'
+const dir = process.argv[2] || path.join(os.homedir(), '.omp', 'agent')
 const files = fs.readdirSync(dir).filter((f) => /^models\.yml/.test(f))
 
 function parse(text) {

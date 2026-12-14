@@ -29,7 +29,8 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -88,7 +89,9 @@ impl SessionJob {
         }
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // omp 的共享 daemon 需要跨会话存活；普通子进程仍随 Job 关闭回收。
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         let ok = unsafe {
             SetInformationJobObject(
                 handle.as_raw_handle() as HANDLE,
@@ -694,11 +697,12 @@ mod tests {
     use std::env;
     use std::fs;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::Command;
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
-        ExitProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE,
+        ExitProcess, OpenProcess, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
 
     const CRASH_MARKER_ENV: &str = "OMP_DESKTOP_JOB_CRASH_MARKER";
@@ -922,6 +926,102 @@ mod tests {
         }
     }
 
+    const BREAKAWAY_MARKER_ENV: &str = "OMP_DESKTOP_JOB_BREAKAWAY_MARKER";
+
+    // helper 通过进程环境传递标记路径，两个 helper 测试必须串行。
+    static HELPER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 受管子进程模拟 omp：其共享 daemon 用 CREATE_BREAKAWAY_FROM_JOB 脱离会话 Job。
+    #[test]
+    fn breakaway_child_helper() {
+        let Ok(marker) = env::var(BREAKAWAY_MARKER_ENV) else {
+            return;
+        };
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .expect("启动脱离 Job 的测试进程");
+        fs::write(&marker, child.id().to_string()).expect("写入脱离进程 PID");
+        std::thread::sleep(Duration::from_secs(10));
+        child.kill().expect("清理脱离的测试进程");
+        child.wait().expect("等待脱离的测试进程退出");
+    }
+
+    #[test]
+    fn breakaway_child_survives_job_close() {
+        let _guard = HELPER_ENV_LOCK.lock().expect("helper 环境锁");
+        // omp 的共享 daemon 通过 CREATE_BREAKAWAY_FROM_JOB 请求脱离会话 Job；
+        // 关闭一个会话不能连带终止其他会话仍在使用的 daemon。
+        let marker = env::temp_dir().join(format!(
+            "ompdesktop-job-breakaway-{}-{}.txt",
+            std::process::id(),
+            PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_file(&marker);
+        let exe = env::current_exe().expect("获取测试二进制路径");
+        let exe = exe.to_string_lossy().replace('"', "\"\"");
+        env::set_var(BREAKAWAY_MARKER_ENV, &marker);
+        let (mut owner, job) = spawn_managed(&format!(
+            "/C \"{}\" --exact session_process::tests::breakaway_child_helper --nocapture",
+            exe
+        ));
+        env::remove_var(BREAKAWAY_MARKER_ENV);
+
+        let start_deadline = deadline();
+        let pid = loop {
+            if let Ok(text) = fs::read_to_string(&marker) {
+                break text.trim().parse::<u32>().expect("脱离进程 PID");
+            }
+            assert!(Instant::now() < start_deadline, "受管子进程未启动脱离进程");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                0,
+                pid,
+            )
+        };
+        assert!(!raw.is_null(), "无法打开脱离进程");
+        let detached = unsafe { OwnedHandle::from_raw_handle(raw) };
+
+        drop(job);
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if owner.try_wait().expect("查询 owner 状态").is_some() {
+                break;
+            }
+            assert!(Instant::now() < exit_deadline, "Job 关闭后 owner 未退出");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            unsafe { WaitForSingleObject(detached.as_raw_handle() as HANDLE, 0) },
+            WAIT_TIMEOUT,
+            "允许脱离后，会话 Job 关闭仍杀死了共享 daemon 对应进程"
+        );
+
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(
+                detached.as_raw_handle() as HANDLE,
+                1,
+            );
+        }
+        assert_eq!(
+            unsafe { WaitForSingleObject(detached.as_raw_handle() as HANDLE, 5_000) },
+            WAIT_OBJECT_0,
+            "脱离的测试进程未退出"
+        );
+        let _ = fs::remove_file(marker);
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
     #[test]
     fn crash_owner_helper() {
         let Ok(marker) = env::var(CRASH_MARKER_ENV) else {
@@ -936,6 +1036,7 @@ mod tests {
 
     #[test]
     fn owner_process_crash_closes_job_and_kills_descendant() {
+        let _guard = HELPER_ENV_LOCK.lock().expect("helper 环境锁");
         let marker = env::temp_dir().join(format!(
             "ompdesktop-job-crash-{}-{}.txt",
             std::process::id(),

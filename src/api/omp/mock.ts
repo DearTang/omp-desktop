@@ -1984,8 +1984,12 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'write_project_file':
       return { ok: true } as T
     case 'read_image_file':
-      // 预览模式没有真实文件系统：给一段占位 base64，输入栏仍能挂出缩略图与预览
-      return ['cHJldmlldy1tb2NrLWltYWdl', 'image/png'] as unknown as T
+      // 预览模式没有真实文件系统：给一张可解码的 1×1 PNG（之前给的是非图片字节，
+      // 预览里所有本地图都停在破图上，连正常路径都看不出来）
+      return [
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==',
+        'image/png',
+      ] as unknown as T
     case 'zai_oauth_start':
       // 预览模式不联网：给一个占位授权页（前端照样会走「开浏览器 → 轮询」的状态机）
       return { authorizeUrl: 'https://bigmodel.cn/preview-oauth' } as T

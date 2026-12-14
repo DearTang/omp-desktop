@@ -1,7 +1,7 @@
 # Gitee Go 流水线：push / PR 门禁。
 #
 # 为什么不是全量：347 个测试文件在本机 8 worker 下要 ~11 分钟，Gitee Go 的
-# 构建额度按分钟计费。push 路径只跑「类型检查 + 4 个门禁文件 + 双端构建」，
+# 构建额度按分钟计费。push 路径只跑「类型检查 + 5 个门禁文件 + 双端构建」，
 # 全量测试在 full-tests.yml 里按周并行跑。
 #
 # 环境风险（首次运行请先看日志）：公共构建镜像的 Node 版本上限受 Gitee Go
@@ -42,9 +42,9 @@ stages:
           # myui 走 gitee 的 git tag 依赖，首次安装偶发网络失败时重试一次
           - pnpm install --frozen-lockfile || pnpm install --frozen-lockfile
           - pnpm test:typecheck
-          # 四个门禁文件本机实测 33 秒；覆盖转录预算、远程命令白名单、
+          # 五个门禁文件：路径可移植性、转录预算、远程命令白名单、
           # 设计红线与「Rust 命令表 ↔ 前端分级表」的一致性
-          - npx vitest run tests/omp-transcript.test.ts tests/omp-remote-cmd-policy.test.ts tests/design-red-lines.test.ts tests/remote-cmd-coverage.test.ts
+          - npx vitest run tests/path-portability.test.ts tests/omp-transcript.test.ts tests/omp-remote-cmd-policy.test.ts tests/design-red-lines.test.ts tests/remote-cmd-coverage.test.ts
           - pnpm build
           - pnpm build:mobile
 

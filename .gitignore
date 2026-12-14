@@ -33,6 +33,8 @@ pnpm-debug.log*
 # 注册码表：同样只有哈希，但它是「谁能进来」的权威，绝不提交
 /deploy/remote-relay/enroll-keys.json
 /deploy/remote-relay/enroll-keys.json.*.tmp
+# QA 环境同一份运行期设备表/注册码表（-qa 后缀）：结构含密钥哈希，同样绝不提交
+/deploy/remote-relay/*-qa.json
 # 共享模型配置桶表：里面是各组加密后的 providers 密文，属运行期数据
 /deploy/remote-relay/models-config.json
 /deploy/remote-relay/models-config.json.*.tmp

@@ -58,7 +58,7 @@ function session(overrides: Partial<SessionMeta> = {}): SessionMeta {
 
 describe('projectDirName', () => {
   it('同时吃 Windows 反斜杠与 Unix 正斜杠', () => {
-    expect(projectDirName('F:\\personalProject\\ompDesktop')).toBe('ompDesktop')
+    expect(projectDirName('F:\\work\\ompDesktop')).toBe('ompDesktop')
     expect(projectDirName('/home/u/proj')).toBe('proj')
   })
 
@@ -70,7 +70,7 @@ describe('projectDirName', () => {
 
 describe('identityOf', () => {
   it('git 项目用规整后的 remote 当身份：两端同仓库必相同', () => {
-    const a = identityOf('F:\\personalProject\\ompDesktop', 'github.com/can1357/oh-my-pi')
+    const a = identityOf('F:\\work\\ompDesktop', 'github.com/can1357/oh-my-pi')
     const b = identityOf('/home/u/ompDesktop', 'github.com/can1357/oh-my-pi')
     expect(a.key).toBe(b.key)
     expect(a.fromGit).toBe(true)

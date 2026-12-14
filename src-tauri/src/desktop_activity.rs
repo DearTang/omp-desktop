@@ -6,7 +6,7 @@
 //!
 //! 首次创建时前端还没挂载、事件会丢，所以同时缓存最近一次内容：
 //! 窗口挂载后调 `desktop_activity_latest` 补显。
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use serde::Serialize;
@@ -63,7 +63,7 @@ pub fn desktop_activity_latest() -> Option<ActivityPayload> {
 #[tauri::command]
 pub fn desktop_activity_hide(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(LABEL) {
-        window.hide().map_err(|error| error.to_string())?;
+        hide_without_activating(&window)?;
     }
     Ok(())
 }
@@ -83,7 +83,7 @@ fn show_impl(app: &tauri::AppHandle, payload: ActivityPayload) -> Result<(), Str
     // 提示窗只用于告知，点击穿透，不挡用户正在操作的区域
     let _ = window.set_ignore_cursor_events(true);
     let _ = window.emit("desktop-activity://update", payload);
-    window.show().map_err(|error| error.to_string())?;
+    show_without_activating(&window)?;
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -92,10 +92,79 @@ fn show_impl(app: &tauri::AppHandle, payload: ActivityPayload) -> Result<(), Str
             return;
         }
         if let Some(window) = handle.get_webview_window(LABEL) {
-            let _ = window.hide();
+            let _ = hide_without_activating(&window);
         }
     });
     Ok(())
+}
+
+/// 显示但不激活：浮窗只做告知，激活会把用户正在操作的应用顶下去；更关键的是
+/// Windows 的 `Process.MainWindowTitle` 会变成 `desktop-activity`，按标题定位
+/// 主窗口的外部工具（内置桌面技能里的 `pc focus`）随即找不到 OMP Desktop
+/// （2026-12-14 真机测试 QA-029）。
+///
+/// 扩展样式只设一次：`WS_EX_NOACTIVATE` 让点击与显示都不激活窗口，
+/// `WS_EX_TOOLWINDOW` 把它排除在「主窗口」判定之外；后者要 `FRAMECHANGED`
+/// 才由系统重新登记窗口身份。
+#[cfg(windows)]
+fn show_without_activating(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+    static STYLE_APPLIED: AtomicBool = AtomicBool::new(false);
+    let handle = window.hwnd().map_err(|error| error.to_string())?;
+    let hwnd: HWND = handle.0;
+    unsafe {
+        if !STYLE_APPLIED.load(Ordering::SeqCst) {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let wanted = style | WS_EX_NOACTIVATE as isize | WS_EX_TOOLWINDOW as isize;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+            if SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            ) != 0
+            {
+                STYLE_APPLIED.store(true, Ordering::SeqCst);
+            } else {
+                log::warn!("desktop-activity: 窗口样式重算失败，提示窗可能仍会激活");
+            }
+        }
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn show_without_activating(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window.show().map_err(|error| error.to_string())
+}
+
+/// 与 [`show_without_activating`] 成对：显示绕过 tao 之后隐藏也走 Win32，
+/// 不依赖 tao 内部的可见态缓存（否则可能出现「Win32 层已显示、tao 以为隐藏」
+/// 而隐藏不生效的死浮窗）。
+#[cfg(windows)]
+fn hide_without_activating(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    let handle = window.hwnd().map_err(|error| error.to_string())?;
+    let hwnd: HWND = handle.0;
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn hide_without_activating(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|error| error.to_string())
 }
 
 fn position_bottom_right(window: &tauri::WebviewWindow) {

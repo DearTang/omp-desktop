@@ -34,6 +34,7 @@ mod lock_util;
 mod log_export;
 mod logging;
 mod managed_workflow_plugin;
+mod manual_qa_runtime;
 mod market;
 mod minimax_code_auth;
 mod models;
@@ -72,6 +73,7 @@ mod sync_crypto;
 pub mod system;
 mod telemetry;
 mod telemetry_tls;
+mod telemetry_v2;
 mod transcript_output;
 mod tray;
 mod update_sign;
@@ -196,6 +198,9 @@ pub fn run() {
         .setup(|app| {
             // 日志设置先加载：保留天数要在下面的首轮巡检之前生效
             logging::load_settings(app.handle());
+            if let Err(error) = manual_qa_runtime::initialize(app.handle()) {
+                log::warn!("写入真机测试运行时版本失败：{error}");
+            }
             // 日志保留巡检：启动清一次，之后每 6 小时回收过期文件
             logging::start_prune_loop(app.handle().clone());
             // 子智能体会话巡检：启动清一次，之后每 6 小时回收闲置超 1 天的转录
@@ -561,6 +566,8 @@ pub fn run() {
                 logging::app_log_tail,
                 logging::set_log_retention,
                 logging::remote_client_log,
+                log_export::diagnostics_preview,
+                log_export::export_diagnostics,
                 app_update::fetch_releases_page,
                 app_update::download_app_update,
                 app_update::install_app_update,
@@ -679,6 +686,7 @@ pub fn run() {
             // 被强杀 / 崩溃时这里根本不会执行 —— 标记残留，下次启动据此报异常退出。
             // 用引用匹配：RunEvent 只 derive 了 Debug，匹配会把它移走。
             if matches!(&event, tauri::RunEvent::Exit) {
+                manual_qa_runtime::remove(app);
                 telemetry::shutdown();
                 if let Ok(log_dir) = app.path().app_log_dir() {
                     crash_marker::mark_clean_exit(&log_dir);

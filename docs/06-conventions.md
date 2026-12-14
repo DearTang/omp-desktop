@@ -44,6 +44,17 @@ pnpm dev         # 起本地 + 浏览器过一遍改动页面（暗/亮主题都
 - [ ] 无新增 `as any`
 - [ ] 数字列 `.num`、涨跌列 `.up/.down`、空值 `-`
 
+## 测试与诊断脚本的路径纪律
+
+- 定位仓库内文件用 `process.cwd()` 或 `env!("CARGO_MANIFEST_DIR")` 推导；需要写盘时用
+  `std::env::temp_dir()` / `os.tmpdir()` 加进程唯一目录，并在结束时清理。
+- 禁止把开发机真实目录（当前用户名、个人项目目录、本机 Cargo 缓存等）写进源码、
+  测试或诊断脚本；这类字面量由 `tests/path-portability.test.ts` 按当前机器环境检查。
+- 绝对路径纯函数夹具改用中性样例（如 `F:/work/demo`）；允许系统路径样例与
+  「文件不存在」的负向哨兵，但真实访问系统路径必须先验证存在，不能假装验证成功。
+- 诊断脚本从用户配置目录读取数据时用 `os.homedir()` / `APPDATA` / `LOCALAPPDATA`，
+  并允许命令行参数覆盖；缺少必要环境时明确报错退出，不靠换机器后崩栈提示。
+
 ## 权限三件套（新页面接权限要改的地方）
 
 1. **后端**：`sys_permission` + `server/deps.py` 路由依赖 `require_permission('xxx:view')`。

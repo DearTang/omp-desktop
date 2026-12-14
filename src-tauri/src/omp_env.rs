@@ -3417,7 +3417,7 @@ mod tests {
         // 所以这里只验纯函数本身对这句话的判定。
         assert_eq!(
             omp_managed_by(
-                "C:\\Users\\argus\\AppData\\Local\\Tern\\omp\\bin\\omp.exe is installed and kept up to date by Tern; update it from Tern."
+                "C:\\Users\\example\\AppData\\Local\\Tern\\omp\\bin\\omp.exe is installed and kept up to date by Tern; update it from Tern."
             ),
             "Tern"
         );

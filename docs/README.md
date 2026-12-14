@@ -22,11 +22,12 @@
 | [03-api-layer.md](./03-api-layer.md) | API 层规范：axios 封装、一域一文件、命名与类型 |
 | [04-page-patterns.md](./04-page-patterns.md) | 页面骨架规范：筛选+表格+分页+弹窗标准模板 |
 | [05-components.md](./05-components.md) | 组件与 composables 规范：复用什么、怎么写新组件 |
-| [06-conventions.md](./06-conventions.md) | 命名/TS 纪律/权限/keepAlive/菜单与后端适配约定 |
+| [06-conventions.md](./06-conventions.md) | 命名/TS 纪律/权限/keepAlive/菜单与后端适配约定；测试与诊断脚本路径纪律 |
 | [09-distribution.md](./09-distribution.md) | MyUI 上游安装、peer 依赖、样式与子入口 |
 | [12-design-review.md](./12-design-review.md) | 开发前设计质疑闸门：设计红线单一权威清单 + 触发条件（ompDesktop） |
 | [13-ui-iteration-workflow.md](./13-ui-iteration-workflow.md) | 界面改动验收：三档看效果（浏览器预览 / tauri dev / 测试包）与选档规则（ompDesktop） |
 | [14-myui-next-actions.md](./14-myui-next-actions.md) | MyUI 独立审计结论与下一步操作：问题分级、升级策略、浏览器验收与回滚清单 |
+| [15-manual-qa.md](./15-manual-qa.md) | 真机测试清单：登记、版本门禁、证据、归档与核心回归复测（ompDesktop） |
 | [dynamic-workflows.md](./dynamic-workflows.md) | 动态工作流：DAG 编译成脚本、运行记录与产物、内置技能与排障（ompDesktop） |
 | [flow-library.md](./flow-library.md) | 流程库：可复用任务的编目、运行链路、沉淀与回滚（ompDesktop） |
 | [market.md](./market.md) | 技能与 MCP 市场：数据源评估与合规边界、安装审计链路、来源管理（ompDesktop） |

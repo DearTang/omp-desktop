@@ -12,12 +12,13 @@
 //! CLI 日志由 omp 自己写入，脱敏责任只能落在这里。
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -33,16 +34,45 @@ const MAX_CLI_BYTES: u64 = 20 * 1024 * 1024;
 /// 结果回传事件（主窗口监听后 toast）
 const EVENT: &str = "log-export://result";
 
+/// 用户主动导出的诊断包固定口径：最近 24 小时、最多 500 条 warn/error、zip ≤ 10MiB。
+const DIAGNOSTICS_LOOKBACK_SECS: u64 = 86_400;
+const DIAGNOSTICS_MAX_LOG_ENTRIES: usize = 500;
+const DIAGNOSTICS_MAX_ZIP_BYTES: u64 = 10 * 1024 * 1024;
+
 /// 导出是磁盘 + 压缩的重活：并发触发只会互相拖慢，第二个请求直接忽略
 static EXPORTING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-struct ExportResult {
+pub struct ExportResult {
     ok: bool,
     path: String,
     files: usize,
     error: String,
+}
+
+/// 导出前预览；`cancelled` 日志下标由用户在界面逐条选择。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsPreview {
+    pub version: String,
+    pub build_id: String,
+    pub platform: String,
+    pub events_summary: Value,
+    pub health: Value,
+    pub logs: Vec<DiagnosticsLogEntry>,
+    pub truncated: bool,
+    pub since: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsLogEntry {
+    pub id: usize,
+    pub timestamp: String,
+    pub level: String,
+    pub source: String,
+    pub text: String,
 }
 
 /// 托盘菜单点击入口：立即返回，打包在阻塞线程池里做
@@ -77,6 +107,270 @@ pub fn spawn<R: Runtime>(app: AppHandle<R>) {
         });
         let _ = app.emit_to("main", EVENT, payload);
     });
+}
+
+/// 生成本地诊断预览；只读日志与内存中的遥测队列，不落盘、不上传。
+#[tauri::command]
+pub async fn diagnostics_preview<R: Runtime>(app: AppHandle<R>) -> Result<DiagnosticsPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || preview_diagnostics(&app)).await
+        .map_err(|error| format!("诊断预览任务异常：{error}"))?
+}
+
+fn preview_diagnostics<R: Runtime>(app: &AppHandle<R>) -> Result<DiagnosticsPreview, String> {
+    let dir = app.path().app_log_dir().map_err(|error| format!("获取日志目录失败：{error}"))?;
+    let collected = collect_diagnostics(&dir)?;
+    Ok(collected.preview)
+}
+
+/// 仅桌面本地调用：写用户下载目录，由用户自行附到 Issue，不触发任何上传。
+#[tauri::command]
+pub async fn export_diagnostics<R: Runtime>(
+    app: AppHandle<R>,
+    preview: DiagnosticsPreview,
+    cancelled: Option<Vec<usize>>,
+) -> Result<ExportResult, String> {
+    let excluded = cancelled_log_identities(&preview, &cancelled.unwrap_or_default());
+    tauri::async_runtime::spawn_blocking(move || {
+        let collected = collect_diagnostics(&app.path().app_log_dir()
+            .map_err(|error| format!("获取日志目录失败：{error}"))?)?;
+        let selected = selected_log_ids(&collected.preview.logs, &excluded);
+        export_diagnostics_to(&collected, selected, &export_dir(&app)?)
+    }).await.map_err(|error| format!("诊断导出任务异常：{error}"))?
+}
+
+/// 取消标记不能照搬预览下标：导出会重新采集，id 按时间升序重排，窗口满或日志
+/// 轮转后同一条日志的下标会变——照搬会把用户取消的敏感条目又导出去。
+fn log_identity(entry: &DiagnosticsLogEntry) -> (String, String, String) {
+    let body = entry.text.split_once(": ").map_or(entry.text.as_str(), |(_, body)| body);
+    (entry.timestamp.clone(), entry.level.clone(), body.to_string())
+}
+
+fn cancelled_log_identities(preview: &DiagnosticsPreview, cancelled: &[usize]) -> BTreeSet<(String, String, String)> {
+    preview.logs.iter()
+        .filter(|entry| cancelled.contains(&entry.id))
+        .map(log_identity)
+        .collect()
+}
+
+fn selected_log_ids(logs: &[DiagnosticsLogEntry], excluded: &BTreeSet<(String, String, String)>) -> BTreeSet<usize> {
+    logs.iter().filter(|entry| !excluded.contains(&log_identity(entry))).map(|entry| entry.id).collect()
+}
+
+fn collect_diagnostics(app_dir: &Path) -> Result<CollectedDiagnostics, String> {
+    let snapshot = crate::telemetry::diagnostics_snapshot();
+    let (events, health) = diagnostics_parts(&snapshot);
+    let (logs, truncated) = diagnostic_log_entries(app_dir, DIAGNOSTICS_LOOKBACK_SECS, DIAGNOSTICS_MAX_LOG_ENTRIES)?;
+    let since = chrono::DateTime::from_timestamp(
+        (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+            .saturating_sub(DIAGNOSTICS_LOOKBACK_SECS)) as i64, 0,
+    ).map(|time| time.to_rfc3339()).unwrap_or_default();
+    Ok(CollectedDiagnostics {
+        snapshot,
+        preview: DiagnosticsPreview {
+            version: crate::logging::app_version().to_string(),
+            build_id: crate::logging::app_build_id().to_string(),
+            platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+            events_summary: events,
+            health,
+            logs,
+            truncated,
+            since,
+        },
+    })
+}
+
+struct CollectedDiagnostics {
+    snapshot: Value,
+    preview: DiagnosticsPreview,
+}
+
+/// 安装标识与会话标识不随包外发；只留封闭事件分类、时间与属性，并整体再 scrub 一次。
+fn diagnostics_parts(snapshot: &Value) -> (Value, Value) {
+    let events = snapshot.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut first = String::new();
+    let mut last = String::new();
+    for event in &events {
+        let name = event.get("name").and_then(Value::as_str).unwrap_or("unknown");
+        *counts.entry(name.to_string()).or_default() += 1;
+        if let Some(at) = event.get("occurredAt").and_then(Value::as_i64) {
+            if first.is_empty() { first = at.to_string(); }
+            last = at.to_string();
+        }
+    }
+    let summary = json!({ "pending": snapshot.get("pending").cloned().unwrap_or(Value::Null),
+        "urgentPending": snapshot.get("urgentPending").cloned().unwrap_or(Value::Null),
+        "configured": snapshot.get("configured").cloned().unwrap_or(Value::Null),
+        "enabled": snapshot.get("enabled").cloned().unwrap_or(Value::Null),
+        "lastSentAt": snapshot.get("lastSentAt").cloned().unwrap_or(Value::Null),
+        "failures": snapshot.get("failures").cloned().unwrap_or(Value::Null),
+        "lastError": snapshot.get("lastError").cloned().unwrap_or(Value::Null),
+        "total": events.len(), "events": counts, "firstAt": first, "lastAt": last });
+    let health = snapshot.get("health").cloned().unwrap_or_else(|| json!({}));
+    (scrub_value(summary), scrub_value(health))
+}
+
+fn scrub_value(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(scrub(&text)),
+        Value::Array(values) => Value::Array(values.into_iter().map(scrub_value).collect()),
+        Value::Object(values) => Value::Object(values.into_iter().map(|(key, value)| (scrub(&key), scrub_value(value))).collect()),
+        other => other,
+    }
+}
+
+/// 只认应用日志目录中的 app*.log（含轮转），逐行取时间窗内的 WARN/ERROR，最新 500 条。
+fn diagnostic_log_entries(app_dir: &Path, lookback_secs: u64, limit: usize) -> Result<(Vec<DiagnosticsLogEntry>, bool), String> {
+    let now = SystemTime::now();
+    let now_local = chrono::Local::now().naive_local();
+    let since = now.checked_sub(Duration::from_secs(lookback_secs)).unwrap_or(UNIX_EPOCH);
+
+    let mut files = recent_files(app_dir, since);
+    files.retain(|(path, _)| path.file_stem().and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem == "app" || stem.starts_with("app-") || stem.starts_with("app.") || stem.starts_with("app-error")));
+    files.reverse();
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for (path, _) in files {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<(usize, String)> = text.lines().enumerate()
+            .filter(|(_, line)| diagnostic_warn_or_error(line))
+            .map(|(index, line)| (index + 1, line.to_string())).collect();
+        lines.reverse();
+        for (line_number, line) in lines {
+            if entries.len() >= limit { truncated = true; break; }
+            let parsed = parse_diagnostic_line(&line);
+            if !parsed.timestamp.is_empty() {
+                let Ok(timestamp) = chrono::NaiveDateTime::parse_from_str(&parsed.timestamp, "%Y-%m-%d %H:%M:%S%.f") else { continue };
+                let age = now_local.signed_duration_since(timestamp);
+                // 日志与采集使用不同时钟读取，允许少量未来时间，避免边界毫秒被误丢。
+                if age < chrono::Duration::minutes(-5) || age > chrono::Duration::seconds(lookback_secs as i64) { continue; }
+            }
+            let in_window = if parsed.timestamp.is_empty() {
+                path.metadata().and_then(|meta| meta.modified()).is_ok_and(|mtime| mtime >= since)
+            } else { true };
+            if !in_window { continue; }
+            entries.push(DiagnosticsLogEntry {
+                id: entries.len(), timestamp: parsed.timestamp, level: parsed.level,
+                source: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                text: format!("{line_number}: {}", scrub(&line)),
+            });
+        }
+        if entries.len() >= limit { truncated = true; break; }
+    }
+    entries.reverse();
+    Ok((entries, truncated))
+}
+
+fn diagnostic_warn_or_error(line: &str) -> bool {
+    line.split(']')
+        .filter_map(|part| part.rsplit('[').next())
+        .any(|part| matches!(part.trim(), "WARN" | "ERROR"))
+}
+
+struct ParsedDiagnosticLine {
+    timestamp: String,
+    level: String,
+}
+
+fn parse_diagnostic_line(line: &str) -> ParsedDiagnosticLine {
+    let mut parts = line.split(']');
+    let timestamp = parts.next().and_then(|part| part.strip_prefix('[')).unwrap_or("").to_string();
+    let level = parts.find(|part| matches!(part.trim_start_matches('['), "WARN" | "ERROR"))
+        .map(|part| part.trim_start_matches('[').to_string()).unwrap_or_default();
+    ParsedDiagnosticLine { timestamp, level }
+}
+
+fn export_diagnostics_to(collected: &CollectedDiagnostics, selected: BTreeSet<usize>, target_dir: &Path) -> Result<ExportResult, String> {
+    std::fs::create_dir_all(target_dir).map_err(|error| format!("创建导出目录失败：{error}"))?;
+    let path = target_dir.join(format!("ompdesktop-diagnostics-{}.zip", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    let metadata = diagnostics_metadata(collected);
+    let files = write_diagnostics_bundle(&path, &collected.preview, selected, &metadata)?;
+    // 成功后再定位，避免覆盖失败或权限问题被文件管理器弹窗盖住。
+    if let Err(error) = crate::apps::open_in_file_manager(&path.to_string_lossy()) {
+        log::warn!("诊断包导出后定位文件失败：{error}");
+    }
+    log::info!("诊断包已本地导出：{}（{files} 个文件）", path.display());
+    Ok(ExportResult { ok: true, path: path.to_string_lossy().into_owned(), files, error: String::new() })
+}
+
+fn diagnostics_metadata(collected: &CollectedDiagnostics) -> Value {
+    scrub_value(json!({ "exportedAt": chrono::Local::now().to_rfc3339(),
+        "version": collected.preview.version, "buildId": collected.preview.build_id,
+        "platform": collected.preview.platform, "windowHours": 24, "maxLogEntries": DIAGNOSTICS_MAX_LOG_ENTRIES,
+        "maxZipBytes": DIAGNOSTICS_MAX_ZIP_BYTES,
+        "telemetry": { "configured": collected.snapshot.get("configured"), "enabled": collected.snapshot.get("enabled"),
+            "pending": collected.snapshot.get("pending"), "urgentPending": collected.snapshot.get("urgentPending"),
+            "lastSentAt": collected.snapshot.get("lastSentAt"), "failures": collected.snapshot.get("failures"),
+            "lastError": collected.snapshot.get("lastError") }, "localOnly": true }))
+}
+
+fn write_diagnostics_bundle(path: &Path, preview: &DiagnosticsPreview, selected: BTreeSet<usize>, metadata: &Value) -> Result<usize, String> {
+    let logs: Vec<&DiagnosticsLogEntry> = preview.logs.iter().filter(|entry| selected.contains(&entry.id)).collect();
+    let log_text = logs.iter().map(|entry| format!("[{}] [{}] [{}] {}", entry.timestamp, entry.level, entry.source, entry.text)).collect::<Vec<_>>().join("\n");
+    let about = scrub(&format!("OMP Desktop 本地脱敏诊断包\n导出时间：{}\n版本：{} ({})\n平台：{}\n时间窗：最近 24 小时\n日志：{} 条 warn/error（上限 {}）\n遥测事件摘要与健康状态见 JSON。\n仅本地导出，无自动上传。\n所有文本已脱敏。\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z"), preview.version, preview.build_id, preview.platform, logs.len(), DIAGNOSTICS_MAX_LOG_ENTRIES));
+    write_diagnostics_zip(path, &[("diagnostics.json", scrub_value(json!({ "metadata": metadata, "eventsSummary": preview.events_summary, "health": preview.health })).to_string()),
+        ("logs.txt", log_text), ("about.txt", about)])
+}
+
+/// 共享 zip 写入与硬上限：写满后停止压缩并删除半成品，不靠前端大小判断。
+fn write_diagnostics_zip(path: &Path, files: &[(&str, String)]) -> Result<usize, String> {
+    let file = File::create(path).map_err(|error| format!("创建诊断包失败：{error}"))?;
+    let mut limited = LimitedWriter::new(file, DIAGNOSTICS_MAX_ZIP_BYTES);
+    let mut zip = ZipWriter::new(&mut limited);
+    let options = SimpleFileOptions::default();
+    for (name, text) in files {
+        zip.start_file(name, options).map_err(|error| format!("写入诊断包失败：{error}"))?;
+        if let Err(error) = zip.write_all(text.as_bytes()) {
+            drop(zip);
+            drop(limited);
+            let _ = std::fs::remove_file(path);
+            return Err(format!("诊断包超过 {DIAGNOSTICS_MAX_ZIP_BYTES} 字节上限：{error}"));
+        }
+    }
+    if let Err(error) = zip.finish() {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("完成诊断包失败：{error}"));
+    }
+    limited.file.flush().map_err(|error| format!("完成诊断包失败：{error}"))?;
+    let size = limited.file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if size > DIAGNOSTICS_MAX_ZIP_BYTES {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("诊断包超过 {DIAGNOSTICS_MAX_ZIP_BYTES} 字节上限"));
+    }
+    Ok(files.len())
+}
+
+struct LimitedWriter<W: Write> {
+    file: W,
+    written: u64,
+    limit: u64,
+}
+
+impl<W: Write> LimitedWriter<W> {
+    fn new(file: W, limit: u64) -> Self { Self { file, written: 0, limit } }
+}
+
+impl<W: Write + Seek> Seek for LimitedWriter<W> {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        let next = self.file.seek(position)?;
+        self.written = next;
+        Ok(next)
+    }
+}
+
+impl<W: Write> Write for LimitedWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.written.saturating_add(bytes.len() as u64) > self.limit {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "诊断包超过 10MiB 上限"));
+        }
+        let count = self.file.write(bytes)?;
+        self.written += count as u64;
+        Ok(count)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.file.flush() }
 }
 
 fn export_impl<R: Runtime>(app: &AppHandle<R>) -> Result<ExportResult, String> {
@@ -431,6 +725,105 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["recent.log".to_string()]);
 
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diagnostics_lines_cover_window_cap_and_scrubbing() {
+        let dir = temp_dir("diagnostics-lines");
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let old = (chrono::Local::now() - chrono::Duration::hours(25)).format("%Y-%m-%d %H:%M:%S%.3f");
+        let mut text = format!("[{old}][pid:1][v:1][b:x][ERROR] old\n");
+        for index in 0..510 {
+            text.push_str(&format!("[{now}][pid:1][v:1][b:x][WARN] line {index} Bearer sk-abcdefghijklmnop\n"));
+        }
+        text.push_str(&format!("[{now}][pid:1][v:1][b:x][INFO] ignored\n"));
+        fs::write(dir.join("app-error.log"), text).unwrap();
+        touch(&dir.join("other.log"), 0, b"[2026-12-14 00:00:00.000][ERROR] other\n");
+        let (entries, truncated) = diagnostic_log_entries(&dir, DIAGNOSTICS_LOOKBACK_SECS, DIAGNOSTICS_MAX_LOG_ENTRIES).unwrap();
+        assert_eq!(entries.len(), DIAGNOSTICS_MAX_LOG_ENTRIES);
+        assert!(truncated);
+        assert_eq!(entries.last().unwrap().text, "511: [".to_string() + &format!("{now}][pid:1][v:1][b:x][WARN] line 509 {MASK}"));
+        assert!(!entries.iter().any(|entry| entry.text.contains("sk-abcdefghijklmnop")));
+        assert!(!entries.iter().any(|entry| entry.text.contains(" old")));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diagnostics_zip_respects_hard_limit_and_removes_partial_file() {
+        let dir = temp_dir("diagnostics-limit");
+        let path = dir.join("too-big.zip");
+        let mut payload = Vec::with_capacity(DIAGNOSTICS_MAX_ZIP_BYTES as usize * 2);
+        let mut state = 0x9e3779b97f4a7c15u64;
+        for _ in 0..payload.capacity() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            payload.push(state as u8);
+        }
+        let payload: String = payload.into_iter().map(|byte| char::from(33 + byte % 90)).collect();
+        let error = write_diagnostics_zip(&path, &[("large.txt", payload)]).unwrap_err();
+        assert!(error.contains("10MiB"), "{error}");
+        assert!(!path.exists(), "失败不得留下半成品");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cancelled_logs_stay_excluded_after_recollection_renumbers_ids() {
+        let entry = |id: usize, source: &str, timestamp: &str, level: &str, text: &str| DiagnosticsLogEntry {
+            id,
+            timestamp: timestamp.into(),
+            level: level.into(),
+            source: source.into(),
+            text: text.into(),
+        };
+        let preview = DiagnosticsPreview {
+            version: "1".into(), build_id: "b".into(), platform: "test".into(),
+            events_summary: json!({}), health: json!({}), since: "recent".into(), truncated: false,
+            logs: vec![
+                entry(0, "app.log", "2026-12-14 08:00:00.000", "ERROR", "12: Bearer sk-abcdefghijklmnop"),
+                entry(1, "app.log", "2026-12-14 08:00:01.000", "WARN", "13: keep me"),
+            ],
+        };
+        // 重新采集：窗口内多了更早的日志，下标整体后移，文件也已轮转（source 变了）
+        let recollected = vec![
+            entry(0, "app-1.log", "2026-12-14 07:59:00.000", "WARN", "9: earlier"),
+            entry(1, "app-1.log", "2026-12-14 08:00:00.000", "ERROR", "12: Bearer sk-abcdefghijklmnop"),
+            entry(2, "app-1.log", "2026-12-14 08:00:01.000", "WARN", "13: keep me"),
+        ];
+        let excluded = cancelled_log_identities(&preview, &[0]);
+        assert_eq!(selected_log_ids(&recollected, &excluded), BTreeSet::from([0, 2]));
+        // 按下标过滤的旧实现会得到 [1, 2]：被取消的敏感日志照样进包
+        let by_preview_index: BTreeSet<usize> = (0..3).filter(|id| *id != 0).collect();
+        assert_ne!(by_preview_index, selected_log_ids(&recollected, &excluded));
+    }
+
+    #[test]
+    fn diagnostics_bundle_contains_summary_health_and_only_selected_logs() {
+        let dir = temp_dir("diagnostics-bundle");
+        let snapshot = json!({ "configured": true, "enabled": true, "pending": 1, "urgentPending": 0,
+            "installationId": "do-not-export", "lastError": "Authorization: Bearer sk-abcdefghijklmnop",
+            "events": [{ "name": "app_error", "installationId": "secret", "occurredAt": 1, "properties": { "host": "example.com" } }],
+            "health": { "send_failed": 1 } });
+        let (summary, health) = diagnostics_parts(&snapshot);
+        assert_eq!(summary["events"]["app_error"], 1);
+        assert!(summary.to_string().find("secret").is_none());
+        assert!(health["send_failed"] == 1);
+        let preview = DiagnosticsPreview { version: "1".into(), build_id: "b".into(), platform: "test".into(),
+            events_summary: summary, health, since: "recent".into(), truncated: false,
+            logs: vec![DiagnosticsLogEntry { id: 0, timestamp: "now".into(), level: "ERROR".into(), source: "app.log".into(), text: "Bearer sk-abcdefghijklmnop".into() },
+                DiagnosticsLogEntry { id: 1, timestamp: "now".into(), level: "WARN".into(), source: "app.log".into(), text: "keep".into() }] };
+        let path = dir.join("bundle.zip");
+        assert_eq!(write_diagnostics_bundle(&path, &preview, BTreeSet::from([1]), &json!({})).unwrap(), 3);
+        assert!(fs::metadata(&path).unwrap().len() <= DIAGNOSTICS_MAX_ZIP_BYTES);
+        let mut archive = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut logs = String::new();
+        archive.by_name("logs.txt").unwrap().read_to_string(&mut logs).unwrap();
+        assert!(logs.contains("keep"));
+        assert!(!logs.contains("Bearer"));
+        let mut diagnostics = String::new();
+        archive.by_name("diagnostics.json").unwrap().read_to_string(&mut diagnostics).unwrap();
+        assert!(!diagnostics.contains("secret"));
         fs::remove_dir_all(&dir).ok();
     }
 

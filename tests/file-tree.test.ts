@@ -84,11 +84,11 @@ describe('预览语言映射', () => {
 })
 
 describe('预览路径解析（主目录 / 附加目录）', () => {
-  const cwd = 'F:/personalProject/ompDesktop'
+  const cwd = 'F:/work/demo'
   const extra = ['F:\\tmp']
 
   it('主目录内的绝对路径以主目录为根', () => {
-    expect(previewFileTarget(cwd, extra, 'F:/personalProject/ompDesktop/src/a.ts')).toEqual({
+    expect(previewFileTarget(cwd, extra, 'F:/work/demo/src/a.ts')).toEqual({
       root: cwd,
       path: 'src/a.ts',
     })

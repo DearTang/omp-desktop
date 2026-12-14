@@ -324,8 +324,11 @@ function dispatchEventToHandlers(channel: string, payload: Record<string, unknow
   for (const handler of [...set]) {
     try {
       handler(payload)
-    } catch {
-      // 单个 handler 抛错不能连坐同通道其他订阅者
+    } catch (error) {
+      // 单个 handler 抛错不能连坐同通道其他订阅者；回传桌面落盘。
+      void import('@/services/logger').then(({ logError }) => {
+        logError('bridge', `远程事件 ${channel} 处理器异常`, { message: String(error) })
+      }).catch(() => undefined)
     }
   }
 }

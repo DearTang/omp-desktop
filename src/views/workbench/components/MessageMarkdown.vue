@@ -239,7 +239,9 @@ let renderGeneration = 0
 
 /**
  * 将 Markdown HTML 段中的本地图片路径经 `readImageFile` 转为 data URL。
- * 远程会话跳过（不读本机磁盘）。缺失或不可读的图片保留原节点由浏览器 alt 占位。
+ * 远程会话跳过（不读本机磁盘）。读不到或内容非法时换成明确占位——保留原节点
+ * 只会让 webview 去请求 `F:…` 这个不存在的相对地址，用户看到的仍是一张破图，
+ * 点开查看器才报「图片加载失败」。
  */
 async function resolveSegmentImages(
   rendered: MarkdownSegment[],
@@ -269,7 +271,16 @@ async function resolveSegmentImages(
           if (generation !== renderGeneration) return rendered
           dataUrl = `data:${file.mimeType};base64,${file.data}`
           cacheLocalImage(localPath, dataUrl)
-        } catch {
+        } catch (error) {
+          if (generation !== renderGeneration) return rendered
+          const reason = error instanceof Error ? error.message : String(error)
+          const placeholder = doc.createElement('span')
+          placeholder.className = 'local-image-error'
+          placeholder.setAttribute('data-local-src', localPath)
+          placeholder.setAttribute('title', localPath)
+          placeholder.textContent = t('omp.localImageLoadFailed', { reason })
+          img.replaceWith(placeholder)
+          segChanged = true
           continue
         }
       }
@@ -721,6 +732,17 @@ function onPlanBlockClick(event: MouseEvent) {
     max-width: 100%;
     border-radius: $radius-md;
     cursor: zoom-in;
+  }
+
+  /* 本地图片读不到 / 内容非法时的就地占位：不再留破图，也不给一个点开才报错的入口 */
+  :deep(.local-image-error) {
+    display: inline-block;
+    padding: $space-1 $space-2;
+    border: 1px dashed var(--border-strong);
+    border-radius: $radius-md;
+    color: var(--text-secondary);
+    font-size: $fs-sm;
+    cursor: default;
   }
 }
 

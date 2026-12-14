@@ -286,7 +286,7 @@ export function relativeToCwd(p, cwd) {
   if (!norm) return ''
   const base = foldSegments(toPosix(cwd || '')).replace(/\/+$/, '')
   // 两侧都小写比较：toPosix 只小写盘符，cwd 里的用户名等仍可能含大写
-  // （C:/Users/Argus/proj）。左边单独 toLowerCase 会让所有含大写的 cwd 失配，
+  // （C:/Users/Example/proj）。左边单独 toLowerCase 会让所有含大写的 cwd 失配，
   // 相对白名单整体失效 → 合法写入全被 fail-closed 拦下。
   if (base && norm.toLowerCase().startsWith(base.toLowerCase() + '/')) return norm.slice(base.length + 1)
   if (base && norm.toLowerCase() === base.toLowerCase()) return ''

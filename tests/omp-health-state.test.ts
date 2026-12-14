@@ -358,7 +358,7 @@ describe('omp 由第三方管理器托管更新', () => {
       // 本机实测：Tern 把自己装的 omp.exe 放进 PATH 首位，`omp update` 对它
       // 只回一句「由 Tern 更新」就退出 0 —— 桌面端渠道命令必然空转
       version: '19.0.1',
-      path: 'C:\\Users\\argus\\AppData\\Local\\Tern\\omp\\bin\\omp.exe',
+      path: 'C:\\Users\\example\\AppData\\Local\\Tern\\omp\\bin\\omp.exe',
       managedBy: 'Tern',
     })
     mocks.fetchLatestOmpVersion.mockResolvedValueOnce({ latest: '19.1.0', source: 'npm', upstream: '' })

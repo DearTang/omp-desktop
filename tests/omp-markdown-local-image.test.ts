@@ -110,6 +110,28 @@ describe('MessageMarkdown 助手正文 Markdown 本地图片加载与预览', ()
     }
   })
 
+  it('本地图片读取失败时换成明确占位，不保留会 404 的原始 src', async () => {
+    readImageFileMock.mockRejectedValueOnce(
+      new Error('图片文件内容无效（不是有效的 PNG 图片）：F:/tmp/broken.png'),
+    )
+    const wrapper = mount(MessageMarkdown, {
+      props: { text: '![坏图](F:/tmp/broken.png)', debounceMs: 0, cwd: 'F:/demo-project' },
+      global: { plugins: [i18n, ElementPlus] },
+      attachTo: document.body,
+    })
+
+    await vi.waitFor(() => {
+      expect(wrapper.find('.message-prose .local-image-error').exists()).toBe(true)
+    })
+    expect(wrapper.find('.message-prose img').exists()).toBe(false)
+    expect(wrapper.find('.local-image-error').text()).toContain('图片文件内容无效')
+
+    // 占位不是图片：点击不会打开大图查看器（那里只会再报一次「图片加载失败」）
+    await wrapper.find('.local-image-error').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('.app-image-viewer')).toBeNull()
+  })
+
   it('非 file 协议的图片地址仍不读本机磁盘', async () => {
     const wrapper = mount(MessageMarkdown, {
       props: { text: '![远端图](ftp://example.com/a.png)', debounceMs: 0, cwd: 'F:/demo-project' },

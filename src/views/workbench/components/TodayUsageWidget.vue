@@ -6,7 +6,8 @@
  * 缓存，重复调用只重读变化过的文件）；这里只取今日的桶，计算复用 `@/utils/usage`。
  *
  * 两套主题（设置 → 外观切换，`settings.usageWidgetTheme`），同一份数据与刷新纪律：
- * - compact：数字独占一行当唯一主角 → 6px 整宽比例条 → 明细；维度用文字 tab。
+ * - compact：数字独占一行当唯一主角 → 6px 比例条 → 明细；模型按占比降序，
+ *   分段内不写文字，悬停查看模型名、用量与占比。
  * - classic：总量与标题同行 → 56px 环形图 + 实心分段控件 → 明细。
  * 列表模板只写一份，两套主题靠根节点 `.is-<theme>` 的 grid / 行高覆盖区分。
  *
@@ -115,6 +116,8 @@ const barSegments = computed(() =>
   chartItems.value
     .map((item, index) => ({
       index,
+      label: item.label,
+      value: formatTokenCount(item.value),
       share: chartTotal.value > 0 ? item.value / chartTotal.value : 0,
       title: `${item.label} ${formatTokenCount(item.value)} tokens · ${formatPercent(item.percent)}`,
     }))
@@ -142,7 +145,7 @@ const ringSegments = computed(() => {
 /** 环与比例条共用的读屏文案 */
 const chartLabel = computed(() =>
   chartItems.value.length
-    ? chartItems.value.map((item) => `${item.label} ${formatPercent(item.percent)}`).join('，')
+    ? chartItems.value.map((item) => `${item.label} ${formatTokenCount(item.value)} tokens ${formatPercent(item.percent)}`).join('，')
     : t('omp.todayUsageEmpty'),
 )
 
@@ -256,7 +259,7 @@ watch(usageRefreshTick, () => void load())
           :key="segment.index"
           class="wb-usage-bar-seg"
           :title="segment.title"
-          :style="{ flexGrow: segment.share, background: colorOf(segment.index) }"
+          :style="{ flexGrow: segment.share, '--segment-color': colorOf(segment.index) }"
         />
       </div>
     </template>
@@ -381,7 +384,7 @@ watch(usageRefreshTick, () => void load())
   font-variant-numeric: tabular-nums;
 }
 
-/* 比例条：6px 一眼占比，替掉经典档 56px 的环（环要一整列，明细只能挤在右边） */
+/* 比例条只显示颜色分段；悬停分段查看模型名、用量与占比。 */
 .wb-usage-bar {
   display: flex;
   gap: 2px;
@@ -389,7 +392,6 @@ watch(usageRefreshTick, () => void load())
   margin-bottom: 4px;
   border-radius: $radius-full;
   background: var(--bg-elevated);
-  /* 不裁剪：分段的热区要能探出这 6px 条外，否则占位太小悬停不到 */
   overflow: visible;
 }
 
@@ -399,8 +401,9 @@ watch(usageRefreshTick, () => void load())
   flex-shrink: 1;
   min-width: 2px;
   border-radius: $radius-full;
+  background: var(--segment-color);
 
-  /* 条只有 6px 高：热区上下各扩 5px，占位不变，悬停 title 才点得到 */
+  /* 条只有 6px 高：热区上下各扩 5px，悬停 title 才点得到。 */
   &::after {
     content: '';
     position: absolute;

@@ -805,6 +805,10 @@ export class OmpSession {
           // 主动关闭（dispose → stopAgent）也会触发退出事件：不再回调 onExit，避免误报「异常退出」
           if (this.disposed) return
           const code = typeof payload.code === 'number' ? payload.code : null
+          const detail = typeof payload.detail === 'string' ? payload.detail.trim() : ''
+          if (detail && code !== null && code !== 0) {
+            this.stderrText = `${detail}\n${this.stderrText}`.slice(-OmpSession.STDERR_LIMIT)
+          }
           this.state.status.exited = true
           this.state.status.exitCode = code
           this.state.status.streaming = false

@@ -306,18 +306,32 @@ pub async fn download_app_update(
 ) -> Result<String, String> {
     let result = download_app_update_inner(app, window, url).await;
     crate::telemetry::update_result(
-        if result.is_ok() {
-            "downloaded"
-        } else {
-            "failed"
-        },
-        if result.is_ok() {
-            ""
-        } else {
-            "download_or_verification"
-        },
+        if result.is_ok() { "downloaded" } else { "failed" },
+        if result.is_ok() { "" } else { "download_or_verification" },
+    );
+    let reason = if result.is_ok() { "unknown" } else { classify_update_error(&result) };
+    crate::telemetry_v2::record_update(
+        "download",
+        if result.is_ok() { "downloaded" } else { "failed" },
+        reason,
+        result.is_err(),
+        None,
     );
     result
+}
+
+fn classify_update_error<T>(result: &Result<T, String>) -> &'static str {
+    let text = result.as_ref().err().map(String::as_str).unwrap_or("").to_ascii_lowercase();
+    if text.contains("http 401") || text.contains("http 403") { "auth" }
+    else if text.contains("http 404") { "not_found" }
+    else if text.contains("http") { "http" }
+    else if text.contains("证书") || text.contains("tls") || text.contains("certificate") { "tls" }
+    else if text.contains("签名") || text.contains("signature") || text.contains("sha256") { "signature" }
+    else if text.contains("权限") || text.contains("permission") { "permission" }
+    else if text.contains("写入") || text.contains("读取") || text.contains("io") { "io" }
+    else if text.contains("解析") || text.contains("json") || text.contains("parse") { "parse" }
+    else if text.contains("网络") || text.contains("连接") || text.contains("request") { "network" }
+    else { "unknown" }
 }
 
 async fn download_app_update_inner(
@@ -597,6 +611,7 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
         }
         std::fs::write(&script, APPLY_SCRIPT).map_err(|e| {
             crate::telemetry::update_result("failed", "write_script");
+            crate::telemetry_v2::record_update("install", "failed", "io", false, None);
             format!("写入重启脚本失败：{e}")
         })?;
 
@@ -614,9 +629,11 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
             .spawn()
             .map_err(|e| {
                 crate::telemetry::update_result("failed", "spawn_script");
+                crate::telemetry_v2::record_update("install", "failed", "spawn", false, None);
                 format!("启动更新脚本失败：{e}")
             })?;
         crate::telemetry::update_result("scheduled", "");
+        crate::telemetry_v2::record_update("install", "scheduled", "unknown", false, None);
     }
     #[cfg(target_os = "linux")]
     {
@@ -630,6 +647,7 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
         }
         std::fs::write(&script, LINUX_APPLY_SCRIPT).map_err(|e| {
             crate::telemetry::update_result("failed", "write_script");
+            crate::telemetry_v2::record_update("install", "failed", "io", false, None);
             format!("写入重启脚本失败：{e}")
         })?;
 
@@ -647,14 +665,17 @@ pub fn install_app_update(app: AppHandle, installer: String) -> Result<(), Strin
             .spawn()
             .map_err(|e| {
                 crate::telemetry::update_result("failed", "spawn_script");
+                crate::telemetry_v2::record_update("install", "failed", "spawn", false, None);
                 format!("启动更新脚本失败：{e}")
             })?;
         crate::telemetry::update_result("scheduled", "");
+        crate::telemetry_v2::record_update("install", "scheduled", "unknown", false, None);
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (app, installer);
         crate::telemetry::update_result("failed", "unsupported_platform");
+        crate::telemetry_v2::record_update("install", "failed", "unsupported", false, None);
         return Err("当前平台暂不支持应用内自动安装，请前往下载页".to_string());
     }
 

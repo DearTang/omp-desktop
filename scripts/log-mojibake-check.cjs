@@ -2,7 +2,11 @@
 const fs = require('fs')
 const path = require('path')
 
-const dir = path.join(process.env.LOCALAPPDATA, 'com.argustang.ompdesktop', 'logs')
+if (!process.argv[2] && !process.env.LOCALAPPDATA) {
+  console.error('缺少日志目录：请传入目录参数，或仅在 Windows 设置 LOCALAPPDATA 后运行。')
+  process.exit(1)
+}
+const dir = process.argv[2] || path.join(process.env.LOCALAPPDATA, 'com.argustang.ompdesktop', 'logs')
 const files = fs.readdirSync(dir).filter((f) => f.endsWith('.log'))
 
 // 乱码特征：UTF-8 里出现 GBK 误解的汉字组合

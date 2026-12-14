@@ -8,6 +8,7 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { parsePromptSequence } from '@/utils/prompt-sequence'
 import {
   DEFAULT_BUSINESS_TYPES,
   orderedBuiltinsOf,
@@ -23,13 +24,25 @@ describe('提示词管理 store', () => {
     localStorage.clear()
   })
 
-  it('内置提示词默认存在且可按作用域取用（全局只有通用助手）', () => {
+  it('内置提示词默认存在且可按作用域取用（全局含通用助手与真机测试）', () => {
     const store = useOmpPromptsStore()
     expect(store.businessTypes).toEqual(DEFAULT_BUSINESS_TYPES)
-    expect(orderedBuiltinsOf(store.$state, 'global').map((item) => item.key)).toEqual(['common-assist'])
+    expect(orderedBuiltinsOf(store.$state, 'global').map((item) => item.key)).toEqual(['common-assist', 'manual-qa-test'])
     expect(orderedBuiltinsOf(store.$state, 'dev').length).toBeGreaterThan(0)
     // 自建类型没有内置条目
     expect(orderedBuiltinsOf(store.$state, 'custom-type')).toEqual([])
+  })
+
+  it('真机测试提示词默认自动发送且可编辑与停用', () => {
+    const store = useOmpPromptsStore()
+    const item = orderedBuiltinsOf(store.$state, 'global').find((entry) => entry.key === 'manual-qa-test')
+    expect(item?.label).toBe('真机测试')
+    expect(parsePromptSequence(item?.prompt ?? '').autoSend).toBe(true)
+    expect(resolvedPrompts(store.$state, 'dev').some((entry) => entry.id === 'manual-qa-test')).toBe(true)
+    store.updateBuiltin('manual-qa-test', { label: '设备验收' })
+    store.toggleBuiltin('manual-qa-test', false)
+    expect(orderedBuiltinsOf(store.$state, 'global').find((entry) => entry.key === 'manual-qa-test')?.label).toBe('设备验收')
+    expect(resolvedPrompts(store.$state, 'dev').some((entry) => entry.id === 'manual-qa-test')).toBe(false)
   })
 
   it('内置提示词可编辑与启停：覆盖文案生效、停用后不再出现在解析结果里', () => {
@@ -102,7 +115,7 @@ describe('提示词管理 store', () => {
 
     // 全局作用域只排全局那部分（默认顺序：全局内置 → 全局自定义）
     const globalCandidates = sortCandidatesOf(store.$state, 'global').map((item) => item.id)
-    expect(globalCandidates).toEqual(['common-assist', globalId, emptyId])
+    expect(globalCandidates).toEqual(['common-assist', 'manual-qa-test', globalId, emptyId])
   })
 
   it('会话内展示顺序按 sessionOrder：未登记条目保持原相对顺序排在后面', () => {
@@ -188,7 +201,7 @@ describe('项目级提示词', () => {
 
     // 候选集顺序与输入区默认顺序一致：项目级 → 全局内置 → 全局自定义
     const candidates = sortCandidatesOf(store.$state, scope, '/repo/a').map((item) => item.id)
-    expect(candidates).toEqual([projectId, 'common-assist', globalId])
+    expect(candidates).toEqual([projectId, 'common-assist', 'manual-qa-test', globalId])
     // 换项目的候选集不含对方的项目级条目
     expect(sortCandidatesOf(store.$state, projectScopeOf('/repo/b'), '/repo/b').map((item) => item.id)).not.toContain(projectId)
   })

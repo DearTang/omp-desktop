@@ -1,8 +1,9 @@
 // 验证 models.yml 里各 provider 是否有 apiKey（不打印明文 Key，只打印长度）
 const fs = require('fs')
 const path = require('path')
+const os = require('os')
 
-const file = 'C:/Users/argus/.omp/agent/models.yml'
+const file = process.argv[2] || path.join(os.homedir(), '.omp', 'agent', 'models.yml')
 const text = fs.readFileSync(file, 'utf8')
 
 // 极简 YAML 缩进解析：只取 providers 下每个二级键的 apiKey/baseUrl
@@ -28,7 +29,8 @@ for (const [id, v] of Object.entries(providers)) {
 }
 
 // 模拟 provider_credential 的判定：find(item.id == provider_id)
-const quotaSources = JSON.parse(fs.readFileSync('C:/Users/argus/AppData/Roaming/com.argustang.ompdesktop/quota-sources.json', 'utf8'))
+const quotaSourcesFile = process.argv[3] || path.join(process.env.APPDATA || os.homedir(), 'com.argustang.ompdesktop', 'quota-sources.json')
+const quotaSources = JSON.parse(fs.readFileSync(quotaSourcesFile, 'utf8'))
 console.log('\n配额源 → 凭据解析（模拟 provider_credential）：')
 for (const src of quotaSources) {
   if (!src.enabled) { console.log(`  ${src.providerId}: 已停用`); continue }

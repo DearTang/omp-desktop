@@ -77,6 +77,18 @@ release 已存在则复用，附件同名同体积跳过、同名不同体积先
 令牌值**绝不**读取、打印、转述或写进 commit；脚本自己从环境变量/文件读。
 缺失时**停在该步**问用户如何创建并放置，不要虚构，也不要继续注定失败的推送。
 
+## 发布前真机验收门
+
+发布前运行 `pnpm test:manual`，在交付说明中列出可测、版本限制未测、失败或阻塞数量。
+清单默认不阻断发布，但必须显式报告；不得把“尚未测试”写成“测试通过”。
+
+用户点击提示词管理的「真机测试」后，agent 读取 `docs/15-manual-qa.md`，运行
+`pnpm test:manual -- --json`，只测试登记版本严格小于实际运行版本的条目；仅 `X.Y.Z-test` 包
+可测登记版本为 `X.Y.Z` 的项，更高版本仍不可测，登记版本本身带 `-test` 不享受同版本放行。
+运行版本以 `runtime.cargoVersion` 核对源码，记录版本必须与 `runtime.version` 完整一致，不能省略 `-test` 后缀。
+通过项归档、失败或阻塞项保留，核心回归项在后续版本复测；详细规则见该文档。
+清空 `RELEASE_NOTES_STAGING.md` 不影响 `docs/manual-qa.json` 与 Markdown 清单。
+
 ## 流水线（按序）
 
 0. **同步远端** — 先 `git fetch origin --prune --tags`，再检查 `HEAD..origin/main`。

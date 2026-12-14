@@ -69,7 +69,7 @@ state.messages.push(assistant(110, true))
 const session = {
   tabId: 'harness',
   state,
-  cwd: 'F:/personalProject/ompDesktop',
+  cwd: 'F:/work/harness',
   isReady: true,
   isDisposed: false,
   historyProgress: ref({ loading: false, loaded: 0, total: 0, retained: 0, truncated: false, error: '' }),

@@ -2,7 +2,7 @@
 #
 # 为什么不直接搬 `pnpm check`：那条命令包含 `test` 全量（347 个文件约 11 分钟）
 # 与 Rust 全量测试，push 路径跑不完也不必要。全量前端测试在 full-tests.yml 里
-# 每周分片跑；这里只做「类型检查 + 四个门禁文件 + 双端构建 + 产物预算」。
+# 每周分片跑；这里只做「类型检查 + 五个门禁文件 + 双端构建 + 产物预算」。
 name: CI
 
 on:
@@ -40,11 +40,12 @@ jobs:
       - name: 类型检查
         run: pnpm test:typecheck
 
-      # 四个门禁文件：转录预算、远程命令白名单、设计红线、
+      # 五个门禁文件：路径可移植性、转录预算、远程命令白名单、设计红线、
       # Rust 命令表 ↔ 前端分级表一致性
       - name: 门禁测试
         run: >-
           npx vitest run
+          tests/path-portability.test.ts
           tests/omp-transcript.test.ts
           tests/omp-remote-cmd-policy.test.ts
           tests/design-red-lines.test.ts

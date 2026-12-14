@@ -81,7 +81,7 @@ describe('isExpectedFailure：失败性质判定', () => {
 
   it('非 git 目录或已删除工作区下的 git 读命令是预期性失败', () => {
     const message = 'fatal: not a git repository (or any of the parent directories): .git'
-    const missing = '工作区目录不存在或不可访问：C:\\Users\\argus\\.omp\\wt\\main-123'
+    const missing = '工作区目录不存在或不可访问：C:\\Users\\example\\.omp\\wt\\main-123'
     for (const cmd of ['git_status', 'git_branches', 'git_worktree_list']) {
       expect(isExpectedFailure(cmd, message)).toBe(true)
       expect(isExpectedFailure(cmd, missing)).toBe(true)

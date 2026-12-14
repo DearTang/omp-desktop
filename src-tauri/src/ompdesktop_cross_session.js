@@ -56,6 +56,15 @@ async function callBridge(baseUrl, token, path, method, body, signal) {
   return parsed
 }
 
+function sessionModelSelector(ctx) {
+  const provider = typeof ctx?.model?.provider === 'string' ? ctx.model.provider.trim() : ''
+  const id = typeof ctx?.model?.id === 'string' ? ctx.model.id.trim() : ''
+  if (!provider || !id) {
+    throw new Error('Cannot start cross-project session: the current session model is unavailable; switch to a model and retry.')
+  }
+  return `${provider}/${id}`
+}
+
 function formatTurnSummary(data) {
   const lines = []
   lines.push(`sessionId: ${data.sessionId ?? ''}`)
@@ -125,16 +134,15 @@ export default function crossSessionExtension(pi) {
     name: 'cross_session_start',
     label: 'Start Cross-Project Session',
     description:
-      'Start a new visible ompDesktop session in another registered local project directory and optionally send the first task prompt, waiting until that turn finishes and returning the reply and modified files. Keep the returned sessionId so you can continue fixing issues in the same target session via cross_session_send after verifying in the current project.',
+      'Start a new visible ompDesktop session in another registered local project directory and optionally send the first task prompt, waiting until that turn finishes and returning the reply and modified files. The target session always inherits the current session model and thinking level. Keep the returned sessionId so you can continue fixing issues in the same target session via cross_session_send after verifying in the current project.',
     parameters: z.object({
       projectPath: z.string().min(1).describe('Exact absolute path of a registered local project (from cross_session_list_projects).'),
       message: z.string().optional().describe('Initial task instruction to send to the target project session.'),
       title: z.string().optional().describe('Short descriptive title for the spawned session.'),
-      model: z.string().optional().describe('Optional model selector (provider/modelId) for the target session.'),
       timeoutSec: z.number().int().min(10).max(1800).optional().describe('Turn wait timeout in seconds (default 600).'),
     }),
     approval: 'exec',
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const data = await callBridge(
         baseUrl,
         token,
@@ -144,7 +152,8 @@ export default function crossSessionExtension(pi) {
           projectPath: params.projectPath,
           message: params.message ?? '',
           title: params.title ?? '',
-          model: params.model ?? '',
+          model: sessionModelSelector(ctx),
+          thinkingLevel: typeof ctx?.thinkingLevel === 'string' ? ctx.thinkingLevel.trim() : '',
           timeoutSec: params.timeoutSec,
           sourceTabId,
           depth,

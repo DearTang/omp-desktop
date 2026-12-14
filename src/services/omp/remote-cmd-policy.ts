@@ -67,6 +67,9 @@ const DENY: Record<string, true> = {
   'telemetry_set': true,
   'telemetry_acknowledge': true,
   'telemetry_record_error': true,
+  // 诊断包含本地日志与遥测健康状态，仅桌面反馈弹窗可读取/导出
+  'diagnostics_preview': true,
+  'export_diagnostics': true,
   // 模型可用性探测：会真的向供应商发一次最小 completion（消耗额度），
   // 且只服务于桌面端会话的自动恢复；远程端不该触发。
   'probe_model_health': true,

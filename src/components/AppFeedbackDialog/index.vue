@@ -8,9 +8,10 @@
  */
 import { computed, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
-import { MyButton, MyDialog, toast } from '@/components/MyUI'
+import { MyButton, MyCheckbox, MyDialog, toast } from '@/components/MyUI'
 import { useOmpHealth } from '@/composables/useOmpHealth'
-import { appLogDir, appLogTail, openExternalUrl, openInApp } from '@/api/omp/commands'
+import { appLogDir, appLogTail, diagnosticsPreview, exportDiagnostics, openExternalUrl, openInApp } from '@/api/omp/commands'
+import type { DiagnosticsPreview } from '@/api/omp/types'
 import { APP_ISSUES_URL } from '@/config/appLinks'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import { logError } from '@/services/logger'
@@ -37,6 +38,13 @@ const logTailTruncated = ref(false)
 const logTailLoading = ref(false)
 const logsCopied = ref(false)
 
+const diagnosticsBundle = ref<DiagnosticsPreview | null>(null)
+const diagnosticsLoading = ref(false)
+const diagnosticsExporting = ref(false)
+const cancelledLogIds = ref<Set<number>>(new Set())
+const bundlePath = ref('')
+const bundleFiles = ref(0)
+
 /** 诊断信息：提 Issue 时贴上去，省去来回问版本/环境 */
 const diagnostics = computed(() =>
   [
@@ -53,6 +61,62 @@ const diagnostics = computed(() =>
 const diagnosticsWithLog = computed(() =>
   logTail.value ? `${diagnostics.value}\n\n${logTail.value}` : diagnostics.value,
 )
+
+const includedLogCount = computed(() =>
+  (diagnosticsBundle.value?.logs.length ?? 0) - cancelledLogIds.value.size,
+)
+
+const diagnosticsSummary = computed(() => {
+  const bundle = diagnosticsBundle.value
+  if (!bundle) return ''
+  return JSON.stringify({
+    version: bundle.version,
+    buildId: bundle.buildId,
+    platform: bundle.platform,
+    events: bundle.eventsSummary,
+    health: bundle.health,
+  }, null, 2)
+})
+
+function toggleLog(id: number, included: boolean): void {
+  const next = new Set(cancelledLogIds.value)
+  if (included) next.delete(id)
+  else next.add(id)
+  cancelledLogIds.value = next
+}
+
+async function loadDiagnosticsPreview(): Promise<void> {
+  if (!isTauriRuntime() || diagnosticsLoading.value) return
+  diagnosticsLoading.value = true
+  try {
+    const preview = await diagnosticsPreview()
+    if (!props.modelValue) return
+    diagnosticsBundle.value = preview
+    cancelledLogIds.value = new Set()
+    bundlePath.value = ''
+    bundleFiles.value = 0
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.feedbackDiagnosticsLoadFailed'), { type: 'warning' })
+  } finally {
+    diagnosticsLoading.value = false
+  }
+}
+
+async function exportBundle(): Promise<void> {
+  if (!diagnosticsBundle.value || diagnosticsExporting.value) return
+  diagnosticsExporting.value = true
+  try {
+    const result = await exportDiagnostics(diagnosticsBundle.value, [...cancelledLogIds.value])
+    if (!result.ok) throw new Error(result.error)
+    bundlePath.value = result.path
+    bundleFiles.value = result.files
+    toast(t('omp.feedbackDiagnosticsExported', { path: result.path }), { type: 'success' })
+  } catch (error) {
+    toast(error instanceof Error ? error.message : t('omp.feedbackDiagnosticsExportFailed'), { type: 'warning' })
+  } finally {
+    diagnosticsExporting.value = false
+  }
+}
 
 async function loadLogDir(): Promise<void> {
   if (!isTauriRuntime() || logDir.value) return
@@ -85,11 +149,16 @@ watch(
     if (!open) {
       copied.value = false
       logsCopied.value = false
+      diagnosticsBundle.value = null
+      cancelledLogIds.value = new Set()
+      bundlePath.value = ''
+      bundleFiles.value = 0
       return
     }
     void loadLogDir()
     // 每次打开都重取：弹窗关着的那段时间可能正好出了新故障
     void loadLogTail()
+    void loadDiagnosticsPreview()
   },
   { immediate: true },
 )
@@ -157,6 +226,33 @@ function close(): void {
 
     <p class="fb-note">{{ t('omp.feedbackNote') }}</p>
 
+    <details class="fb-log" open>
+      <summary>{{ t('omp.feedbackDiagnosticsPreview') }}</summary>
+      <p v-if="diagnosticsLoading" class="fb-log-hint">{{ t('omp.feedbackDiagnosticsLoading') }}</p>
+      <template v-else-if="diagnosticsBundle">
+        <textarea class="fb-diag fb-log-body" readonly :value="diagnosticsSummary" rows="8" />
+        <p class="fb-log-hint">
+          {{ t('omp.feedbackDiagnosticsWindow', { since: diagnosticsBundle.since }) }}
+          {{ t('omp.feedbackDiagnosticsSelect', { included: includedLogCount, total: diagnosticsBundle.logs.length }) }}
+        </p>
+        <p v-if="diagnosticsBundle.truncated" class="fb-log-hint">{{ t('omp.feedbackDiagnosticsTruncated') }}</p>
+        <p v-if="bundlePath" class="fb-log-hint">{{ t('omp.feedbackDiagnosticsSaved', { path: bundlePath, files: bundleFiles }) }}</p>
+        <div class="fb-diagnostic-logs">
+          <!-- MyCheckbox 自身渲染 label：外层再用 label 会嵌套 label，读屏名称与点击区域都会错乱 -->
+          <div v-for="entry in diagnosticsBundle.logs" :key="entry.id" class="fb-diagnostic-log">
+            <MyCheckbox
+              :model-value="!cancelledLogIds.has(entry.id)"
+              :aria-label="t('omp.feedbackDiagnosticsIncludeLog')"
+              @update:model-value="toggleLog(entry.id, $event === true)"
+            />
+            <span class="fb-log-meta">[{{ entry.timestamp }}] [{{ entry.level }}] {{ entry.source }}</span>
+            <span class="fb-log-text">{{ entry.text }}</span>
+          </div>
+        </div>
+      </template>
+      <p v-else class="fb-log-hint">{{ t('omp.feedbackDiagnosticsLoadFailed') }}</p>
+    </details>
+
     <details class="fb-log">
       <summary>{{ t('omp.feedbackLogPreview') }}</summary>
       <p v-if="logTailLoading" class="fb-log-hint">{{ t('omp.feedbackLogLoading') }}</p>
@@ -183,6 +279,15 @@ function close(): void {
       <MyButton variant="secondary" outline @click="openLogs">
         {{ t('omp.feedbackOpenLogs') }}
       </MyButton>
+      <MyButton
+        variant="secondary"
+        outline
+        :loading="diagnosticsExporting"
+        :disabled="!diagnosticsBundle"
+        @click="exportBundle"
+      >
+        {{ t('omp.feedbackExportDiagnostics') }}
+      </MyButton>
       <MyButton variant="primary" @click="openIssue">
         {{ t('omp.feedbackOpenIssue') }}
       </MyButton>
@@ -194,6 +299,41 @@ function close(): void {
 </template>
 
 <style scoped lang="scss">
+/* 用户逐条审核诊断日志：时间/级别与正文分开，正文允许换行。 */
+.fb-diagnostic-logs {
+  margin-top: $space-2;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+}
+
+.fb-diagnostic-log {
+  display: flex;
+  gap: $space-2;
+  padding: $space-2;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: $fs-xs;
+  align-items: flex-start;
+
+  &:last-child {
+    border-bottom: 0;
+  }
+}
+
+.fb-log-meta {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  font-family: $font-mono;
+}
+
+.fb-log-text {
+  color: var(--text-secondary);
+  font-family: $font-mono;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .fb-hint {
   margin: 0 0 $space-2;
   font-size: $fs-sm;

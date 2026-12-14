@@ -15,7 +15,7 @@
  */
 import { defineStore } from 'pinia'
 import piniaPersistConfig from '@/stores/helper/persist'
-import { COMMON_QUICK_PROMPT, QUICK_PROMPTS } from '@/config/ompPrompts'
+import { COMMON_QUICK_PROMPT, MANUAL_QA_QUICK_PROMPT, QUICK_PROMPTS } from '@/config/ompPrompts'
 
 export type PromptScope = 'global' | string
 
@@ -114,7 +114,12 @@ function nextTypeCode(existing: string[]): string {
 /** 某作用域的内置提示词（global = 通用助手；内置三类 = 各自清单；用户自建类型无内置） */
 function builtinsOf(scope: PromptScope): Array<{ key: string; icon: string; label: string; prompt: string }> {
   if (scope === 'global') {
-    return [{ key: COMMON_QUICK_PROMPT.key, icon: COMMON_QUICK_PROMPT.icon, label: COMMON_QUICK_PROMPT.label.zh, prompt: COMMON_QUICK_PROMPT.prompt.zh }]
+    return [COMMON_QUICK_PROMPT, MANUAL_QA_QUICK_PROMPT].map((def) => ({
+      key: def.key,
+      icon: def.icon,
+      label: def.label.zh,
+      prompt: def.prompt.zh,
+    }))
   }
   if (scope === 'dev' || scope === 'design' || scope === 'daily') {
     return (QUICK_PROMPTS[scope] ?? []).map((def) => ({ key: def.key, icon: def.icon, label: def.label.zh, prompt: def.prompt.zh }))

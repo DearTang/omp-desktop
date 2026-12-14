@@ -37,6 +37,9 @@ const DENY: &[&str] = &[
     "write_project_file",
     "save_export_file",
     "http_fetch_text",
+    // 本地诊断包包含日志与遥测健康状态，仅桌面反馈弹窗可用
+    "diagnostics_preview",
+    "export_diagnostics",
     // 会话文件尾部探测：任意路径只读侧信道，远程端由桌面下发状态，无需本地探测
     "get_session_tail_state",
     "probe_model_health",

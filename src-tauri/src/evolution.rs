@@ -4459,7 +4459,7 @@ mod tests {
         // 共识目录已不存在（如已删 worktree）或属于临时目录：禁止复活僵尸目录，直接收敛为 user
         let (scope_gone, _) = resolve_auto_target_with(
             "project",
-            &["C:/Users/argus/.omp/wt/main-dead".into()],
+            &["C:/Users/example/.omp/wt/main-dead".into()],
             &[],
             Some("F:/ProjectB"),
             |dir| !dir.contains("dead"),
