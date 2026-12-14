@@ -804,7 +804,10 @@ fn record_error_with_buffer(
 
 fn drain_early_errors_into(state: &mut State, early: &mut Vec<TelemetryErrorInput>) {
     for input in early.drain(..) {
-        state.record_error(input);
+        // 回放时不再重复 `configured()`：未配置时 `record_error` 根本不会往 EARLY_ERRORS
+        // 里攒东西（生产路径不变），而它是编译期判决（option_env!），重复判定会让
+        // 本函数在「构建时没带采集端点」的环境里变成静默 no-op，单测也就测不到回放策略。
+        state.record_error_at(input, now_millis());
     }
 }
 

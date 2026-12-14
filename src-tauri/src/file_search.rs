@@ -533,10 +533,19 @@ mod tests {
         assert_eq!(match_query("", "src"), None);
     }
 
+    /// 真实仓库根：取 crate 的上级目录，避免把某台机器的绝对路径写进测试
+    fn repo_root() -> String {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri 应有上级目录")
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
     #[test]
     fn search_is_case_insensitive_via_query_folding() {
         // search_impl 层把 query 折叠为小写：大写输入与路径混合大小写都能命中
-        let hits = search_impl("F:/personalProject/ompDesktop", "CBar").expect("真实仓库搜索");
+        let hits = search_impl(&repo_root(), "CBar").expect("真实仓库搜索");
         assert!(
             hits.iter().any(|hit| hit.path.contains("ComposerBar")),
             "{hits:?}"
@@ -548,14 +557,14 @@ mod tests {
     #[ignore = "基准：cargo test --lib --release bench_real_repo -- --ignored"]
     fn bench_real_repo() {
         let start = std::time::Instant::now();
-        let hits = search_impl("F:/personalProject/ompDesktop", "composer").expect("搜索");
+        let hits = search_impl(&repo_root(), "composer").expect("搜索");
         println!(
             "首次（冷缓存）：{} ms，{} 条命中",
             start.elapsed().as_millis(),
             hits.len()
         );
         let start = std::time::Instant::now();
-        let hits = search_impl("F:/personalProject/ompDesktop", "vue").expect("搜索");
+        let hits = search_impl(&repo_root(), "vue").expect("搜索");
         println!(
             "二次（热缓存）：{} ms，{} 条命中",
             start.elapsed().as_millis(),
