@@ -55,8 +55,12 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
 - 远端：`origin` = `gitee.com/argustang/omp-desktop`（发布平台）；
   `github` = `github.com/DearTang/omp-desktop`（私有镜像）。
 
-镜像推送**不在**自动流水线内：脚本只推 `origin`（Gitee）。需要同步镜像时手动
-`git push github main --tags`，或先确认这一步是否还需要保留。
+镜像推送**按令牌门禁**：仓库同时有 `github` 远端、且脚本能取到 GitHub 令牌
+（`$GITHUB_TOKEN` / `$GH_TOKEN` / 仓库根 `.github-token.json`）时，`push` 与 `clear`
+两步顺带把 `main` 与当版 tag 推到镜像；取不到令牌则跳过并打印原因，不报错。
+令牌只用于拼认证头经环境变量交给 git 子进程，不进 argv、不写 `.git/config`、不打印。
+镜像推送失败**不阻断**发布（Gitee 是主通道），输出以 `【镜像未同步】` 标出，
+修好后重跑 `push` 补齐。GitHub 侧不建 Release，只同步 git 引用。
 
 令牌值**绝不**读取、打印、转述或写进 commit；脚本自己从环境变量/文件读。
 缺失时**停在该步**问用户如何创建并放置，不要虚构，也不要继续注定失败的推送。
@@ -112,6 +116,7 @@ Gitee 发布。每步开始时先报幕（保持透明）。脚本的每一步�
    「安装包有、仓库没有」的错位版本。commit `release: vX.Y.Z`，push `origin main`，
    打 tag `vX.Y.Z` 一并推送。推送前脚本会再 fetch 一次，远端领先则停下。
    宿主分类器可能拦截默认分支推送 → 请用户授权或让用户自己 push。
+   有 `github` 远端与令牌时，同一步顺带同步镜像（见上文「前置条件」）。
 6. **发布 Release** — `node scripts/publish-gitee-release.mjs <version> <notes文件>`
    （自动附上本机构建的发布产物，内置网络重试）。报告 release URL；失败如实报告。
    - **渠道区分**：脚本按扩展名识别产物——`*-setup.exe`（Windows NSIS）或 `*.deb`
