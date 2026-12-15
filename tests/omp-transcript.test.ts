@@ -150,7 +150,7 @@ describe('RPC 错误日志', () => {
     const pending = session.request('get_state', {}, 1000)
     await expect(pending).rejects.toThrow('pipe closed')
     expect(logged).toHaveBeenCalledWith('session', 'RPC stdin 写入失败', {
-      tabId: 'tab-rpc-stdin', requestType: 'get_state', requestId: 'ui-0',
+      operation: 'get_state', tabId: 'tab-rpc-stdin', requestType: 'get_state', requestId: 'ui-0',
       code: 'stdin_failed', message: 'pipe closed',
     })
     await vi.advanceTimersByTimeAsync(1000)
@@ -176,7 +176,7 @@ describe('RPC 错误日志', () => {
     await timedOutAssertion
 
     expect(logged).toHaveBeenCalledWith('session', 'RPC 响应失败', {
-      tabId: 'tab-rpc-timeout', requestType: 'get_messages_page', requestId: 'ui-0',
+      operation: 'get_messages_page', tabId: 'tab-rpc-timeout', requestType: 'get_messages_page', requestId: 'ui-0',
       code: 'session_busy', message: 'bad request',
     })
     expect(logged).toHaveBeenCalledWith('session', 'RPC 请求超时', expect.objectContaining({
