@@ -5,7 +5,7 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -816,6 +816,37 @@ pub fn version_probe_sync() -> String {
         }
         Err(error) => format!("探测失败：{error}"),
     }
+}
+
+/// 退出遥测等路径复用最近一次版本探测结果，避免每次同步 `omp --version` 阻塞。
+const VERSION_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn probe_with_cache(
+    cache: &std::sync::Mutex<Option<(String, Instant)>>,
+    now: Instant,
+    probe: impl FnOnce() -> String,
+) -> String {
+    // 探测全程持锁（单飞）：多个会话同时退出时只 spawn 一次 `omp --version`，
+    // 其余线程等缓存写回后直接复用。
+    let Ok(mut guard) = cache.lock() else {
+        return probe();
+    };
+    if let Some((value, at)) = guard.as_ref() {
+        if now.saturating_duration_since(*at) < VERSION_PROBE_CACHE_TTL {
+            return value.clone();
+        }
+    }
+    let probed = probe();
+    *guard = Some((probed.clone(), now));
+    probed
+}
+
+static VERSION_PROBE_CACHE: std::sync::LazyLock<std::sync::Mutex<Option<(String, Instant)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// 带 60 秒缓存的版本探测（成功与失败都缓存，避免退出路径反复超时等待）。
+pub fn version_probe_cached() -> String {
+    probe_with_cache(&VERSION_PROBE_CACHE, Instant::now(), version_probe_sync)
 }
 
 /* ---------- 静默更新 ---------- */
@@ -3579,6 +3610,55 @@ mod tests {
         // 冷启动要落位约 190MB 原生二进制；沿用 10 秒会把「慢」判成「坏」并误触发回滚
         assert!(HEALTH_PROBE_TIMEOUT > VERSION_TIMEOUT);
         assert!(HEALTH_PROBE_TIMEOUT >= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn version_probe_cache_reuses_within_ttl_and_refreshes_after() {
+        let cache = std::sync::Mutex::new(None);
+        let start = Instant::now();
+        let mut calls = 0;
+        let first = probe_with_cache(&cache, start, || {
+            calls += 1;
+            format!("omp 19.6.{calls}（退出码 Some(0)）")
+        });
+        assert_eq!(first, "omp 19.6.1（退出码 Some(0)）");
+        let second = probe_with_cache(&cache, start + Duration::from_secs(30), || {
+            calls += 1;
+            format!("omp 19.6.{calls}（退出码 Some(0)）")
+        });
+        assert_eq!(second, first);
+        assert_eq!(calls, 1);
+        let third = probe_with_cache(&cache, start + VERSION_PROBE_CACHE_TTL + Duration::from_secs(1), || {
+            calls += 1;
+            format!("omp 19.6.{calls}（退出码 Some(0)）")
+        });
+        assert_eq!(third, "omp 19.6.2（退出码 Some(0)）");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn version_probe_cache_single_flights_concurrent_callers() {
+        let cache = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let run = || {
+                let cache = std::sync::Arc::clone(&cache);
+                let calls = std::sync::Arc::clone(&calls);
+                scope.spawn(move || {
+                    probe_with_cache(&cache, start, || {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(20));
+                        "omp 19.6.1".to_string()
+                    })
+                })
+            };
+            let first = run();
+            let second = run();
+            assert_eq!(first.join().unwrap(), "omp 19.6.1");
+            assert_eq!(second.join().unwrap(), "omp 19.6.1");
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /* ---------- omp gc 的 argv 白名单 ---------- */

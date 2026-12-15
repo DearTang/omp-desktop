@@ -111,19 +111,20 @@ function nextTypeCode(existing: string[]): string {
   return `type-${index}`
 }
 
+type BuiltinItem = { key: string; icon: string; label: string; prompt: string; requiresProjectFiles?: string[] }
+
+const toBuiltinItem = (def: { key: string; icon: string; label: { zh: string }; prompt: { zh: string }; requiresProjectFiles?: string[] }): BuiltinItem => ({
+  key: def.key,
+  icon: def.icon,
+  label: def.label.zh,
+  prompt: def.prompt.zh,
+  requiresProjectFiles: def.requiresProjectFiles,
+})
+
 /** 某作用域的内置提示词（global = 通用助手；内置三类 = 各自清单；用户自建类型无内置） */
-function builtinsOf(scope: PromptScope): Array<{ key: string; icon: string; label: string; prompt: string }> {
-  if (scope === 'global') {
-    return [COMMON_QUICK_PROMPT, MANUAL_QA_QUICK_PROMPT].map((def) => ({
-      key: def.key,
-      icon: def.icon,
-      label: def.label.zh,
-      prompt: def.prompt.zh,
-    }))
-  }
-  if (scope === 'dev' || scope === 'design' || scope === 'daily') {
-    return (QUICK_PROMPTS[scope] ?? []).map((def) => ({ key: def.key, icon: def.icon, label: def.label.zh, prompt: def.prompt.zh }))
-  }
+function builtinsOf(scope: PromptScope): BuiltinItem[] {
+  if (scope === 'global') return [COMMON_QUICK_PROMPT, MANUAL_QA_QUICK_PROMPT].map(toBuiltinItem)
+  if (scope === 'dev' || scope === 'design' || scope === 'daily') return (QUICK_PROMPTS[scope] ?? []).map(toBuiltinItem)
   return []
 }
 
@@ -258,8 +259,15 @@ export function customEntriesOf(
 export function orderedBuiltinsOf(
   store: { disabledBuiltin: string[]; builtinOrder: string[]; builtinEdits: Record<string, BuiltinEdit> },
   scope: PromptScope,
+  /**
+   * 当前工作区里「文件门槛已满足」的内置 key。给了就过滤掉 requiresProjectFiles
+   * 未满足的项；不给（设置页、排序面板）保留全部，否则那些条目无处可编辑。
+   */
+  satisfied?: ReadonlySet<string>,
 ): Array<{ key: string; icon: string; label: string; prompt: string; enabled: boolean }> {
-  const builtins = builtinsOf(scope)
+  const builtins = satisfied
+    ? builtinsOf(scope).filter((item) => !item.requiresProjectFiles?.length || satisfied.has(item.key))
+    : builtinsOf(scope)
   const order = store.builtinOrder
   const sorted = [
     ...builtins.filter((item) => order.includes(item.key)).sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key)),
@@ -299,9 +307,9 @@ function isShowable(item: { prompt: string }): boolean {
  * 输入区 chip 一排下来第一个就是它，不用在十几个通用项里翻。
  * 解析结果与排序面板都基于它，避免两处各写一遍导致「列表少一批条目」。
  */
-function entriesOf(store: PromptStateLike, type: string, cwd?: string): ResolvedPrompt[] {
+function entriesOf(store: PromptStateLike, type: string, cwd?: string, satisfied?: ReadonlySet<string>): ResolvedPrompt[] {
   const toBuiltin = (scope: PromptScope): ResolvedPrompt[] =>
-    orderedBuiltinsOf(store, scope).map((item) => ({
+    orderedBuiltinsOf(store, scope, satisfied).map((item) => ({
       id: item.key,
       key: item.key,
       icon: item.icon,
@@ -332,8 +340,13 @@ function entriesOf(store: PromptStateLike, type: string, cwd?: string): Resolved
  * sessionOrder 排序（启停在此过滤）。cwd 给定时追加该项目的项目级提示词——
  * 欢迎页也属于某个项目，新建任务态同样走这条（两端条目一致，用户不必背两套清单）。
  */
-export function resolvedPrompts(store: PromptStateLike, type: string, cwd?: string): ResolvedPrompt[] {
-  return sortBySessionOrder(entriesOf(store, type, cwd), store.sessionOrder).filter(
+export function resolvedPrompts(
+  store: PromptStateLike,
+  type: string,
+  cwd?: string,
+  satisfied?: ReadonlySet<string>,
+): ResolvedPrompt[] {
+  return sortBySessionOrder(entriesOf(store, type, cwd, satisfied), store.sessionOrder).filter(
     (item) => item.enabled && isShowable(item),
   )
 }
@@ -343,6 +356,11 @@ export function resolvedPrompts(store: PromptStateLike, type: string, cwd?: stri
  * 与 resolvedPrompts 的区别是**不过滤**停用与空白条目——排序是一次性维护整条序列，
  * 停用的条目也要能在列表里被拖到想要的位置（未出现的条目保存时保留原有相对顺序）。
  */
-export function sortCandidatesOf(store: PromptStateLike, type: string, cwd?: string): ResolvedPrompt[] {
-  return sortBySessionOrder(entriesOf(store, type, cwd), store.sessionOrder)
+export function sortCandidatesOf(
+  store: PromptStateLike,
+  type: string,
+  cwd?: string,
+  satisfied?: ReadonlySet<string>,
+): ResolvedPrompt[] {
+  return sortBySessionOrder(entriesOf(store, type, cwd, satisfied), store.sessionOrder)
 }

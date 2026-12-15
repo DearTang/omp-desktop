@@ -45,6 +45,20 @@ describe('提示词管理 store', () => {
     expect(resolvedPrompts(store.$state, 'dev').some((entry) => entry.id === 'manual-qa-test')).toBe(false)
   })
 
+  it('带文件门槛的内置项：门槛未满足时不出现在输入区，设置页仍可维护', () => {
+    const store = useOmpPromptsStore()
+    const satisfied = new Set(['manual-qa-test'])
+    const empty = new Set<string>()
+
+    expect(resolvedPrompts(store.$state, 'dev', '/repo/a', satisfied).some((item) => item.id === 'manual-qa-test')).toBe(true)
+    expect(resolvedPrompts(store.$state, 'dev', '/repo/a', empty).some((item) => item.id === 'manual-qa-test')).toBe(false)
+    // 没有门槛的条目不受影响
+    expect(resolvedPrompts(store.$state, 'dev', '/repo/a', empty).some((item) => item.id === 'common-assist')).toBe(true)
+    // 不传集合 = 不过滤（设置页 / 排序面板要能看到并编辑它）
+    expect(orderedBuiltinsOf(store.$state, 'global').map((item) => item.key)).toEqual(['common-assist', 'manual-qa-test'])
+    expect(sortCandidatesOf(store.$state, 'global', undefined, empty).map((item) => item.id)).toEqual(['common-assist'])
+  })
+
   it('内置提示词可编辑与启停：覆盖文案生效、停用后不再出现在解析结果里', () => {
     const store = useOmpPromptsStore()
     store.updateBuiltin('common-assist', { label: '我的助手', prompt: '请先读项目说明' })

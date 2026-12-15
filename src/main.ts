@@ -76,8 +76,8 @@ app.config.errorHandler = (err, instance, info) => {
     'vue',
     `组件异常：${info}${component ? `（${component}）` : ''}`,
     err instanceof Error
-      ? { component, name: err.name, message: err.message, stack: err.stack }
-      : { component, detail: String(err) },
+      ? { operation: component ?? 'component_error', component, name: err.name, message: err.message, stack: err.stack }
+      : { operation: component ?? 'component_error', component, detail: String(err) },
   )
 }
 app.config.warnHandler = (msg, instance, trace) => {

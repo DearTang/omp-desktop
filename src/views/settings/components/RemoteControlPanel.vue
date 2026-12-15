@@ -165,7 +165,7 @@ async function renderQr(url: string): Promise<void> {
       color: { dark: '#111114', light: '#ffffff' },
     })
   } catch (error) {
-    logError('remote', '生成二维码失败', { message: String(error) })
+    logError('remote', '生成二维码失败', { operation: 'qr_render', message: String(error) })
     qrDataUrl.value = ''
   }
 }
@@ -186,7 +186,7 @@ async function load(): Promise<void> {
   try {
     apply(await remoteSnapshot())
   } catch (error) {
-    logError('remote', '读取远程控制状态失败', { message: String(error) })
+    logError('remote', '读取远程控制状态失败', { operation: 'status_read', message: String(error) })
   }
 }
 

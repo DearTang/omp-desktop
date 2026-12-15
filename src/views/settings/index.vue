@@ -169,7 +169,7 @@ async function changeLogRetention(days: number): Promise<void> {
   } catch (error) {
     settings.logRetentionDays = previous
     const message = error instanceof Error ? error.message : String(error)
-    logError('settings', '日志保留天数设置失败', { message })
+    logError('settings', '日志保留天数设置失败', { operation: 'log_retention_save', message })
     toast(message, { type: 'warning' })
   }
 }
@@ -286,7 +286,7 @@ async function promptProxyRestart(): Promise<void> {
     restarted = true
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    logError('settings', '重启应用失败', { message })
+    logError('settings', '重启应用失败', { operation: 'app_restart', message })
     toast(message, { type: 'warning' })
   } finally {
     // 选了「稍后」或重启调用失败都要留痕；重启成功后进程会重建，这个标记自然消失
@@ -305,7 +305,7 @@ async function saveProxySettings(): Promise<boolean> {
     persisted = true
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    logError('settings', '网络代理保存失败', { message })
+    logError('settings', '网络代理保存失败', { operation: 'proxy_save', message })
     toast(message, { type: 'warning' })
   } finally {
     proxySaving.value = false
@@ -394,6 +394,7 @@ void proxySettingsGet()
     // 读不到就不放开开关：此时草稿是空默认值，写回会把磁盘上的配置整份覆盖；
     // 而读命令本身不可用（缺注册/后端损坏）时保存同样会失败，放开也只是给假入口
     logError('settings', '网络代理配置读取失败', {
+      operation: 'proxy_load',
       message: error instanceof Error ? error.message : String(error),
     })
     proxyLoadFailed.value = true
@@ -431,7 +432,7 @@ async function toggleAutostart(value: string | number | boolean): Promise<void> 
     autostartOn.value = enable
     toast(enable ? t('omp.autostartOn') : t('omp.autostartOff'), { type: 'success' })
   } catch (error) {
-    logError('settings', '开机自启动设置失败', { message: error instanceof Error ? error.message : String(error) })
+    logError('settings', '开机自启动设置失败', { operation: 'autostart_save', message: error instanceof Error ? error.message : String(error) })
     toast(error instanceof Error ? error.message : t('omp.autostartFailed'), { type: 'warning' })
   }
 }

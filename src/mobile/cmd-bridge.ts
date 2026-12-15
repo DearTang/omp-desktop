@@ -327,7 +327,7 @@ function dispatchEventToHandlers(channel: string, payload: Record<string, unknow
     } catch (error) {
       // 单个 handler 抛错不能连坐同通道其他订阅者；回传桌面落盘。
       void import('@/services/logger').then(({ logError }) => {
-        logError('bridge', `远程事件 ${channel} 处理器异常`, { message: String(error) })
+        logError('bridge', `远程事件 ${channel} 处理器异常`, { operation: 'remote_event_handler', message: String(error) })
       }).catch(() => undefined)
     }
   }

@@ -4,6 +4,7 @@ import { isTauriRuntime, listenChannel } from '@/api/omp/bridge'
 import type { QuotaBroadcast, QuotaQueryTrace, QuotaSnapshot, QuotaSource } from '@/api/omp/types'
 import { defaultBaseUrlForPreset, snapshotDrained, suggestQuotaPreset } from '@/utils/quota'
 import { evaluateQuotaDrain } from '@/services/omp/auto-switch'
+import { isProviderUsable, liveProviderIds } from '@/config/ompProviders'
 import { useOmpSettingsStore } from './omp-settings'
 
 /**
@@ -117,6 +118,17 @@ async function captureTemplateOf(source: QuotaSource): Promise<string> {
   }
 }
 
+/** 当前设置下的供应商可用性判定（disabled 名单 ∪ 真实存在的供应商清单） */
+function usableProviderCheck(): (providerId: string) => boolean {
+  const settings = useOmpSettingsStore()
+  const live = liveProviderIds(settings)
+  return (providerId) =>
+    isProviderUsable(providerId, {
+      disabled: settings.disabledProviders,
+      liveProviders: live,
+    })
+}
+
 export const useQuotaStore = defineStore('omp-quota', {
   state: (): QuotaState => ({
     sources: [],
@@ -126,9 +138,19 @@ export const useQuotaStore = defineStore('omp-quota', {
     lastFetchedAt: 0,
   }),
   getters: {
-    /** 启用的源 */
+    /**
+     * 真正参与查询与展示的源：已启用 ∩ 供应商仍可用。
+     *
+     * 配额是按供应商记账的，但「这家还在不在用」由模型管理决定：供应商被禁用或
+     * 整个删掉之后，它的配额源配置还留在磁盘上，球 / 面板 / 托盘会继续展示一家
+     * 用户明确关掉的供应商，甚至能被点成默认供应商。所以过滤放在这里，
+     * 轮询、广播、托盘菜单三处共用同一个名单。
+     */
     enabledSources(state): QuotaSource[] {
-      return state.sources.filter((source) => source.enabled && source.providerId.trim())
+      const usable = usableProviderCheck()
+      return state.sources.filter(
+        (source) => source.enabled && source.providerId.trim() && usable(source.providerId),
+      )
     },
     /**
      * 生效的默认供应商：用户在模型管理里点亮的「默认供应商」优先；
@@ -141,23 +163,33 @@ export const useQuotaStore = defineStore('omp-quota', {
       if (explicit && enabled.some((source) => source.providerId === explicit)) return explicit
       return enabled[0]?.providerId ?? ''
     },
-    /** 默认供应商排最前，其余保持配置顺序 */
+    /**
+     * 默认供应商排最前，其余保持配置顺序。
+     *
+     * 与 enabledSources 同名单：广播消费端已经筛过一轮，这里再按当前名单筛一次——
+     * 用户在设置里刚禁用某家时不会等下一次广播才从球/面板消失。
+     */
     orderedSnapshots(state): QuotaSnapshot[] {
       const primary = this.primaryProviderId
-      return Object.values(state.snapshots).sort((a, b) => {
-        if (a.providerId === primary) return -1
-        if (b.providerId === primary) return 1
-        return 0
-      })
+      const usable = usableProviderCheck()
+      return Object.values(state.snapshots)
+        .filter((snapshot) => usable(snapshot.providerId))
+        .sort((a, b) => {
+          if (a.providerId === primary) return -1
+          if (b.providerId === primary) return 1
+          return 0
+        })
     },
     /** 默认供应商快照：球与面板默认展示它 */
     primarySnapshot(): QuotaSnapshot | null {
+      // 从过滤后的列表里取：直接读 state.snapshots 会绕过供应商可用性判定
+      const ordered = this.orderedSnapshots
       const primary = this.primaryProviderId
-      return (primary && this.snapshots[primary]) || this.orderedSnapshots[0] || null
+      return ordered.find((snapshot) => snapshot.providerId === primary) ?? ordered[0] ?? null
     },
-    /** 有没有任何可用数据（决定球上要不要转脉冲点） */
-    hasAny(state): boolean {
-      return Object.values(state.snapshots).some((snapshot) => snapshot.metrics.length > 0)
+    /** 有没有任何可用数据（决定球上要不要转脉冲点）；按过滤后的名单算 */
+    hasAny(): boolean {
+      return this.orderedSnapshots.some((snapshot) => snapshot.metrics.length > 0)
     },
   },
   actions: {
@@ -194,8 +226,15 @@ export const useQuotaStore = defineStore('omp-quota', {
       void listenChannel('quota://updated', (payload) => {
         const broadcast = payload as unknown as QuotaBroadcast | null
         if (!broadcast?.snapshots?.length) return
+        // Rust 侧 `quota_refresh_all` 不掌握前端禁用名单（它只读磁盘上的源配置），
+        // 所以载荷里仍可能带着被禁用 / 已删除的供应商。消费端按同一份名单再筛一次：
+        // 不筛的话点一次「刷新」就会把刚隐藏的那家顶回球和面板。
+        const usable = usableProviderCheck()
         const next: Record<string, QuotaSnapshot> = {}
-        for (const snapshot of broadcast.snapshots) next[snapshot.providerId] = snapshot
+        for (const snapshot of broadcast.snapshots) {
+          if (!usable(snapshot.providerId)) continue
+          next[snapshot.providerId] = snapshot
+        }
         this.snapshots = next
         this.lastFetchedAt = Date.now()
       }).then((off) => {

@@ -18,12 +18,20 @@
  *
  * 纯函数：调用方（工作台）负责把设置读出来传进去，逻辑本身可单测。
  */
+import { isSelectorProviderDisabled } from '@/config/ompProviders'
 
 export interface SessionSpawnModelInput {
   /** 恢复的历史会话 id（空 = 新会话） */
   resumeId?: string
   /** 设置里的默认模型选择器（`provider/id`；空 = 交给 omp 自己挑） */
   defaultModel: string
+  /**
+   * 被禁用的供应商 id（`settings.disabledProviders`）。
+   *
+   * 下发前过一道：禁用只影响桌面端的选择界面，指向它的默认模型 / 自动切换登记
+   * 都还留着原值。不在这里拦，用户禁用了那家、新会话照样用它启动。
+   */
+  disabledProviders?: readonly string[]
   /** 设置里的默认思考等级（空 = 不传该 flag） */
   defaultThinking: string
   /**
@@ -99,13 +107,40 @@ export function usableRecordedModel(recorded: string, knownSelectors: readonly s
 
 /** 计算 `start()` 要传的 model / thinking（见文件头：恢复会话一律留空给 omp 还原） */
 export function sessionSpawnModelArgs(input: SessionSpawnModelInput): SessionSpawnModelArgs {
+  // 被禁用供应商名下的模型一律不下发：选择界面已经过滤，但默认模型 / 自动切换登记
+  // 仍留着原值，不拦就是「禁用了还在用」。恢复会话尤其不能只是省略 --model：
+  // 那会让 omp 从会话文件把同一个禁用模型还原回来。
+  // 裸 id 的归属不明（ompid 与 provider 同名），放行——与 filterDisabledSelectors 同口径。
+  const disabled = input.disabledProviders ?? []
+  const usable = (selector: string | undefined): string => {
+    const trimmed = (selector ?? '').trim()
+    if (!trimmed) return ''
+    return isSelectorProviderDisabled(trimmed, disabled) ? '' : trimmed
+  }
+  const defaultUsable = usable(input.defaultModel)
   if (!input.resumeId) {
     return {
-      model: input.defaultModel || undefined,
+      model: defaultUsable || undefined,
       thinking: input.defaultThinking || undefined,
     }
   }
-  if (input.forceModel) return { model: input.forceModel }
+  const recordedUsable = (): string => {
+    if (!input.recordedModel || !input.knownSelectors?.length) return ''
+    const normalized = normalizeRecordedSelector(input.recordedModel, input.knownSelectors)
+    if (!normalized || !input.knownSelectors.includes(normalized)) return ''
+    return usable(normalized)
+  }
+  if (input.forceModel) {
+    const forced = usable(input.forceModel)
+    if (forced) return { model: forced }
+    const recorded = recordedUsable()
+    if (recorded) return { model: recorded }
+    return defaultUsable ? { model: defaultUsable } : {}
+  }
+  // 目录尚未加载 / 不含记录值时也要拦：只带 --resume 会让 omp 从会话文件还原禁用模型
+  if (input.recordedModel && isSelectorProviderDisabled(input.recordedModel, disabled)) {
+    return defaultUsable ? { model: defaultUsable } : {}
+  }
   // 恢复会话：只覆盖「会话模型已失效」这一种已知失败，其余交给 omp 自己还原。
   //
   // 记录值在目录里存在时，显式传给 --model（归一成目录的真实写法）：
@@ -130,7 +165,12 @@ export function sessionSpawnModelArgs(input: SessionSpawnModelInput): SessionSpa
   // 「会话模型已失效」回退，那里有失败提示与重试。
   if (input.recordedModel && input.knownSelectors?.length) {
     const normalized = normalizeRecordedSelector(input.recordedModel, input.knownSelectors)
-    if (normalized && input.knownSelectors.includes(normalized)) return { model: normalized }
+    if (normalized && input.knownSelectors.includes(normalized)) {
+      const usableNormalized = usable(normalized)
+      if (usableNormalized) return { model: usableNormalized }
+      // 记录模型所属供应商被禁用：省略 --model 会让 omp 还原它，改用可用的默认模型覆盖
+      return defaultUsable ? { model: defaultUsable } : {}
+    }
   }
   return {}
 }

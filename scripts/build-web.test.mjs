@@ -89,6 +89,56 @@ test('构建后自动把双端 SourceMap 移出 dist 私有归档，并可按 bu
   }
 })
 
+test('剥离构建 hash 的遥测坐标可按归档 map 的 hash 文件名反解', async () => {
+  const root = await fixture()
+  const sampleMap = {
+    version: 3,
+    sources: ['../../src/views/Workbench.vue'],
+    names: ['sendPrompt'],
+    mappings: 'AASGA,YAUF',
+  }
+  try {
+    const targetDir = join(root, '.sourcemaps', '2.8.3-test', 'desktop', 'assets')
+    mkdirSync(targetDir, { recursive: true })
+    writeFileSync(join(targetDir, 'Workbench-BNBX9-Ys.js.map'), JSON.stringify(sampleMap))
+
+    const resolved = resolveTelemetryLocation({
+      root,
+      buildId: '2.8.3-test',
+      location: 'assets/Workbench.js:1:13',
+      target: 'desktop',
+    })
+    assert.deepEqual(
+      { source: resolved?.source, line: resolved?.line, column: resolved?.column },
+      { source: 'src/views/Workbench.vue', line: 20, column: 2 },
+    )
+    assert.equal(resolved?.mapPath.endsWith('Workbench-BNBX9-Ys.js.map'), true)
+
+    // 多个候选必须报歧义，不能随意挑一个
+    writeFileSync(join(targetDir, 'Workbench-ABCDEFGH.js.map'), JSON.stringify(sampleMap))
+    assert.throws(
+      () =>
+        resolveTelemetryLocation({
+          root,
+          buildId: '2.8.3-test',
+          location: 'assets/Workbench.js:1:13',
+        }),
+      /多个候选归档 SourceMap/,
+    )
+
+    // 原名 map 存在时优先使用原名
+    writeFileSync(join(targetDir, 'Workbench.js.map'), JSON.stringify(sampleMap))
+    const direct = resolveTelemetryLocation({
+      root,
+      buildId: '2.8.3-test',
+      location: 'assets/Workbench.js:1:13',
+    })
+    assert.equal(direct?.mapPath.endsWith('Workbench.js.map'), true)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('移动端构建失败时立即清理桌面端已生成的 SourceMap，避免产物残留', async () => {
   const root = await fixture()
   try {

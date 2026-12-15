@@ -8,7 +8,10 @@
 - `app_start` / `app_exit`：启动与正常退出；`app_start` 附带低基数系统环境标签 `osVersion`（如 `win-10.0.26100`、`linux-ubuntu-24.04-wayland`）。
 - `app_crash`：上次异常退出次数或 Rust panic 事件，仅含次数、封闭原因（`panic` / `unclean_exit`）、可选脱敏静态坐标（`src/...:行号`）、16 位聚类指纹与 `osVersion`。Linux 下通过 `/proc/<pid>/stat` 与 `/proc/stat` 判定进程存活与开机时刻，消除正常关机误报。
 - `update_check` / `update_result`：更新检查与固定分类结果，不含下载地址或原始错误。
-- `app_error`：仅含白名单错误分类、阶段、可选静态动作名（如 Tauri 命令名、Vue 组件名、CSP 指令或 Rust 内部故障点名）、封闭原因枚举、脱敏应用内静态相对坐标（`assets/...:行:列` / `src/...:行号`）、16 位聚类指纹、低基数 `osVersion`、可选 HTTP 状态/可重试标记与聚合次数。
+- `app_error`：仅含白名单错误分类、阶段、可选静态动作名/操作名（如 Tauri 命令名、Vue 组件名、CSP 指令、资源标签或 `session_failed`）、封闭原因枚举（21 项，含 `resource_load`）、脱敏应用内静态相对坐标（`assets/...:行:列` / `src/...:行号`，资源文件名的构建 hash 段会被剥离以保持跨版本稳定；IPC 命令失败从调用栈提取业务帧，原始堆栈不上报）、低基数 `osVersion`、可选 HTTP 状态/可重试标记、受控定位维度 `component`、`operation`、`errorType`、`errorCode`、`windowLabel`、`resourceKind`、`resourceScheme`（枚举/短 ASCII 白名单）与聚合次数。事件为 `schemaVersion=2`，聚类指纹使用 `sha256("v2|app_error|component|operation|reason")[:16]`，不包含 `buildId`/`location`/时间，跨版本合并同一类异常；客户端内部按「指纹 + 窗口 + 资源类别/协议」拆分聚合行，各维度分别累计次数，合并时保留首条定位并补写缺失字段。
+- `omp_session_exit`（v2）：除 `exitCode`（0..255 或 null）外，新增 `exitStatus`（`normal`/`nonzero`/`out_of_range`/`unknown`）与 `exitCodeHex`（原始退出码小写十六进制，≤8 位），越界退出码仍可定位。`startupPhase=ready` 后的非零退出判 `unclean_exit`（启动阶段仍 `startup_failed`，明确错误文案优先）；`ompVersion` 从探测输出中提取点分版本，退出路径复用 60 秒缓存。
+- 辅助窗口（悬浮球/悬浮面板/桌宠/桌面活动窗）允许调用 `telemetry_record_error` 与 `telemetry_health_note`，其错误同样进入封闭白名单；前端限流/丢弃计数经 `telemetry_health` 小时窗口上报，不再静默丢失；健康桶在每小时、启动首次 flush 前与退出 flush 前结算。
+- 服务端接收端要求 v2 封闭白名单先于客户端上线：新增字段由服务端 `app_error`/`omp_session_exit` 校验白名单与客户端契约同步维护，禁止 `message`、`stack`、URL、路径与原始错误串进入遥测。
 
 统计以服务端 `count(distinct visitor)` 为准，同一安装跨多次启动不会重复计数。重装系统、清理应用数据或更换设备会生成新安装 ID，因此结果是去重安装数，不是严格自然人人数；完全离线期间不会上报。
 
@@ -65,11 +68,22 @@ OMP_TELEMETRY_ALLOW_TEST=1
 - `OMP_TELEMETRY_KEY` 从 OmniDo 的 analytics「接入信息」获取，不提交到仓库。
 - 这个入口用根证书而不是 pin：pin 只匹配叶证书，续期换密钥后已安装的客户端会永久停报。
 - `OMP_TELEMETRY_ALLOW_TEST=1` 可省略；写上后本机打出的测试包会以 `test` 渠道真实上报。
+  临时打一次带遥测的测试包不必改这个文件，直接给环境变量即可：
+  `OMP_TELEMETRY_ALLOW_TEST=1 pnpm tauri:build:test`（`build.rs` 优先读环境变量，读不到才回落该文件）。
 - CA 私钥保留在服务器，不进客户端安装包。
 
 改完证书或端点后复验：`cargo test --manifest-path src-tauri/Cargo.toml telemetry -- --ignored live_flush`，会真实发送一条 `app_start`。
 
 ## 异常分析与前端坐标反解
+
+事件白名单的人读副本在 `docs/telemetry-v2-contract.md`，与服务端校验实现对照使用；
+`telemetry_v2::tests::contract_doc_values_are_accepted_by_validate` 会在文档漏写枚举值时失败，
+避免两端白名单漂移。
+
+定位粒度由 `operation` 决定：指纹是 `sha256("v2|event|component|operation|reason")`，
+同一 `scope` 下不带 `operation` 的错误会塌缩成一个指纹。因此**每个 `logError` 调用点都要带
+静态 `operation`**（命令名、组件名、动作名等短 ASCII 标识），新增调用点缺它会显著降低
+聚类可读性。
 
 - OmniDo `analytics` 服务端提供「异常诊断」面板与对应查询接口：`/actions/errors`（按平台、架构、版本、发布渠道、事件类型与错误码交叉筛选的指纹聚类排行）、`/actions/error-detail`（单指纹按平台/版本/`buildId`/`osVersion` 下钻及脱敏样本）、`/actions/session-timeline`（单会话事件序列回溯）、`/actions/version-health`（跨版本崩溃率与错误率回归对比）、`/actions/error-digest`（供平台定时任务与脚本消费的结构化异常摘要）。
 - 前端正式构建（`pnpm build:web`）会以 `sourcemap: 'hidden'` 生成映射文件，并在构建结束前自动移出 `dist/` 与 `dist-mobile/` 私有归档至仓库根 `.sourcemaps/<buildId>/{desktop,mobile}/`（已被 `.gitignore` 忽略，绝不进入安装包或公网产物）。
@@ -78,6 +92,8 @@ OMP_TELEMETRY_ALLOW_TEST=1
 ```bash
 node scripts/resolve-telemetry-location.mjs <buildId> <assets/xxx.js:行:列> [--target desktop|mobile]
 ```
+
+遥测上报的坐标已剥离构建 hash（如 `assets/index.js:3:40`）：脚本先找同名 `index.js.map`，不存在时在归档目录匹配 `index-<8位hash>.js.map`（唯一匹配；多个候选报歧义）。原始坐标仍可直接传入。
 
 ## 本地状态与失败行为
 

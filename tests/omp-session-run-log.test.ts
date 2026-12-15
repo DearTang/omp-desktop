@@ -66,7 +66,7 @@ describe('回合生命周期', () => {
         reason: 'Rate limit reached',
       })
       expect(logged).toHaveBeenCalledWith('session', '会话运行失败', {
-        taskId: 't1', code: 429, reason: 'Rate limit reached', at: 2000,
+        taskId: 't1', code: 429, reason: 'Rate limit reached', at: 2000, action: 'session_failed',
       })
     } finally {
       logged.mockRestore()

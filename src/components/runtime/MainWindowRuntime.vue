@@ -62,10 +62,13 @@ const runtimeDisposers: Array<() => void> = []
 let disposed = false
 
 function reportFailure(scope: string, error: unknown): void {
+  // operation 用后台任务名（静态标识）：不带它时同一 scope 的所有失败会塌缩成一个指纹。
   logError(
     'runtime',
     `主窗口后台任务失败：${scope}`,
-    error instanceof Error ? { message: error.message, stack: error.stack } : String(error),
+    error instanceof Error
+      ? { operation: scope, message: error.message, stack: error.stack }
+      : { operation: scope, detail: String(error) },
   )
 }
 

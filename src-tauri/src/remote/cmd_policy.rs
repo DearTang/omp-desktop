@@ -138,6 +138,7 @@ const DENY: &[&str] = &[
     "telemetry_set",
     "telemetry_acknowledge",
     "telemetry_record_error",
+    "telemetry_health_note",
     // 桌面操作提示小窗：只在桌面端显示，远程端没有本地桌面
     "desktop_activity_show",
     "desktop_activity_latest",

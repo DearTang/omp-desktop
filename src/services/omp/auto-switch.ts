@@ -23,6 +23,7 @@ import { i18n } from '@/languages'
 import { toast } from '@/components/MyUI'
 import { useOmpAutoswitchStore, type AutoSwitchRule, type AutoSwitchTrigger } from '@/stores/modules/omp-autoswitch'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { isSelectorProviderDisabled } from '@/config/ompProviders'
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { allSessions } from './session-registry'
 import { setSystemLineListener } from './transcript'
@@ -85,6 +86,8 @@ export interface AutoSwitchRunResult {
   failed: number
   /** 是否同步改了默认模型 */
   primaryChanged: boolean
+  /** 未执行原因（如目标供应商被禁用）：手动执行据此给出准确提示 */
+  skipped?: 'provider-disabled'
 }
 
 /**
@@ -119,6 +122,23 @@ async function applyRule(
     primaryChanged: false,
   }
   if (!rule.toSelector) return result
+  // 目标模型属于被禁用的供应商：整条规则不执行。候选下拉已经过滤，但已保存的规则
+  // 仍留着原值——不拦就会把会话切到用户明确关掉的那家。
+  // 不自动改写规则（禁用可能只是临时的），只跳过并记录原因供手动执行提示。
+  if (isSelectorProviderDisabled(rule.toSelector, settings.disabledProviders)) {
+    result.skipped = 'provider-disabled'
+    if (forceLog) {
+      autoswitch.pushLog({
+        at: Date.now(),
+        rule: rule.name,
+        trigger,
+        from: fromText,
+        to: rule.toSelector,
+        sessions: 0,
+      })
+    }
+    return result
+  }
 
   // 未运行会话的候选集来自侧栏列表；首次执行（应用刚启动、还没加载过）时先拉一次，
   // 否则会把「列表还没加载」误判成「没有可切换的会话」。

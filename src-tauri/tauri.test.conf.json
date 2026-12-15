@@ -3,7 +3,6 @@
   "productName": "OMP Desktop Test",
   "mainBinaryName": "ompdesktop-test",
   "identifier": "com.argustang.ompdesktop.test",
-  "version": "0.0.0-test",
   "build": {
     "beforeBuildCommand": "pnpm build --mode test"
   },
@@ -18,5 +17,6 @@
         "startMenuFolder": "OMP Desktop Test"
       }
     }
-  }
+  },
+  "version": "2.10.0-test"
 }

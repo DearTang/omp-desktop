@@ -22,7 +22,11 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { disposeAllSessions, getTaskSession } from '@/services/omp/session-registry'
 
-const mocks = vi.hoisted(() => ({ toast: vi.fn() }))
+const mocks = vi.hoisted(() => ({
+  toast: vi.fn(),
+  // sendAgentInput 是所有 RPC 的唯一出口：保留真实实现，只借它记录写入顺序
+  sendAgentInput: vi.fn<(tabId: string, line: string) => Promise<void>>(),
+}))
 
 // toast 是 MyUI 的 re-export 绑定，spyOn 拿不到可替换的槽位，必须整模块 mock
 vi.mock('@/components/MyUI', async (importOriginal) => {
@@ -39,6 +43,12 @@ function sessionIdForTab(tabId: string): string {
   if (!id) mockSessionIds.set(tabId, (id = `mock-session-${tabId}`))
   return id
 }
+
+vi.mock('@/api/omp/commands', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/omp/commands')>()
+  mocks.sendAgentInput.mockImplementation(actual.sendAgentInput)
+  return { ...actual, sendAgentInput: mocks.sendAgentInput }
+})
 
 vi.mock('@/api/omp/bridge', async () => {
   const mock = await import('@/api/omp/mock')
@@ -104,6 +114,8 @@ async function mountWorkbench() {
   return { wrapper, router, pinia }
 }
 
+const REFRESH_TYPES = ['get_available_models', 'get_available_commands', 'get_session_stats']
+
 function welcomeText(wrapper: VueWrapper): string {
   const el = wrapper.find('.welcome-input textarea').element as HTMLTextAreaElement
   return el.value
@@ -112,6 +124,7 @@ function welcomeText(wrapper: VueWrapper): string {
 afterEach(() => {
   disposeAllSessions()
   mocks.toast.mockClear()
+  mocks.sendAgentInput.mockClear()
 })
 
 enableAutoUnmount(afterEach)
@@ -184,6 +197,39 @@ describe('新建任务入口（统一进欢迎态）', () => {
 
     expect(getTaskSession(String(router.currentRoute.value.query.task)), '应已建立会话进程').toBeTruthy()
     await vi.waitFor(() => expect(localStorage.getItem('omp.welcome-draft:F:\\projZ')).toBe(null), { timeout: 8000 })
+    wrapper.unmount()
+  })
+
+  it('首条消息先写入管道，模型/命令/统计刷新紧随其后（不被引擎的模型刷新挡住）', async () => {
+    localStorage.clear()
+    localStorage.setItem('omp.welcome-draft:F:\\projOrder', '首条消息')
+    const { wrapper, router } = await mountWorkbench()
+
+    await router.push({ path: '/workbench', query: { task: 'new', cwd: 'F:\\projOrder', t: '1' } })
+    await flushPromises()
+    await wrapper.find('.welcome-send-btn').trigger('click')
+    const writtenTypes = () => mocks.sendAgentInput.mock.calls.map(([, line]) => (JSON.parse(line) as { type: string }).type)
+    // 刷新在首条消息的管道写入返回后才发出：等三个都到齐再比顺序
+    await vi.waitFor(() => {
+      for (const type of REFRESH_TYPES) expect(writtenTypes()).toContain(type)
+    }, { timeout: 8000 })
+
+    const types = writtenTypes()
+    const promptAt = types.indexOf('prompt')
+    expect(promptAt, '应已发出首条消息').toBeGreaterThanOrEqual(0)
+    for (const type of REFRESH_TYPES) {
+      expect(types.indexOf(type), `${type} 应排在首条消息之后`).toBeGreaterThan(promptAt)
+    }
+    wrapper.unmount()
+  })
+
+  it('刷新后 URL 残留临时 taskId：回欢迎页，不把它当历史会话 resume', async () => {
+    localStorage.clear()
+    const { wrapper, router } = await mountWorkbench()
+    await router.push({ path: '/workbench', query: { task: 'new-1797305777753-8', cwd: 'F:\\projTmp', t: '1' } })
+    await flushPromises()
+    await vi.waitFor(() => expect(router.currentRoute.value.query.task).toBe('new'), { timeout: 4000 })
+    expect(wrapper.find('.welcome').exists(), '临时 id 无在册进程时应回欢迎态').toBe(true)
     wrapper.unmount()
   })
 

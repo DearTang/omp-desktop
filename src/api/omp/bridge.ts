@@ -97,7 +97,14 @@ export async function invokeCommand<T>(cmd: string, args?: EventPayload): Promis
     if (isExpectedFailure(cmd, err.message)) {
       logExpectedFailure(cmd, err.message)
     } else {
-      logError('invoke', `命令 ${cmd} 失败`, { command: cmd, message: err.message })
+      // name 让遥测按错误类型结构化归类（TypeError/AbortError…），不必靠文案正则猜。
+      // stack 供遥测提取调用点（脱敏为静态坐标）；message 仍按原样落日志。
+      logError('invoke', `命令 ${cmd} 失败`, {
+        command: cmd,
+        name: err.name,
+        message: err.message,
+        stack: new Error().stack,
+      })
     }
     throw err
   }
@@ -201,7 +208,7 @@ function dispatch(channel: string, payload: EventPayload): void {
     try {
       handler(payload)
     } catch (error) {
-      logError('bridge', `通道 ${channel} 的事件处理器抛错`, { message: String(error) })
+      logError('bridge', `通道 ${channel} 的事件处理器抛错`, { operation: 'event_handler', message: String(error) })
     }
   }
 }

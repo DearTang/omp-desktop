@@ -52,7 +52,7 @@ async function loadPrompts(): Promise<void> {
     if (seq !== promptsSeq) return
     prompts.value = []
     const reason = error instanceof Error ? error.message : String(error ?? '')
-    logError('palette', '历史提问清单加载失败', { message: reason })
+    logError('palette', '历史提问清单加载失败', { operation: 'prompt_list_load', message: reason })
   }
 }
 
@@ -192,7 +192,7 @@ function onSelect(item: CommandItem) {
   // 用户只看到「点了没反应」，连日志都没有
   void Promise.resolve(command.run()).catch((error) => {
     const reason = error instanceof Error ? error.message : String(error ?? '')
-    logError('palette', `命令执行失败：${item.id}`, { message: reason })
+    logError('palette', `命令执行失败：${item.id}`, { operation: 'command_run', message: reason })
     toast(t('common.actionFailed', { reason }), { type: 'error' })
   })
 }

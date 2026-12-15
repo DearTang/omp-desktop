@@ -694,6 +694,11 @@ export function telemetryRecordError(input: TelemetryErrorInput): Promise<void> 
   return invokeCommand<void>('telemetry_record_error', { input })
 }
 
+/** 前端限流/丢弃计数回传 Rust 遥测健康桶（按小时汇总后上报 telemetry_health）。 */
+export function telemetryHealthNote(metric: string, value: number): Promise<void> {
+  return invokeCommand<void>('telemetry_health_note', { metric, value })
+}
+
 /** 应用日志目录绝对路径（反馈弹窗展示 + 一键打开） */
 export function appLogDir(): Promise<string> {
   return invokeCommand<string>('app_log_dir')

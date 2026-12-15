@@ -97,7 +97,7 @@ async function refreshLocal(): Promise<void> {
   try {
     localSessions.value = await listSessions(1000, true)
   } catch (error) {
-    logError('sync', '读取本机会话失败', { message: String(error) })
+    logError('sync', '读取本机会话失败', { operation: 'local_session_read', message: String(error) })
   }
 }
 

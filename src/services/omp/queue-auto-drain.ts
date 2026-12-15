@@ -58,6 +58,7 @@ export async function evaluateQueueAutoDrainOnce(): Promise<void> {
         queue.restoreInScope(taskId, item)
         retryAfter.set(taskId, Date.now() + RETRY_BACKOFF_MS)
         logError('queue', '后台队列消息发送失败', {
+          operation: 'auto_drain',
           taskId,
           message: error instanceof Error ? error.message : String(error),
         })

@@ -153,7 +153,7 @@ export async function pushModelsQuietly(): Promise<void> {
     }
     logInfo('model-sync', `已推送（版本 ${report.revision}）`)
   } catch (error) {
-    logError('model-sync', `推送失败：${error instanceof Error ? error.message : String(error)}`)
+    logError('model-sync', `推送失败：${error instanceof Error ? error.message : String(error)}`, { operation: 'push' })
   }
 }
 
@@ -173,7 +173,7 @@ async function pullQuietly(): Promise<void> {
       await refreshAllSessionModels()
     }
   } catch (error) {
-    logError('model-sync', `拉取失败：${error instanceof Error ? error.message : String(error)}`)
+    logError('model-sync', `拉取失败：${error instanceof Error ? error.message : String(error)}`, { operation: 'pull' })
   }
 }
 

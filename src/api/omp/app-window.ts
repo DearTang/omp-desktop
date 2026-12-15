@@ -12,8 +12,13 @@ import { isTauriRuntime } from './bridge'
 import { logError } from '@/services/logger'
 
 /** 窗口操作失败一律吞掉并记日志：标题栏按钮点不动不该连带抛到调用方 */
-function reportFailure(action: string, error: unknown): void {
-  logError('window', `${action}失败`, error instanceof Error ? error.message : error)
+function reportFailure(operation: string, action: string, error: unknown): void {
+  // operation 用静态 ASCII 标识进遥测指纹；中文动作文案只进日志消息（非 ASCII 会被
+  // 动作白名单丢弃，等于没区分调用点）。
+  logError('window', `${action}失败`, {
+    operation,
+    message: error instanceof Error ? error.message : error,
+  })
 }
 
 async function currentWindow(): Promise<import('@tauri-apps/api/window').Window | null> {
@@ -26,7 +31,7 @@ export async function minimizeWindow(): Promise<void> {
   try {
     await (await currentWindow())?.minimize()
   } catch (error) {
-    reportFailure('最小化窗口', error)
+    reportFailure('window_minimize', '最小化窗口', error)
   }
 }
 
@@ -34,7 +39,7 @@ export async function closeWindow(): Promise<void> {
   try {
     await (await currentWindow())?.close()
   } catch (error) {
-    reportFailure('关闭窗口', error)
+    reportFailure('window_close', '关闭窗口', error)
   }
 }
 
@@ -51,7 +56,7 @@ export async function toggleMaximizeWindow(): Promise<boolean | null> {
     await appWindow.toggleMaximize()
     return await appWindow.isMaximized()
   } catch (error) {
-    reportFailure('切换最大化', error)
+    reportFailure('window_toggle_maximize', '切换最大化', error)
     return null
   }
 }
@@ -67,7 +72,7 @@ export async function toggleMaximizeWindow(): Promise<boolean | null> {
  */
 export async function watchWindowMaximized(onChange: (maximized: boolean) => void): Promise<() => void> {
   const appWindow = await currentWindow().catch((error) => {
-    reportFailure('获取窗口句柄', error)
+    reportFailure('window_get_handle', '获取窗口句柄', error)
     return null
   })
   if (!appWindow) return () => {}
@@ -76,7 +81,7 @@ export async function watchWindowMaximized(onChange: (maximized: boolean) => voi
     try {
       onChange(await appWindow.isMaximized())
     } catch (error) {
-      reportFailure('读取最大化状态', error)
+      reportFailure('window_read_maximized', '读取最大化状态', error)
     }
   }
 
@@ -86,7 +91,7 @@ export async function watchWindowMaximized(onChange: (maximized: boolean) => voi
       void sync()
     })
   } catch (error) {
-    reportFailure('监听窗口尺寸', error)
+    reportFailure('window_watch_resize', '监听窗口尺寸', error)
     return () => {}
   }
 }

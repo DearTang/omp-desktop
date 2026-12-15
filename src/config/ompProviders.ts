@@ -483,6 +483,121 @@ export function filterDisabledSelectors(
   })
 }
 
+/* ---------- 引用可用性判据（两层） ----------
+ * 「下拉里列什么」由上面的 filter* 管；「真正下发什么」由这里的判据管。
+ * 两层失效来源不同，判据必须分开：
+ * - 层 1 `provider-disabled`：供应商被模型管理里的电源开关关掉（localStorage）；
+ * - 层 2 `model-missing`：选择器在 omp 目录里查不到（删了模型 / 改名 / 供应商整个没了）。
+ * 层 2 依赖目录快照，**快照为空时一律跳过**——冷启动尚未拉目录时判「不存在」会把
+ * 所有引用误判成失效（与 usableRecordedModel 同款保守口径）。
+ */
+
+/** 选择器可用性：ok = 可用；其余两种即失效原因 */
+export type SelectorState = 'ok' | 'provider-disabled' | 'model-missing'
+
+/** `provider/id[:level]` 的供应商段；裸 id 返回空串（无从判断归属） */
+export function selectorProvider(selector: string): string {
+  const trimmed = selector.trim()
+  const slash = trimmed.indexOf('/')
+  return slash > 0 ? trimmed.slice(0, slash) : ''
+}
+
+/** 选择器所属供应商是否在禁用名单里（裸 id / 空串放行，与 filterDisabledSelectors 同口径） */
+export function isSelectorProviderDisabled(
+  selector: string,
+  disabled: ReadonlyArray<string>,
+): boolean {
+  const provider = selectorProvider(selector)
+  if (!provider) return false
+  return disabled.some((id) => id.trim() === provider)
+}
+
+/** 带思考档位后缀时，目录里可能只登记了裸 id（`:high` 是否属于 id 因供应商而异，两种都认） */
+function matchesKnownSelector(selector: string, known: ReadonlyArray<string>): boolean {
+  const lower = selector.toLowerCase()
+  if (known.some((item) => item.toLowerCase() === lower)) return true
+  const colon = lower.lastIndexOf(':')
+  if (colon <= lower.indexOf('/')) return false
+  const bare = lower.slice(0, colon)
+  return known.some((item) => item.toLowerCase() === bare)
+}
+
+export interface SelectorStateInput {
+  /** 被禁用的供应商 id（settings.disabledProviders） */
+  disabled: ReadonlyArray<string>
+  /** 可用模型选择器（settings.modelCatalog[].selector）；空 = 目录未加载，跳过缺失判定 */
+  knownSelectors: ReadonlyArray<string>
+}
+
+/**
+ * 判定一个模型选择器现在还能不能用。
+ *
+ * 裸 id（无 provider 段）返回 ok：归属不明时保守放行，与 filterDisabled* 同口径。
+ */
+export function selectorState(selector: string, input: SelectorStateInput): SelectorState {
+  const trimmed = selector.trim()
+  if (!trimmed) return 'ok'
+  const provider = selectorProvider(trimmed)
+  if (!provider) return 'ok'
+  if (isSelectorProviderDisabled(trimmed, input.disabled)) return 'provider-disabled'
+  const known = input.knownSelectors.filter((item) => item.trim())
+  if (known.length === 0) return 'ok'
+  return matchesKnownSelector(trimmed, known) ? 'ok' : 'model-missing'
+}
+
+export interface ProviderUsableInput {
+  /** 被禁用的供应商 id */
+  disabled: ReadonlyArray<string>
+  /** 当前真实存在的供应商 id（自定义清单 ∪ 目录快照）；空 = 清单未加载，跳过「不存在」判定 */
+  liveProviders: ReadonlyArray<string>
+}
+
+/**
+ * 供应商层面的可用性（配额球 / 面板 / 托盘用它筛源）。
+ *
+ * 与 selectorState 的差别：这里只问「这家还能不能用」，不关心具体模型。
+ * 配额按供应商记账，模型被删不影响这家还剩多少额度。
+ */
+export function isProviderUsable(providerId: string, input: ProviderUsableInput): boolean {
+  const id = providerId.trim()
+  if (!id) return false
+  if (input.disabled.some((item) => item.trim() === id)) return false
+  const live = input.liveProviders.filter((item) => item.trim())
+  if (live.length === 0) return true
+  return live.includes(id)
+}
+
+/** 判定供应商是否存在所需的两个清单（结构化入参：只依赖用到的那两个字段） */
+export interface ProviderSources {
+  providers: ReadonlyArray<{ id?: string }>
+  modelCatalog: ReadonlyArray<{ provider?: string }>
+  /** models.yml 清单是否已加载（false = 未加载，跳过「不存在」判定）；缺省按已加载处理 */
+  providersLoaded?: boolean
+  /** 目录快照是否已加载；缺省按 modelCatalog 非空判断 */
+  modelCatalogLoaded?: boolean
+}
+
+/**
+ * 当前真实存在的供应商 id（自定义清单 ∪ 目录快照）。
+ * 任一清单未加载时返回空数组：部分加载状态下「不在清单里」不等于「已删除」，
+ * 不能据此隐藏配额源或误报失效引用（只判禁用）。
+ */
+export function liveProviderIds(sources: ProviderSources): string[] {
+  if (sources.providersLoaded === false) return []
+  const catalogReady = sources.modelCatalogLoaded ?? sources.modelCatalog.length > 0
+  if (!catalogReady) return []
+  const ids = new Set<string>()
+  for (const provider of sources.providers) {
+    const id = provider.id?.trim()
+    if (id) ids.add(id)
+  }
+  for (const row of sources.modelCatalog) {
+    const id = row.provider?.trim()
+    if (id) ids.add(id)
+  }
+  return [...ids]
+}
+
 /* ---------- 智谱 Coding Plan 的「调用通道」三态 ----------
  * 智谱系端点有三种调法：标准 Coding Plan 模型端点（openai-completions）、同 host
  * 的 Anthropic 兼容端点（ZCode 桌面版 2026-10-03 取证的同款形态，思考参数

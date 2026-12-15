@@ -67,9 +67,10 @@ describe('前端错误结构化分类与限流', () => {
     expect(sanitizeTelemetryAction('12345')).toBeUndefined()
     expect(sanitizeTelemetryAction('C:Users')).toBeUndefined()
 
+    // 构建 hash 剥离后 location 跨版本稳定
     expect(
       sanitizeTelemetryLocation('http://tauri.localhost/assets/bridge-tBBRE6fq.js:2:24448'),
-    ).toBe('assets/bridge-tBBRE6fq.js:2:24448')
+    ).toBe('assets/bridge.js:2:24448')
     expect(
       sanitizeTelemetryLocation(
         'TypeError: Cannot read\n    at foo (http://tauri.localhost/assets/Workbench-abc123.js:18:90)',
@@ -105,6 +106,9 @@ describe('前端错误结构化分类与限流', () => {
     expect(classifyTelemetryReason(undefined, '推送失败：上游返回 HTTP 502 Bad Gateway')).toBe('server_error')
     expect(telemetryErrorHttpStatus(undefined, '推送失败：上游返回 HTTP 502 Bad Gateway')).toBe(502)
     expect(classifyTelemetryReason({ message: '未知业务提示' })).toBeUndefined()
+    expect(classifyTelemetryReason('资源加载失败：img: F:/tmp/glass-shots/a.png')).toBe('resource_load')
+    expect(classifyTelemetryReason({ message: '权限拒绝：命令“telemetry_record_error”仅允许主窗口调用' })).toBe('permission')
+    expect(classifyTelemetryReason({ message: '连接 ZCode 网关失败：error sending request for url (https://x/y)' })).toBe('network')
 
     const send = vi.fn()
     const report = createTelemetryErrorLimiter(send, () => 1_000_000)
@@ -122,19 +126,24 @@ describe('前端错误结构化分类与限流', () => {
       stack: 'Error: x\n    at bar (http://tauri.localhost/assets/real-123.js:24:8)',
     })
     expect(send).toHaveBeenCalledTimes(4)
+    // 未显式给 operation 时退回 action：指纹按操作名区分，不塌缩成 scope_error。
     expect(send.mock.calls[0][0]).toEqual({
       code: 'IPC',
       scope: 'ipc',
       stage: 'ipc',
       action: 'read_image_file',
+      operation: 'read_image_file',
       reason: 'not_found',
+      windowLabel: 'main',
     })
     expect(send.mock.calls[1][0]).toEqual({
       code: 'IPC',
       scope: 'ipc',
       stage: 'ipc',
       action: 'prompt',
+      operation: 'prompt',
       reason: 'timeout',
+      windowLabel: 'main',
     })
     expect(send.mock.calls[2][0]).toEqual({
       code: 'NETWORK',
@@ -142,12 +151,14 @@ describe('前端错误结构化分类与限流', () => {
       stage: 'runtime',
       reason: 'server_error',
       httpStatus: 503,
+      windowLabel: 'main',
     })
     expect(send.mock.calls[3][0]).toEqual({
       code: 'RENDER',
       scope: 'window',
       stage: 'runtime',
       location: 'assets/real-123.js:24:8',
+      windowLabel: 'main',
     })
     expect(JSON.stringify(send.mock.calls)).not.toMatch(/alice|private|secret/)
   })
@@ -160,16 +171,80 @@ describe('前端错误结构化分类与限流', () => {
     report('window', extra)
     report('window', { message: 'burst within 1s', httpStatus: 502 })
     expect(send).toHaveBeenCalledTimes(1)
-    expect(send.mock.calls[0][0]).toEqual({ code: 'RENDER', scope: 'window', stage: 'runtime', httpStatus: 502 })
+    expect(send.mock.calls[0][0]).toEqual({ code: 'RENDER', scope: 'window', stage: 'runtime', httpStatus: 502, windowLabel: 'main' })
     expect(JSON.stringify(send.mock.calls)).not.toMatch(/private|secret|https/)
     // 同分类但不同 HTTP 状态应独立放行
     report('window', { httpStatus: 429 })
     expect(send).toHaveBeenCalledTimes(2)
-    expect(send.mock.calls[1][0]).toEqual({ code: 'RENDER', scope: 'window', stage: 'runtime', httpStatus: 429 })
+    expect(send.mock.calls[1][0]).toEqual({ code: 'RENDER', scope: 'window', stage: 'runtime', httpStatus: 429, windowLabel: 'main' })
     // 跨过 1 秒短节流后允许再次送入后端累计真实 count
     now += 1_000
     report('window', extra)
     expect(send).toHaveBeenCalledTimes(3)
+  })
+
+  it('提取受控定位维度：errorType/errorCode/windowLabel/资源类别与 scheme', () => {
+    const send = vi.fn()
+    let now = 2_000_000
+    const report = createTelemetryErrorLimiter(send, () => now)
+    report('invoke', {
+      command: 'zcode_reset_status',
+      code: 'ECONNREFUSED',
+      errorType: 'TypeError',
+      message: '连接 ZCode 网关失败：error sending request',
+    })
+    report('resource', { resourceTag: 'img', resourceKind: 'img', resourceScheme: 'file' }, '资源加载失败：img: F:/tmp/glass-shots/a.png')
+    now += 2_000
+    report('window', { windowLabel: 'float-panel', message: '权限拒绝：命令仅允许主窗口调用' })
+    expect(send.mock.calls[0][0]).toEqual({
+      code: 'IPC', scope: 'ipc', stage: 'ipc',
+      action: 'zcode_reset_status', operation: 'zcode_reset_status', reason: 'network', errorCode: 'ECONNREFUSED', errorType: 'TypeError', windowLabel: 'main',
+    })
+    expect(send.mock.calls[1][0]).toEqual({
+      code: 'RESOURCE', scope: 'app', stage: 'render',
+      action: 'img', operation: 'img', reason: 'resource_load', resourceKind: 'img', resourceScheme: 'file', windowLabel: 'main',
+    })
+    expect(send.mock.calls[2][0]).toMatchObject({
+      code: 'RENDER', scope: 'window', stage: 'runtime', reason: 'permission', windowLabel: 'float-panel',
+    })
+  })
+
+  it('IPC 失败调用栈定位到命令包装帧并剥离构建 hash', () => {
+    const send = vi.fn()
+    const report = createTelemetryErrorLimiter(send, () => 1_000_000)
+    report('invoke', {
+      command: 'quota_query_test',
+      name: 'Error',
+      message: '配额请求失败：连接被拒绝 (ECONNREFUSED)',
+      stack: [
+        'Error: 命令 quota_query_test 失败',
+        '    at invokeCommand (http://tauri.localhost/assets/bridge-CJ-6Hbc9.js:2:120)',
+        '    at quotaQueryTest (http://tauri.localhost/assets/commands-BNBX9-Ys.js:42:7)',
+        '    at checkDraft (http://tauri.localhost/assets/Settings-abc123.js:9:1)',
+      ].join('\n'),
+    })
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(send.mock.calls[0][0]).toMatchObject({
+      code: 'IPC', scope: 'ipc', stage: 'ipc', action: 'quota_query_test', operation: 'quota_query_test',
+      reason: 'network', location: 'assets/commands.js:42:7', windowLabel: 'main',
+    })
+    expect(JSON.stringify(send.mock.calls)).not.toMatch(/bridge-CJ|commands-BNBX9|Settings-abc123|Error:/)
+  })
+
+  it('限流 key 区分 windowLabel/resourceKind/resourceScheme，不同维度互不吞掉', () => {
+    const send = vi.fn()
+    const report = createTelemetryErrorLimiter(send, () => 1_000_000)
+    report('resource', { resourceTag: 'img', resourceKind: 'img', resourceScheme: 'https' }, '资源加载失败：img: https://x/a.png')
+    report('resource', { resourceTag: 'img', resourceKind: 'img', resourceScheme: 'bundled' }, '资源加载失败：img: /assets/a.png')
+    report('window', { windowLabel: 'float-panel' })
+    report('window', { windowLabel: 'float-ball' })
+    // 同维度 1 秒内重复仍被节流
+    report('window', { windowLabel: 'float-ball' })
+    expect(send).toHaveBeenCalledTimes(4)
+    expect(send.mock.calls[0][0]).toMatchObject({ operation: 'img', resourceScheme: 'https' })
+    expect(send.mock.calls[1][0]).toMatchObject({ operation: 'img', resourceScheme: 'bundled' })
+    expect(send.mock.calls[2][0]).toMatchObject({ windowLabel: 'float-panel' })
+    expect(send.mock.calls[3][0]).toMatchObject({ windowLabel: 'float-ball' })
   })
 
   it('五分钟最多三十次调用，洪峰与未知分类都不能绕过额度', () => {
@@ -211,5 +286,6 @@ describe('前端错误结构化分类与限流', () => {
     expect(classifyRemoteCmd('telemetry_set')).toBe('deny')
     expect(classifyRemoteCmd('telemetry_acknowledge')).toBe('deny')
     expect(classifyRemoteCmd('telemetry_record_error')).toBe('deny')
+    expect(classifyRemoteCmd('telemetry_health_note')).toBe('deny')
   })
 })

@@ -200,7 +200,7 @@ export function markRunFailed(taskId: string, code: number, reason: string, now 
   // 「上次没跑完」的兜底识别复用同一个原因常量，属预期（用户自己关掉应用或停掉会话）；
   // 真实失败（回合报错 / 进程异常退出）仍按 error 落盘
   const log = summary === INTERRUPTED_REASON ? logWarn : logError
-  log('session', '会话运行失败', { taskId, code, reason: summary, at: now })
+  log('session', '会话运行失败', { taskId, code, reason: summary, at: now, action: 'session_failed' })
 }
 
 /**

@@ -133,6 +133,68 @@ describe('sessionSpawnModelArgs — resume 撞名归一', () => {
   })
 })
 
+describe('sessionSpawnModelArgs — 被禁用供应商', () => {
+  const base = {
+    resumeId: '01a16309',
+    defaultModel: 'live/fallback',
+    defaultThinking: '',
+    disabledProviders: ['dead'],
+  }
+
+  it('记录模型所属供应商被禁用：显式改用可用默认模型，不省略 --model', () => {
+    expect(
+      sessionSpawnModelArgs({
+        ...base,
+        recordedModel: 'dead/model-x',
+        knownSelectors: ['dead/model-x', 'live/fallback'],
+      }),
+    ).toEqual({ model: 'live/fallback' })
+  })
+
+  it('目录未加载时记录模型所属供应商被禁用：仍改用可用默认模型', () => {
+    expect(
+      sessionSpawnModelArgs({
+        ...base,
+        recordedModel: 'dead/model-x',
+        knownSelectors: [],
+      }),
+    ).toEqual({ model: 'live/fallback' })
+  })
+
+  it('forceModel 被禁用时回退到可用的记录模型', () => {
+    expect(
+      sessionSpawnModelArgs({
+        ...base,
+        forceModel: 'dead/model-x',
+        recordedModel: 'live/recorded',
+        knownSelectors: ['live/recorded', 'live/fallback'],
+      }),
+    ).toEqual({ model: 'live/recorded' })
+  })
+
+  it('默认模型与记录模型都被禁用：不传 model，不把禁用值下发给 omp', () => {
+    expect(
+      sessionSpawnModelArgs({
+        ...base,
+        defaultModel: 'dead/fallback',
+        recordedModel: 'dead/model-x',
+        knownSelectors: ['dead/model-x', 'dead/fallback'],
+      }),
+    ).toEqual({})
+  })
+
+  it('新会话默认模型被禁用：不传 model', () => {
+    expect(
+      sessionSpawnModelArgs({
+        resumeId: '',
+        defaultModel: 'dead/model-x',
+        defaultThinking: '',
+        disabledProviders: ['dead'],
+      }),
+    ).toEqual({ model: undefined, thinking: undefined })
+  })
+})
+
 /**
  * workbench 回退分支的 `usableRecordedModel`：与 `normalizeRecordedSelector` 的
  * 差别在「目录加载了却查不到」时返回**空串**（判定失效、不重试），而那个原样返回。

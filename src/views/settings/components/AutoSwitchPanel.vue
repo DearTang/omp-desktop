@@ -186,7 +186,9 @@ async function runNow(rule: AutoSwitchRule) {
   try {
     const result = await runRuleNow(rule)
     // 未运行的会话登记为「待切换」而非即时生效，两类分开说，避免用户以为没生效
-    if (result.switched > 0 && result.pending > 0) {
+    if (result.skipped === 'provider-disabled') {
+      toast(t('omp.autoSwitchRanProviderDisabled'), { type: 'warning' })
+    } else if (result.switched > 0 && result.pending > 0) {
       toast(t('omp.autoSwitchRanSwitchedAndPending', { n: result.switched, m: result.pending }), { type: 'success' })
     } else if (result.switched > 0) {
       toast(t('omp.autoSwitchRanSwitched', { n: result.switched }), { type: 'success' })

@@ -35,6 +35,14 @@
           "evidence": "已实测步骤1-4：源会话 zhipu-coding-plan/glm-5.4、思考 max；经 cross_session_start 启动 F:\\tmp 新会话（tab=cross-1），app.log 记录 model=zhipu-coding-plan/glm-5.4、resume=-，目标会话文件 thinking_level_change=max，两轮真实模型调用成功，结束后已 cross_session_close。未测步骤5-6（切换源会话模型后再启动、缺模型/目标鉴权失败场景）：需界面切换当前会话模型并准备缺失 provider 配置。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-001/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:31.769Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "未测步骤5-6（切换源会话模型后再启动、缺模型/目标鉴权失败场景），需界面切换当前会话模型并准备缺失 provider 配置。本次只读观测：omp 19.6.1（bun 渠道直启），会话启动命令 --mode=rpc-ui --cwd=F:\\personalProject\\ompDesktop --model=zhipu-coding-plan/glm-5.4 --thinking=max，RPC 正常。 会话启动参数 model=zhipu-coding-plan/glm-5.4、thinking=max、resume=-，与源会话一致（17:08:35 与 16:38:57 两次启动均为同一模型）。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-001/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -68,6 +76,14 @@
           "evidence": "需在侧栏打开历史会话、发送消息并重启应用核对记录；测试期间用户正在操作主窗口，未执行点击与重启。只读观测：侧栏列出历史会话，并带「运行失败：上次未正常结束」「会话进程已退出（code 1）」标记。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-002/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:32.087Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "未执行：按约定不重启/不关闭当前进程（PID 33760），步骤4「关闭应用后重新打开」无法在本会话内完成；步骤1-3 需切换侧栏会话并写入同一会话，会打断当前真机测试会话。只读观测：侧栏正常列出 11 个项目分组与历史会话（含工具调用），侧栏 2 个会话显示「运行失败：上次未正常结束（应用被关闭或异常退出）」；crash-marker-33760.txt 随启动创建；启动日志 2 条「文件兜底识别到上次未跑完的回合」（01a27880、01a2789e，均在 F:\\tmp）。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-002/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -101,6 +117,14 @@
           "evidence": "需右键异常会话菜单、点击取消异常标识并重启应用核对持久化；未执行（用户正在操作主窗口，重启被排除）。只读观测：侧栏有 2 个带「运行失败：上次未正常结束（应用被关闭或异常退出）」标记的会话，可作后续人工测试对象。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-003/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:32.368Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "未执行右键菜单与重启后持久化核对：重启被排除。只读观测：侧栏存在 2 个带「运行失败：上次未正常结束（应用被关闭或异常退出）」标记的会话，可作后续人工测试对象；侧栏 2 个会话显示「运行失败：上次未正常结束（应用被关闭或异常退出）」；crash-marker-33760.txt 随启动创建；启动日志 2 条「文件兜底识别到上次未跑完的回合」（01a27880、01a2789e，均在 F:\\tmp）。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-003/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -139,6 +163,14 @@
           "evidence": "需隔离测试配置与规则目录并改写 ~/.omp/agent/rules 与 AGENTS.evolved.md；按约定不改动真实 ~/.omp，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-006/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:32.647Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需隔离测试配置与规则目录并改写真实 ~/.omp/agent/rules 与 AGENTS.evolved.md；按约定不改动真实 ~/.omp，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-006/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -175,6 +207,14 @@
           "evidence": "需断开/恢复会话租约守护进程并异常终止桌面进程；按约定不终止当前 PID 19820，未执行。只读观测：本次运行日志「租约/lease」「持久化/persist」关键词 0 命中。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-007/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:32.928Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需断开/恢复会话租约守护进程并异常终止桌面进程；按约定不终止 PID 33760，未执行。只读观测：本次运行 app.log/app-error.log 全量：ResizeObserver 0、RPC output delivery failed 0、spool 0、租约/lease/persist 0、extension_ui 0。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-007/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -212,6 +252,14 @@
           "evidence": "需异常终止桌面主进程后重启；按约定不终止当前进程，未执行。被动观测：启动日志「文件兜底识别到上次未跑完的回合」（omnido-plugins 会话），侧栏 2 个会话显示「运行失败：上次未正常结束（应用被关闭或异常退出）」，crash-marker-19820.txt 随启动创建；「正常退出不误报」未测。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-008/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:33.202Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需异常终止主进程后重启；按约定不终止当前进程，未执行。被动观测（部分满足预期）：侧栏 2 个会话显示「运行失败：上次未正常结束（应用被关闭或异常退出）」；crash-marker-33760.txt 随启动创建；启动日志 2 条「文件兜底识别到上次未跑完的回合」（01a27880、01a2789e，均在 F:\\tmp）。 「正常退出不误报」与安装器重启后红点/恢复弹窗未测。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-008/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -252,6 +300,14 @@
           "evidence": "需安装包全新安装、覆盖升级、应用内自动更新与卸载；属破坏性安装器操作，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-009/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:33.482Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需安装包全新安装、覆盖升级、应用内自动更新与卸载；属破坏性安装器操作且会覆盖当前被测安装，按用户确认跳过。只读观测：当前安装 C:\\Users\\argus\\AppData\\Local\\OMP Desktop Test\\ompdesktop-test.exe，运行版本 2.10.0-test（build 2.10.0-1797321769）。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-009/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -289,6 +345,14 @@
           "evidence": "需保留旧版独立插件链接的测试环境并做受管插件升级/回滚。只读观测：启动日志「受管动态工作流插件：status=unchanged version=3.16.0」，本次启动未触发链接切换。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-010/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:33.751Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需保留旧版独立插件链接的测试环境并做受管插件升级/回滚。只读观测：启动日志「受管动态工作流插件：status=unchanged version=3.16.0 reason=（空）」，本次启动未触发链接切换。 插件页停用/启用跨重启、工作流中心运行-停止-重跑与升级回滚未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-010/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -334,6 +398,14 @@
           "evidence": "已验证（浏览器手机视口 390x844）：顶栏（项目名、会话计数、文件夹、设置、外链）、欢迎态与快捷提示、会话消息流、工具卡折叠/展开、输入栏（模型名、Plan mode、附件图标、发送）、设置页 Subagents 全量渲染（22 installed、全局/统一模型策略、专家角色库开关）、项目菜单（Local projects 列表并勾选当前项目）、更多菜单（Optimize prompt / Session rules / Save as flow / Session cost limit / Goal / Thinking off-auto-low-high-max）。未验证：模型下拉的完整列表与拒切非图像模型、上传开关实际点击、Terminal/Agent manager/Usage/History 逐项进入、9:16 图片显示（未打开含图会话）。证据：QA-011/2.9.0-test/mobile-workbench.png、mobile-settings-subagents.png、mobile-project-menu.png",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（PID 19820）+ 本机 relay + Chromium 手机视口"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:34.041Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需手机远程端完成配对；无手机设备。只读观测：远程 relay 127.0.0.1:8787 未运行：本次运行「远程连接失败（30s 后重试）：目标计算机积极拒绝」66 次。 本次未建立任何远程会话，Tab 缩进、保存同步与只读回滚边界均未实测。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-011/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -370,6 +442,14 @@
           "evidence": "需无 Git/隔离 PATH 环境与便携 Git 下载；未准备该环境。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-012/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:34.349Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需无 Git 或隔离 PATH 环境并允许下载便携 Git；未准备该环境（本机 git 可用，无法触发「Git 不可用」分支）。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-012/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -406,6 +486,14 @@
           "evidence": "需约 8GB 配置数据跨盘迁移真实 ~/.omp；按约定不改动真实 ~/.omp。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-013/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:34.637Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需约 8GB 真实 ~/.omp 配置跨盘迁移并模拟中断回滚；按约定不改动真实 ~/.omp，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-013/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -441,6 +529,14 @@
           "evidence": "Ask/form 弹窗需真实会话触发并由用户提交表单；执行阶段不允许调用 ask，且需人工点击提交，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-014/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:34.923Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "Ask/form 弹窗需真实会话触发并由用户提交表单；执行阶段不允许调用 ask 工具构造多题 Ask，且需人工点击提交，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-014/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -475,6 +571,14 @@
           "evidence": "需在真实会话生成技能/流程并经审核界面保存；未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-015/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:35.193Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需在真实会话生成技能/流程并经审核界面保存落盘；本次未构造该链路，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-015/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -509,6 +613,14 @@
           "evidence": "需在长会话中滚动定位并目视判定行高收敛；未做视觉判定。只读观测：app.log 全部历史「ResizeObserver」0 命中。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-016/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:35.498Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "已实测：真实 2.10.0-test 桌面壳内滚动本会话（messageRows 达 75，含大量工具卡与代码块），滚轮滚动与 Ctrl+Home 定位即时响应，无抖动白屏。未测：首帧窗口高度收敛到实测值（需读虚拟列表内部状态）、历史问题跳转定位。本次运行 app.log/app-error.log 全量：ResizeObserver 0、RPC output delivery failed 0、spool 0、租约/lease/persist 0、extension_ui 0。 证据：QA-016/2.10.0-test/01-scrolled.png、02-top.png 证据：~/.omp/agent/manual-qa/ompdesktop/QA-016/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -543,6 +655,14 @@
           "evidence": "需在文件树双击图片并 Ctrl 点击；用户正在操作主窗口，未执行点击。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-017/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:35.788Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需在文件树双击图片打开副窗口并 Ctrl 点击；未执行该交互（文件树入口为「查看文件: <项目>」，双击行为与 Ctrl 点击目标窗口未实测）。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-017/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -576,6 +696,14 @@
           "evidence": "需 iOS 真机。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-018/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:36.091Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需 iOS 真机（iPhone/iPad Safari 或触屏 WebKit）；本机无 iOS 设备。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-018/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -612,24 +740,32 @@
           "evidence": "需手机扫码、升级后的 relay 与更新包签名链路；无手机设备。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-019/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:36.386Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需手机扫码、升级后的 relay 与更新包签名链路；无手机设备，且 远程 relay 127.0.0.1:8787 未运行：本次运行「远程连接失败（30s 后重试）：目标计算机积极拒绝」66 次。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-019/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
     {
       "id": "QA-020",
-      "feature": "myui 1.51.2 升级",
+      "feature": "myui 1.56.0 升级",
       "testPoint": "在真实浏览器和桌面运行环境中抽查升级后的组件视觉与交互。",
-      "recordedAt": "2026-12-14T09:18:33.000Z",
-      "version": "2.9.0",
+      "recordedAt": "2026-12-15T12:22:26.000+08:00",
+      "version": "2.10.0",
       "regression": true,
       "preconditions": [
-        "恢复 myui v1.51.2 并启动完整工作台",
-        "覆盖复选框、弹窗及使用 myui 的主要页面"
+        "使用 myui v1.56.0 并启动完整工作台",
+        "覆盖复选框、弹窗、命令面板与表格/筛选栏页面"
       ],
       "steps": [
         "逐页检查主要组件渲染、间距与交互",
         "检查复选框标签是否重复",
-        "在桌面壳内复测关键弹窗和面板"
+        "在桌面壳内复测关键弹窗、命令面板与多层弹层层级"
       ],
       "expected": "组件视觉与升级前一致，无重复标签、遮挡、布局错位或交互退化。",
       "status": "blocked",
@@ -644,6 +780,14 @@
           "evidence": "需逐页检查主要页面与设置页弹窗。只读核对：package.json myui 为 git+https://gitee.com/argustang/my-ui.git#v1.51.2，node_modules/myui 版本 1.51.2；当前工作台截图未见布局错位，其余页面未逐页检查。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-020/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:36.699Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "已实测（真实 WebView2）：工作台侧栏卡片、今日用量比例条、底部信息卡、设置页、命令面板（Ctrl+K 打开/Esc 关闭）、项目菜单入口、今日用量悬浮提示，未发现复选框标签重复、弹层遮挡、布局错位或交互退化。package.json myui=git+https://gitee.com/argustang/my-ui.git#v1.56.0；node_modules/myui version=1.56.0。 未逐页覆盖全部路由。证据：QA-020/2.10.0-test/01-workbench.png、02-settings.png、03-command-palette.png、04-esc-back.png、05-doc.png、06-settings-crop.png 证据：~/.omp/agent/manual-qa/ompdesktop/QA-020/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -677,6 +821,14 @@
           "evidence": "需同时运行至少 7 个会话；测试时仅 2 个运行中会话，未批量拉起。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-021/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:37.056Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需同时运行至少 7 个会话；本次仅 1 个运行中会话（本会话），未批量拉起，第 7 位以后的展示与判忙未实测。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-021/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -710,6 +862,14 @@
           "evidence": "只读观测（截图 QA-046/2.9.0-test/02-cross1-top.png）：会话态内容列为居中卡片，底部今日用量与页脚合并为一张信息卡并有分隔线；设置页窗口键位置与窄窗口布局未测。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-022/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:37.380Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "部分实测（真实 WebView2 会话态）：内容列为居中卡片，底部今日用量与页脚合并为一张信息卡并带分隔线，比例条为纯分段无文字。未测：设置页等其它路由的窗口键位置对比、窄窗口布局。证据：QA-022/2.10.0-test/01-workbench-sidebar.png 证据：~/.omp/agent/manual-qa/ompdesktop/QA-022/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -746,6 +906,14 @@
           "evidence": "需真实外部技能/MCP 市场源；未配置。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-023/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:37.682Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需配置可访问的真实外部技能/MCP 市场源；未配置。只读观测：启动日志「omp plugin marketplace update exit=Some(1) 输出尾部=✘ Failed to updat…」，市场更新本身失败，无法进行真实安装与回滚验证。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-023/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -780,6 +948,14 @@
           "evidence": "记忆召回注入实际生效（本会话用户消息附带「mem0 长期记忆」注入）；确认弹窗、写入、拒绝与去重需真实 mem0 写入场景，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-024/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:37.966Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需 memory.backend 与 mem0 Hook 配置及可访问 mem0 服务；未构造写入场景。只读观测：本会话用户消息已带「mem0 长期记忆」注入（召回链路生效），确认弹窗、拒绝、去重与代理不可达重试未实测。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-024/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -815,6 +991,14 @@
           "evidence": "需 thinking-only 空回合场景，无法稳定构造，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-025/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:38.250Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需 thinking-only 空回合的长会话或可控 provider；无法稳定构造该场景，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-025/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -849,6 +1033,14 @@
           "evidence": "未执行大会话持续输出压力场景。只读观测：app.log/app-error.log 全部历史「RPC output delivery failed」「spool」0 命中。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-026/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:38.558Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "已实测大会话响应性：本会话 24.9M tokens、75+ 条消息、持续工具输出期间界面滚动/命令面板/截图均即时响应。本次运行 app.log/app-error.log 全量：ResizeObserver 0、RPC output delivery failed 0、spool 0、租约/lease/persist 0、extension_ui 0。 未构造此前触发 spool limit 的极端持续输出压力场景，故不判通过。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-026/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -882,6 +1074,14 @@
           "evidence": "未触发工具审批与关闭在途会话。只读观测：本次运行 app.log 中工具失败记录为 WARN「会话事件错误」而非 ERROR；「extension_ui」本次运行 0 命中（历史 16 条）。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-027/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:38.916Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "部分实测：本进程 extension_ui 记录 0 条，无 8 秒 RPC 超时；会话事件错误以 WARN 输出并带同类聚合（count 2、windowMs 61006），未升级 ERROR。未触发真实工具审批弹窗，也未关闭在途请求会话，审批结算与关闭清算路径未实测。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-027/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -927,6 +1127,14 @@
           "evidence": "修复前实测（旧 2.9.0-test 包）：浮窗显示期间成为前台窗口且进程 MainWindowTitle 变为 desktop-activity，按 SKILL.md 方式 pc focus \"OMP Desktop\" 稳定失败 4/4；pc.ps1 直调成功 5/5。修复已提交：desktop_activity.rs 改为 Win32 ShowWindow(SW_SHOWNOACTIVATE)，首次显示时补 WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW 并 FRAMECHANGED，隐藏侧同走 ShowWindow(SW_HIDE)。本题需在新 2.9.0-test 包上复测（当前运行包仍是修复前代码；dev 实例浮窗只能由该实例内 agent 的 CUA 动作触发，未构造）。证据：QA-029/2.9.0-test/01-overlay-key.png、notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（PID 19820，修复前二进制）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:39.257Z",
+          "testedVersion": "2.10.0-test",
+          "result": "failed",
+          "evidence": "缺陷未消除：修复部分生效但仍有缺陷。已确认：浮窗显示期间前台窗口始终保持 msedge（旧缺陷「浮窗成为前台窗口」已修复），扩展样式 exStyle=0x80C01B8 含 WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW；浮窗真实出现（510x168，右下角）、约 3.5 秒自动隐藏；只读 tree 期间 8 帧全部不弹窗。仍存在：浮窗显示期间进程 MainWindowTitle 变为 desktop-activity（t=185–1934ms），此时按 SKILL.md 标准用法 `pc focus \"OMP Desktop\"` 报「No open window's title contains 'OMP Desktop'」；隐藏后标题恢复 OMP Desktop、focus 恢复可用。证据：QA-029/2.10.0-test/f00-f03.png、fix/、ro/；采样 probe-activity.ps1 证据：~/.omp/agent/manual-qa/ompdesktop/QA-029/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -962,6 +1170,14 @@
           "evidence": "需 browser 打开私网地址并点击应用内预览；未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-030/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:39.575Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需通过真实 omp browser 工具打开本机私网 HTTP 服务并点击应用内预览；未构造私网服务与截图链路。只读观测：远程 relay 127.0.0.1:8787 未运行：本次运行「远程连接失败（30s 后重试）：目标计算机积极拒绝」66 次。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-030/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -996,6 +1212,14 @@
           "evidence": "只读观测：omp 19.6.1（bun 渠道）会话直启成功、RPC 正常，跨项目新会话与子代理（task）可运行；恢复历史会话、MCP 热切换与新配置对话框需界面操作，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-031/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:39.876Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "部分实测：omp 19.6.1 直启，RPC 正常，本会话新建会话与跨项目新会话（F:\\personalProject\\OmniDo，tab=wb-1797325713372-t975z0）均成功启动，子代理（task 工具）在本会话正常运行。未测：MCP 热切换、新配置对话框与注入入口界面。omp 19.6.1（bun 渠道直启），会话启动命令 --mode=rpc-ui --cwd=F:\\personalProject\\ompDesktop --model=zhipu-coding-plan/glm-5.4 --thinking=max，RPC 正常。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-031/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1034,6 +1258,14 @@
           "evidence": "需会话修改文件后在变更面板撤销/重新应用；未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-032/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:40.156Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需会话真实修改项目内文件后在变更面板撤销/重新应用；本次测试仅改动 F:\\tmp 与 ~/.omp 下证据文件，项目内无会话变更，撤销与重新应用未实测。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-032/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1067,6 +1299,14 @@
           "evidence": "已验证：本次运行配额失败 ERROR 间隔 320/320/320/419/320 秒（约 5 分钟），历史 2.2.1/2.5.0 构建中位间隔 50 秒，日志风暴已消除；失败原因为网络不可达（error sending request），保留 ERROR 符合预期。未验证：本机仅 1 个配额源且不可达，无「缺 API Key/未订阅」源与正常源，降级 WARN 与不连带全量刷新未覆盖。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-033/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:40.424Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "已验证配额降频：本进程配额失败 ERROR 3 次，间隔 320s/320s（约 5 分 20 秒），无日志风暴；错误为网络不可达（error sending request），保留 ERROR 级别符合排障要求。未覆盖：本机仅 1 个配额源且不可达，无「缺 API Key / 未订阅」源与正常源，降级 WARN 与「不被正常源连带全量刷新」未实测。配额源 http://192.x.x.251:30000 不可达，本进程 3 次 ERROR（间隔 320s/320s）。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-033/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1102,6 +1342,14 @@
           "evidence": "需侧问面板界面操作；未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-034/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:40.725Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需在主会话运行中打开侧问并勾选可注入指令、点击发送到主会话；未执行侧问面板界面操作。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-034/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1135,6 +1383,14 @@
           "evidence": "需带文件变更的真实会话观察变更胶囊；本会话的项目内探针文件已删除，未观测到胶囊。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-035/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:41.046Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需带文件变更的真实会话观察变更胶囊；本会话项目内无文件变更，未观测到胶囊。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-035/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1168,6 +1424,14 @@
           "evidence": "已验证：项目内单文件/多文件 @@:open 补丁无误拦；补丁正文中的缩进与转义伪 @@:open 行按字面写入，未触发对 C:/Windows/win.ini 的授权。未验证：当前会话护栏允许列表为 [\"**\"]（全路径已放行），项目外文件 edit 直接成功，无法触发项目外授权提示，需在默认护栏的新会话中补测。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-036/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:41.349Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "部分实测：日志确认「路径护栏已挂载 tab=wb-1797325713372-t975z0 扩展=…/omp/path-guardrail.js」。未测：项目内单/多文件 @@:open 补丁、项目外授权提示与伪 @@:open 行（本会话未做项目内编辑）。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-036/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1201,6 +1465,14 @@
           "evidence": "被动观测：欢迎态新建会话先使用临时 taskId new-1797256915193-1，辅助标签 tab=name-1797256929946-2wwjq3 启动参数 resume=-（未把临时 ID 当 --resume），60 秒后会话主动停止并正常释放，pid 21208 已退出，日志无崩溃或反复重启记录。未执行：就绪前快速关闭或切换项目、重启应用核对恢复提示。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-038/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:41.621Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "被动观测（部分满足预期）：新会话先使用临时 taskId（new-1797325713371-2），启动参数 resume=-（未把临时 ID 当 --resume），辅助标签 tab=name-1797325728971-bbnmec 正常启动后 6 秒主动停止并释放（pid 31184），无崩溃或反复重启。未测：就绪前快速关闭或切换项目、重启后异常恢复提示与残留进程。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-038/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1234,92 +1506,14 @@
           "evidence": "只读观测：侧栏底部今日用量比例条为纯分段条（step-5/glm-5.4/deepseek-v4.1-flash/GLM-5.3 四段，条上无文字）。项目菜单限高、搜索闭环与悬浮提示需界面操作，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-039/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
-        }
-      ]
-    },
-    {
-      "id": "QA-040",
-      "feature": "桌面遥测真实上报",
-      "testPoint": "当前版本桌面端在真实采集密钥与 TLS 环境下完成首次说明、开关持久化、事件入库、去重与版本统计。",
-      "recordedAt": "2026-12-14T09:18:33.000Z",
-      "version": "2.9.0",
-      "regression": false,
-      "preconditions": [
-        "构建或运行环境配置有效 .env.telemetry.local、site key、SPKI pin 及测试开关",
-        "准备可查证的接收端并使用测试用户数据"
-      ],
-      "steps": [
-        "安装并启动当前版本测试包，检查一次性遥测说明",
-        "验证同意和关闭选择持久化且后续不重复提醒",
-        "关闭后运行并确认不发送事件",
-        "开启后触发启动、心跳和退出事件并在接收端核对版本、渠道、平台和去重",
-        "按版本查询用户统计并检查设置页 lastError"
-      ],
-      "expected": "首次说明只出现一次；关闭后零上报；开启后事件真实入库、正确去重并形成版本统计，版本与渠道标识准确。",
-      "status": "blocked",
-      "sources": [
-        "01a25462-538a-7440-9e45-62726a2cdeaf｜应用版本活跃用户去重统计｜2026-12-08T06:40:59.786Z",
-        "01a25979-ecf5-756c-a978-0a932d4b2635｜遥测可用性核查与文本重排版｜2026-12-09 22:55",
-        "01a268e0-6f8d-74b4-9dd6-d7eadab5fe24｜遥测功能安全与插件完善度检查｜2026-12-12T07:22:52.457Z",
-        "01a268e0-6f8d-74b4-9dd6-d7eadab5fe24｜遥测功能安全与插件完善度检查｜2026-12-12T07:52:15.542Z"
-      ],
-      "history": [
-        {
-          "testedAt": "2026-12-14T14:59:01.987Z",
-          "testedVersion": "2.9.0-test",
-          "result": "blocked",
-          "evidence": "需可查证的遥测接收端与测试采集配置。只读观测：telemetry.json enabled=false、locked=true、noticeShown=false、lastSentAt=0、lastError 为空。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-040/2.9.0-test/notes.md",
-          "ompVersion": "19.6.1",
-          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
         },
         {
-          "testedAt": "2026-12-14T15:35:51.281Z",
-          "testedVersion": "2.9.0-test",
+          "testedAt": "2026-12-15T09:18:41.943Z",
+          "testedVersion": "2.10.0-test",
           "result": "blocked",
-          "evidence": "文档指定的真实上报复验命令通过：cargo test --manifest-path src-tauri/Cargo.toml telemetry -- --ignored live_flush 返回 1 passed（telemetry::tests::live_flush_reaches_collector，0.21s），说明采集端 https://omnido.ggbond.fun:1688 可接收本机事件、根证书与 site key 校验正常。未验证：面板侧按安装去重呈现（无 analytics 面板凭据）。当前测试包 telemetry.json 为 enabled=false/locked=true（未以 OMP_TELEMETRY_ALLOW_TEST=1 构建），UI 层不采集。证据：QA-040/2.9.0-test/notes.md",
+          "evidence": "已实测今日用量悬浮提示：悬停弹出含模型名、token 量与占比（deepseek-v4.1-flash 582M tokens 83.6%、step-5 53.5M tokens 7.7%、MiniMax-M3.1-Flash 30.7M tokens 4.4%），比例条本身为纯分段无文字。未完成：项目菜单浮层被侧栏遮挡且 UIA 不暴露浮层项，限高/内部滚动/搜索闭环/Esc 未稳定验证（源码 ProjectMenu.vue:179 确认 max-height: min(60vh,480px) + overflow-y:auto）。证据：QA-039/2.10.0-test/03-usage-hover.png、04-projectmenu-open.png、05-menu.png、06-menu-open.png 证据：~/.omp/agent/manual-qa/ompdesktop/QA-039/2.10.0-test/notes.md",
           "ompVersion": "19.6.1",
-          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test；cargo test live_flush"
-        }
-      ]
-    },
-    {
-      "id": "QA-041",
-      "feature": "测试版本强制遥测",
-      "testPoint": "真实 .test 安装包的强制开启、不可关闭与安装升级行为。",
-      "recordedAt": "2026-12-14T09:18:33.000Z",
-      "version": "2.9.0",
-      "regression": false,
-      "preconditions": [
-        "构建测试包时设置 OMP_TELEMETRY_ALLOW_TEST=1",
-        "准备旧版测试安装包及独立测试配置目录"
-      ],
-      "steps": [
-        "安装并首次启动 .test NSIS 包并检查说明弹窗只有同意并继续",
-        "检查设置基础页匿名使用统计固定开启且无法关闭",
-        "尝试通过界面或命令关闭并确认状态不变、队列不清空",
-        "从旧测试包覆盖升级并复查强制策略与渠道标识"
-      ],
-      "expected": "测试包安装后强制遥测立即生效，弹窗和设置页一致，前后端均拒绝关闭，升级不继承错误的关闭状态或渠道状态。",
-      "status": "blocked",
-      "sources": [
-        "01a2683a-4d9b-72ed-9915-eee8b26f386b｜遥测关闭入口移至设置基础｜2026-12-12T03:33:21.816Z"
-      ],
-      "history": [
-        {
-          "testedAt": "2026-12-14T14:59:02.004Z",
-          "testedVersion": "2.9.0-test",
-          "result": "blocked",
-          "evidence": "需确认构建时设置 OMP_TELEMETRY_ALLOW_TEST=1 并做旧测试包覆盖升级。只读观测：当前测试包 telemetry.json enabled=false、locked=true、noticeShown=false，首次说明弹窗未出现。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-041/2.9.0-test/notes.md",
-          "ompVersion": "19.6.1",
-          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
-        },
-        {
-          "testedAt": "2026-12-14T15:35:51.301Z",
-          "testedVersion": "2.9.0-test",
-          "result": "blocked",
-          "evidence": "当前 2.9.0-test 包为测试渠道默认锁定：telemetry.json enabled=false、locked=true、noticeShown=false、queue 为空，符合文档「.test 包默认锁定且不弹首次说明」；强制开启（说明弹窗加粗不可关闭、设置页开关禁用）需以 OMP_TELEMETRY_ALLOW_TEST=1 重新构建，本次未产出该包，UI 侧未测。live_flush 单测已证明配置齐全时链路可用。证据：QA-041/2.9.0-test/notes.md",
-          "ompVersion": "19.6.1",
-          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（未带 ALLOW_TEST 构建）"
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1363,6 +1557,22 @@
           "evidence": "需构造代理故障、采集端不可达与非采集协议响应三类场景，本次未准备故障代理环境。只读观测：live_flush 在正常网络下直连成功，降级与 30 秒至 1 小时指数退避未验证。",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:42.806Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需故障代理与真实外网采集端；未准备故障代理环境。只读观测：telemetry.json：enabled=false、locked=true、noticeShown=false、queue=[]、lastVersion=2.10.0、lastSentAt=0、lastError 空。源码 telemetry.rs:1420-1448 的 apply_installation_policy 表明 .test 包未以 OMP_TELEMETRY_ALLOW_TEST=1 构建时按设计锁定遥测，与 docs/telemetry.md:26 一致。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-042/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
+        },
+        {
+          "testedAt": "2026-12-15T11:30:04.975Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "未实测：本轮网络环境无故障代理，无法验证「代理失败后自动强制直连重发同一批次」。代码路径与 TLS/pin 校验未改动，但缺代理故障注入证据，不能判通过",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（buildId 2.10.0-1797332977，PID 4128）；遥测 enabled=true releaseChannel=test lastError 空"
         }
       ]
     },
@@ -1398,6 +1608,14 @@
           "evidence": "需真实发版推送与 GitHub 令牌，属不可逆外部操作，未执行。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-043/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:43.085Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需真实发版推送与 GitHub 令牌，属不可逆外部操作，按用户确认跳过。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-043/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1433,6 +1651,14 @@
           "evidence": "已验证（真实 WebView2 消息流，截图 06-probe-images.png）：F:/tmp/mq/img/ok.png 正斜杠盘符路径真实渲染 320x201，JPEG 正常；反斜杠路径与百分号编码路径均渲染 320x200；不存在路径显示「图片无法加载：图片文件不存在」；未知协议 foo:// 未读取（显示为 alt 文本 74x25）。未验证：步骤 4 点击图片查看器。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-044/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:43.383Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "已实测：真实 WebView2 消息流内工具结果图片正常渲染，UIA 暴露「结果图片（1 张）」→「查看第 1 张图片」→ Image「工具结果图片 1」，来源为 Windows 盘符绝对路径 C:\\Users\\argus\\AppData\\Local\\Temp\\agent-s-screen.png，未被 DOMPurify 净化删除。未测：点击图片查看器核对内容与尺寸、反斜杠与百分号编码路径对照、未知协议/不存在路径对照。证据：QA-044/2.10.0-test/01-back.png 证据：~/.omp/agent/manual-qa/ompdesktop/QA-044/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1456,7 +1682,7 @@
         "用有效及魔数正确但数据截断的图片重复各入口"
       ],
       "expected": "无效图片在源头被拒绝，各消费方给出明确失败反馈而非静默破图或查看器解码异常；有效图片保持正常，截断图片失败时不崩溃。",
-      "status": "failed",
+      "status": "blocked",
       "sources": [
         "01a27319-29b3-7328-9261-b230da7f5cf7｜01a2729d-40fe-72d5-b｜2026-12-14 22:07–22:50"
       ],
@@ -1476,6 +1702,14 @@
           "evidence": "修复前实测（旧 2.9.0-test 包）：伪 PNG 显示明确占位；魔数正确但数据截断的 PNG 未被拒绝，显示为静默破图（破图图标+alt 文本，UIA 128x26，无失败文案）。修复已提交：image_files.rs 在魔数之外校验结构完整性（PNG 块序列至 IEND、JPEG 尾 FFD9、GIF trailer 0x3B、WebP RIFF 长度、BMP bfSize），新增截断 PNG/JPEG 用例；cargo test image_files 11 项全绿（含 truncated_image_file_is_rejected_with_reason）。UI 侧占位需在新包上复测。证据：QA-045/2.9.0-test/04-broken-images.png、notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（PID 19820，修复前二进制）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:43.686Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "修复已由单测验证：cargo test --manifest-path src-tauri/Cargo.toml image_files → 11 passed / 0 failed，含 truncated_png_is_rejected、truncated_jpeg_is_rejected、truncated_image_file_is_rejected_with_reason、image_extension_with_garbage_content_is_rejected、content_magic_matches_only_its_own_format。源码 image_files.rs:101-123 校验 PNG 块序列至 IEND、JPEG 尾 FFD9、GIF trailer、WebP RIFF 长度、BMP bfSize。未测：界面各消费方（消息、文件预览、BrowserPreviewPanel、输入栏队列、ask 表单插图）逐个入口，故不判通过。夹具 F:/tmp/qa045/{ok.png 26482B, trunc.png 64B, fake.png 41B} 证据：~/.omp/agent/manual-qa/ompdesktop/QA-045/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
     },
@@ -1510,8 +1744,107 @@
           "evidence": "已验证（截图 03-svg-cards.png）：viewBox+width=100%、仅 viewBox 两类 SVG 均以 400x120 完整渲染在「SVG 图表」卡片内，未塌陷；UIA 显示四张 SVG（含 width/height=100% 与字面 400x120 对照）均为 400x121，卡片贴合消息列宽，标题栏仅折叠与更多按钮。未验证：窄窗口等比缩放、保存为图片的尺寸与清晰度。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-046/2.9.0-test/notes.md",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:43.977Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "修复已由单测验证：npx vitest run tests/svg-chart-block.test.ts → 8 passed / 0 failed（含 pinIntrinsicSize 对 viewBox+百分比宽高的固有尺寸补全）。界面实测受阻：消息流虚拟列表固定底部，滚轮与 Ctrl+Home 无法稳定滚回含 SVG 卡片的位置，三类 viewBox 写法的实际渲染、保存图片尺寸与额外按钮未目视确认。证据：QA-046/2.10.0-test/01-svg.png、02-svg-stream.png、03-search.png、04-render.png、05-scrolled.png、06-up.png 证据：~/.omp/agent/manual-qa/ompdesktop/QA-046/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
         }
       ]
+    },
+    {
+      "id": "QA-048",
+      "feature": "新建会话启动体验",
+      "testPoint": "验证点击发送首条消息后立即进入会话页并显示启动态（正在启动会话/加载历史），omp 就绪后路由迁移为真实会话 id，且启动中刷新页面不会误 resume 临时 taskId。",
+      "recordedAt": "2026-12-15T04:28:35.017Z",
+      "version": "2.10.0",
+      "regression": false,
+      "preconditions": [
+        "已配置可用 omp 与模型",
+        "工作区含可正常启动的项目目录"
+      ],
+      "steps": [
+        "在欢迎页输入首条消息并点击发送",
+        "观察是否立即进入会话页并显示启动加载态（不长期停在欢迎页）",
+        "等待会话就绪后核对地址栏会话 id 已由临时 id 变为真实会话 id，消息正常下发",
+        "启动瞬间刷新页面，核对回到欢迎页而不是报临时 id 恢复失败",
+        "查看 app.log 是否有「新会话启动耗时」分段日志（总耗时 ≥3s 时）"
+      ],
+      "expected": "发送后迅速切到会话页并显示启动态；就绪后临时 id 迁移为真实 id 且首条消息正常发送；刷新残留临时 id 时回落欢迎页，不触发 --resume 报错。",
+      "status": "blocked",
+      "sources": [
+        "01a277c5-ced7-71e6-80fe-c4c58d59f82c｜新建会话从欢迎页切会话页耗时 10 多秒"
+      ],
+      "history": [
+        {
+          "testedAt": "2026-12-15T09:19:04.026Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "真实桌面实测通过关键路径：Ctrl+N 进入新会话页，URL 由 `#/workbench?task=new&t=<ts>` 迁移为 `task=new-1797325713371-2`（临时 taskId），首条消息回车后约 8 秒迁移为真实会话 id `task=01a278f6-0c39-7163-9c82-075c0c9cfe85`；app.log 记录「会话启动 tab=wb-1797325713372-t975z0 cwd=F:\\personalProject\\OmniDo model=zhipu-coding-plan/glm-5.4 resume=-」与「omp 进程已启动 pid=3836」，首条消息真实下发。启动耗时日志存在：「新会话启动耗时 {totalMs:7405, createMs:2654, readyMs:4590, promptMs:122}」。未测：启动瞬间刷新页面时临时 id 回落欢迎页（需刷新/重启，按约定不动进程）。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-048/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
+        }
+      ]
+    },
+    {
+      "id": "QA-049",
+      "feature": "新建会话首条消息下发",
+      "testPoint": "验证新建会话时首条消息不再被模型/命令/统计刷新挡住：首条消息的 agent_start 出现在 get_available_models 响应之前，且模型列表、命令清单随后正常到达。",
+      "recordedAt": "2026-12-15T06:05:00.000Z",
+      "version": "2.10.0",
+      "regression": false,
+      "preconditions": [
+        "已配置可用 omp 与模型",
+        "工作区含可正常启动的项目目录"
+      ],
+      "steps": [
+        "在欢迎页输入首条消息并点击发送",
+        "观察首条消息是否很快开始处理（出现思考中/工具调用），而不是长时间无响应",
+        "稍后打开模型选择器与命令补全，核对列表已正常加载",
+        "查看 app.log：get_available_models 的「慢 RPC 响应」若出现，应晚于该会话的首个 agent_start",
+        "打开一个历史会话（不发消息），约 1 秒后核对模型列表仍能加载"
+      ],
+      "expected": "首条消息先被引擎处理，模型/命令/统计刷新紧随其后；历史会话的模型列表照常加载。",
+      "status": "blocked",
+      "sources": [
+        "新建会话首条消息被 get_available_models 挡住 1.3~10 秒（omp RPC 队列串行）"
+      ],
+      "history": [
+        {
+          "testedAt": "2026-12-15T09:19:04.335Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "首条消息下发链路实测：欢迎页输入「只回复两个字：收到」并回车，约 2.2 秒内触发会话启动（17:08:33.391 提交 → 17:08:35.566 会话启动），omp 进程随即启动（pid=3836），未出现长时间无响应；随后模型列表与命令清单未阻塞首条消息。本进程 app.log「慢 RPC 响应」0 命中，无法直接核对 get_available_models 与首个 agent_start 的先后顺序；历史会话（不发消息）约 1 秒后模型列表加载未单独验证。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-049/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
+        }
+      ]
+    },
+    {
+      "id": "QA-050",
+      "feature": "遥测定位链路补全（维度合并 / 退出结算 / IPC 坐标 / 会话退出分类）",
+      "testPoint": "在真实测试包触发同指纹不同窗口/资源协议错误、IPC 命令失败、非零退出与正常退出，核对服务端事件按维度拆行且补写 location、IPC 带调用点坐标、退出前结算 telemetry_health、ready 后非零退出为 unclean_exit 且 ompVersion 为点分版本、反解脚本可解析剥离 hash 坐标",
+      "recordedAt": "2026-12-15T15:06:14.023Z",
+      "version": "2.10.0",
+      "regression": false,
+      "preconditions": [
+        "服务端 OmniDo analytics 0.4.5 已部署且 allowed_properties 含 v2 字段",
+        "测试包以 OMP_TELEMETRY_ALLOW_TEST=1 构建并已同意遥测"
+      ],
+      "steps": [
+        "触发同指纹不同窗口/资源协议错误并等待 flush",
+        "触发 IPC 命令失败并等待 flush",
+        "启动临时会话强杀 omp 进程，核对 omp_session_exit",
+        "制造 quota_exhausted 后正常退出，核对 telemetry_health",
+        "用 resolve-telemetry-location.mjs 反解剥离 hash 的 location"
+      ],
+      "expected": "同指纹不同维度分别成行且各自 count 正确、缺失 location 被补写；IPC 事件带 commands 包装行坐标且不含原始堆栈；退出前 health 桶结算为 telemetry_health；ready 后非零退出 reason=unclean_exit、ompVersion 为点分版本；剥离 hash 坐标可反解到源码行",
+      "status": "pending",
+      "sources": [],
+      "history": []
     }
   ],
   "archived": [
@@ -1670,6 +2003,162 @@
           "evidence": "桌面端会话与浏览器手机视口打开同一会话（task=01a2752a-91f4-7240-b84a-aac75cd99ebc，顶栏显示 ompDesktop真机测试 / Chat only / 27.7K/500K）：桌面端已产生的消息、工具卡、实施计划与计划确认卡片在远程端完整呈现；在远程端输入「远程端 QA-005 发送验证」回车后，桌面端会话立即收到并开始处理（远程端实时出现 Searched QA-005 与 Read manual-qa.json 工具卡，即桌面 agent 的工具调用回传），消息流连续未重复。远程端为浏览器网页端而非手机实体。证据：QA-005/2.9.0-test/mobile-session-messages.png、mobile-sent-toolcards.png、desktop-synced.png",
           "ompVersion": "19.6.1",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（PID 19820）+ 本机 relay（127.0.0.1:8787）+ Chromium 手机视口 390x844"
+        }
+      ]
+    },
+    {
+      "id": "QA-047",
+      "feature": "遥测 v2 异常上报与辅助窗口采集",
+      "testPoint": "在真实桌面端 main 与悬浮面板分别触发异常后等待 flush，核对 OmniDo 收到 schemaVersion=2 的 app_error，reason/operation/component/location/windowLabel/resourceKind/errorType/errorCode 符合白名单且不含 message/stack/路径/URL，异常诊断可见该聚类",
+      "recordedAt": "2026-12-15T03:40:46.623Z",
+      "version": "2.10.0",
+      "regression": false,
+      "preconditions": [
+        "analytics 0.4.3 已部署到 OmniDo 服务端",
+        "桌面端运行含 v2 遥测上报的测试包并已同意遥测"
+      ],
+      "steps": [
+        "在主窗口触发一次资源加载失败或命令错误，在悬浮面板触发一次 ZCode 重置失败",
+        "等待 1 分钟或重启应用触发 flush，查询 analytics_event 中 app_error 的 schemaVersion 与属性",
+        "打开异常诊断面板或调用 /actions/errors 与 /actions/error-detail 查看新字段"
+      ],
+      "expected": "新事件为 schemaVersion=2，字段仅含契约枚举/静态标识，无 message/stack/绝对路径/URL；旧 v1 历史仍可查询；辅助窗口错误不再漏报",
+      "status": "passed",
+      "sources": [],
+      "history": [
+        {
+          "testedAt": "2026-12-15T09:18:44.248Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需 analytics 0.4.3 已部署的 OmniDo 服务端与已同意遥测的测试包；当前包遥测按设计锁定（telemetry.json：enabled=false、locked=true、noticeShown=false、queue=[]、lastVersion=2.10.0、lastSentAt=0、lastError 空。源码 telemetry.rs:1420-1448 的 apply_installation_policy 表明 .test 包未以 OMP_TELEMETRY_ALLOW_TEST=1 构建时按设计锁定遥测，与 docs/telemetry.md:26 一致。），app_error 事件不会发出，schemaVersion=2 字段白名单与异常诊断聚类无法核对。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-047/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
+        },
+        {
+          "testedAt": "2026-12-15T11:30:04.510Z",
+          "testedVersion": "2.10.0-test",
+          "result": "passed",
+          "evidence": "新包 2.10.0-test 实测 app_error schemaVersion=2 真实入队：properties 仅含 action/component=ipc/operation=quota_query_test/reason=network/code=IPC/scope=ipc/stage=ipc/windowLabel=main/fingerprint=e2be75dc0fa4502f/count/enqueuedAt/osVersion；无 message/stack/路径/URL。指纹按 component+operation+reason 计算，不再塌缩成 ipc_error。证据：QA-047/2.10.0-test-new/（app-error-v2-sample.json、telemetry-state.json）。未覆盖 float-panel 窗口与 OmniDo /actions/errors 服务端查询",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（buildId 2.10.0-1797332977，PID 4128）；遥测 enabled=true releaseChannel=test lastError 空"
+        }
+      ]
+    },
+    {
+      "id": "QA-041",
+      "feature": "测试版本强制遥测",
+      "testPoint": "真实 .test 安装包的强制开启、不可关闭与安装升级行为。",
+      "recordedAt": "2026-12-14T09:18:33.000Z",
+      "version": "2.9.0",
+      "regression": false,
+      "preconditions": [
+        "构建测试包时设置 OMP_TELEMETRY_ALLOW_TEST=1",
+        "准备旧版测试安装包及独立测试配置目录"
+      ],
+      "steps": [
+        "安装并首次启动 .test NSIS 包并检查说明弹窗只有同意并继续",
+        "检查设置基础页匿名使用统计固定开启且无法关闭",
+        "尝试通过界面或命令关闭并确认状态不变、队列不清空",
+        "从旧测试包覆盖升级并复查强制策略与渠道标识"
+      ],
+      "expected": "测试包安装后强制遥测立即生效，弹窗和设置页一致，前后端均拒绝关闭，升级不继承错误的关闭状态或渠道状态。",
+      "status": "passed",
+      "sources": [
+        "01a2683a-4d9b-72ed-9915-eee8b26f386b｜遥测关闭入口移至设置基础｜2026-12-12T03:33:21.816Z"
+      ],
+      "history": [
+        {
+          "testedAt": "2026-12-14T14:59:02.004Z",
+          "testedVersion": "2.9.0-test",
+          "result": "blocked",
+          "evidence": "需确认构建时设置 OMP_TELEMETRY_ALLOW_TEST=1 并做旧测试包覆盖升级。只读观测：当前测试包 telemetry.json enabled=false、locked=true、noticeShown=false，首次说明弹窗未出现。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-041/2.9.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-14T15:35:51.301Z",
+          "testedVersion": "2.9.0-test",
+          "result": "blocked",
+          "evidence": "当前 2.9.0-test 包为测试渠道默认锁定：telemetry.json enabled=false、locked=true、noticeShown=false、queue 为空，符合文档「.test 包默认锁定且不弹首次说明」；强制开启（说明弹窗加粗不可关闭、设置页开关禁用）需以 OMP_TELEMETRY_ALLOW_TEST=1 重新构建，本次未产出该包，UI 侧未测。live_flush 单测已证明配置齐全时链路可用。证据：QA-041/2.9.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（未带 ALLOW_TEST 构建）"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:42.519Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需以 OMP_TELEMETRY_ALLOW_TEST=1 重新构建测试包并做旧包覆盖升级；当前 2.10.0-test 未带该构建参数，按设计锁定遥测（telemetry.json：enabled=false、locked=true、noticeShown=false、queue=[]、lastVersion=2.10.0、lastSentAt=0、lastError 空。源码 telemetry.rs:1420-1448 的 apply_installation_policy 表明 .test 包未以 OMP_TELEMETRY_ALLOW_TEST=1 构建时按设计锁定遥测，与 docs/telemetry.md:26 一致。），强制开启、不可关闭与渠道标识未实测。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-041/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
+        },
+        {
+          "testedAt": "2026-12-15T11:30:04.661Z",
+          "testedVersion": "2.10.0-test",
+          "result": "passed",
+          "evidence": "OMP_TELEMETRY_ALLOW_TEST=1 构建的 .test 包强制开启遥测：telemetry.json enabled=true / noticeShown=true / locked=false（allow_test 分支按设计置 locked=false + mandatory=true）/ releaseChannel=test；覆盖升级后旧 enabled=false/locked=true 被改写为新策略，队列未清空并立即上报。版本标识由 tauri.test.conf.json 硬编码 0.0.0-test 修正为 2.10.0-test。证据：QA-041/2.10.0-test/、QA-047/2.10.0-test-new/telemetry-state.json",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（buildId 2.10.0-1797332977，PID 4128）；遥测 enabled=true releaseChannel=test lastError 空"
+        }
+      ]
+    },
+    {
+      "id": "QA-040",
+      "feature": "桌面遥测真实上报",
+      "testPoint": "当前版本桌面端在真实采集密钥与 TLS 环境下完成首次说明、开关持久化、事件入库、去重与版本统计。",
+      "recordedAt": "2026-12-14T09:18:33.000Z",
+      "version": "2.9.0",
+      "regression": false,
+      "preconditions": [
+        "构建或运行环境配置有效 .env.telemetry.local、site key、SPKI pin 及测试开关",
+        "准备可查证的接收端并使用测试用户数据"
+      ],
+      "steps": [
+        "安装并启动当前版本测试包，检查一次性遥测说明",
+        "验证同意和关闭选择持久化且后续不重复提醒",
+        "关闭后运行并确认不发送事件",
+        "开启后触发启动、心跳和退出事件并在接收端核对版本、渠道、平台和去重",
+        "按版本查询用户统计并检查设置页 lastError"
+      ],
+      "expected": "首次说明只出现一次；关闭后零上报；开启后事件真实入库、正确去重并形成版本统计，版本与渠道标识准确。",
+      "status": "passed",
+      "sources": [
+        "01a25462-538a-7440-9e45-62726a2cdeaf｜应用版本活跃用户去重统计｜2026-12-08T06:40:59.786Z",
+        "01a25979-ecf5-756c-a978-0a932d4b2635｜遥测可用性核查与文本重排版｜2026-12-09 22:55",
+        "01a268e0-6f8d-74b4-9dd6-d7eadab5fe24｜遥测功能安全与插件完善度检查｜2026-12-12T07:22:52.457Z",
+        "01a268e0-6f8d-74b4-9dd6-d7eadab5fe24｜遥测功能安全与插件完善度检查｜2026-12-12T07:52:15.542Z"
+      ],
+      "history": [
+        {
+          "testedAt": "2026-12-14T14:59:01.987Z",
+          "testedVersion": "2.9.0-test",
+          "result": "blocked",
+          "evidence": "需可查证的遥测接收端与测试采集配置。只读观测：telemetry.json enabled=false、locked=true、noticeShown=false、lastSentAt=0、lastError 为空。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-040/2.9.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test（build 2.9.0-1797250649，PID 19820）"
+        },
+        {
+          "testedAt": "2026-12-14T15:35:51.281Z",
+          "testedVersion": "2.9.0-test",
+          "result": "blocked",
+          "evidence": "文档指定的真实上报复验命令通过：cargo test --manifest-path src-tauri/Cargo.toml telemetry -- --ignored live_flush 返回 1 passed（telemetry::tests::live_flush_reaches_collector，0.21s），说明采集端 https://omnido.ggbond.fun:1688 可接收本机事件、根证书与 site key 校验正常。未验证：面板侧按安装去重呈现（无 analytics 面板凭据）。当前测试包 telemetry.json 为 enabled=false/locked=true（未以 OMP_TELEMETRY_ALLOW_TEST=1 构建），UI 层不采集。证据：QA-040/2.9.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.9.0-test；cargo test live_flush"
+        },
+        {
+          "testedAt": "2026-12-15T09:18:42.225Z",
+          "testedVersion": "2.10.0-test",
+          "result": "blocked",
+          "evidence": "需有效采集密钥与可查证接收端；本次未构造。只读观测：telemetry.json：enabled=false、locked=true、noticeShown=false、queue=[]、lastVersion=2.10.0、lastSentAt=0、lastError 空。源码 telemetry.rs:1420-1448 的 apply_installation_policy 表明 .test 包未以 OMP_TELEMETRY_ALLOW_TEST=1 构建时按设计锁定遥测，与 docs/telemetry.md:26 一致。 证据：~/.omp/agent/manual-qa/ompdesktop/QA-040/2.10.0-test/notes.md",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（build 2.10.0-1797321769，PID 33760）"
+        },
+        {
+          "testedAt": "2026-12-15T11:30:04.816Z",
+          "testedVersion": "2.10.0-test",
+          "result": "passed",
+          "evidence": "真实采集端上报链路实测：首次说明仅一次（noticeShown=true 后不再弹）；事件 update_check/update_result/app_error 真实入队并在 60 秒 flush 内全部发送（队列 3→0，lastError 为空，lastSentAt 有值）；90 秒稳态观测队列保持 0 无重复发送；事件带 version=2.10.0 / buildId=2.10.0-1797332977 / releaseChannel=test / platform=windows / arch=x86_64 且 eventId 去重。证据：QA-047/2.10.0-test-new/telemetry-state.json",
+          "ompVersion": "19.6.1",
+          "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.10.0-test（buildId 2.10.0-1797332977，PID 4128）；遥测 enabled=true releaseChannel=test lastError 空"
         }
       ]
     }

@@ -435,6 +435,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
   const spawnModel = sessionSpawnModelArgs({
     resumeId: options.resumeId,
     defaultModel: settings.resolvedModel,
+    // 被禁用的供应商不下发：默认模型 / 自动切换登记可能还指着它
+    disabledProviders: settings.disabledProviders,
     defaultThinking: settings.defaultThinking,
     forceModel: options.forceModel || pendingModel,
     recordedModel: options.resumeId ? tasksStore.recordedModelOf(options.resumeId) : '',
@@ -507,6 +509,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 非 0 退出必落盘：omp 的 stderr 只在 Rust 侧按 Debug 档旁路记录，
     // 不经这里就只有 toast 一条线索，关掉窗口即丢 —— 排查「启动即退」只能靠这份日志
     logError('session', `omp 会话异常退出 code=${code}`, {
+      action: 'session_exit',
       tab: tabId,
       task: options.taskId,
       resume: options.resumeId || null,
@@ -928,9 +931,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     if (options.restoreInterrupted && options.resumeId) {
       void initialLoad.then(() => continueInterruptedTurn(session)).catch(() => undefined)
     }
-    void session.refreshModels().catch(() => undefined)
-    void session.refreshCommands().catch(() => undefined)
-    void session.refreshSessionStats().catch(() => undefined)
+    // 模型/命令/统计刷新不立即发：等首条消息写入后再紧随下发（见 OmpSession.deferStartupRefresh）
+    session.deferStartupRefresh()
     if (route.query.files === '1') openRemoteFileTree(openTask)
     return { session, ready: initialLoad }
   } catch (error) {

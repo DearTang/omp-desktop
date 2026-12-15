@@ -4,7 +4,7 @@ MyUI 通过上游 Gitee 仓库的固定 tag 分发预构建组件库；应用壳
 
 ## 一、上游分发入口
 
-MyUI 上游仓库：<https://gitee.com/argustang/my-ui>。本文以 **v1.49.3** 为准；
+MyUI 上游仓库：<https://gitee.com/argustang/my-ui>。本文以 **v1.56.0** 为准；
 消费方以该 tag 的 `package.json` 与 `node_modules/myui/package.json` 为实际契约。
 应用壳层（AppShell、路由、认证、store、i18n 与业务工具）不随组件库根包安装，由应用维护。
 
@@ -13,7 +13,7 @@ MyUI 上游仓库：<https://gitee.com/argustang/my-ui>。本文以 **v1.49.3** 
 ### 安装（Gitee 固定 tag）
 
 ```bash
-pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.49.3
+pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.56.0
 ```
 
 或 `package.json`：
@@ -21,12 +21,12 @@ pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.49.3
 ```json
 {
   "dependencies": {
-    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.49.3"
+    "myui": "git+https://gitee.com/argustang/my-ui.git#v1.56.0"
   }
 }
 ```
 
-升级：改 tag 后 `pnpm update myui`。应用接入与样式链见 [README.md](./README.md)。
+升级：改 `package.json` 的 tag 后执行 `pnpm install --no-frozen-lockfile` 更新锁文件到新 commit，再跑双端构建与测试。应用接入与样式链见 [README.md](./README.md)。
 
 ### 前置依赖（peerDependencies，需消费方自备）
 

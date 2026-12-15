@@ -143,9 +143,21 @@ pub struct TelemetryErrorInput {
     http_status: Option<u16>,
     #[serde(default)]
     retryable: Option<bool>,
+    #[serde(default)]
+    operation: Option<String>,
+    #[serde(default)]
+    error_type: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    window_label: Option<String>,
+    #[serde(default)]
+    resource_kind: Option<String>,
+    #[serde(default)]
+    resource_scheme: Option<String>,
 }
 
-const APP_ERROR_REASONS: [&str; 20] = [
+pub(crate) const APP_ERROR_REASONS: [&str; 21] = [
     "not_found",
     "timeout",
     "network",
@@ -166,9 +178,59 @@ const APP_ERROR_REASONS: [&str; 20] = [
     "panic",
     "unclean_exit",
     "unknown",
+    "resource_load",
+];
+pub(crate) const APP_ERROR_CODES: [&str; 12] = [
+    "UNCLASSIFIED",
+    "IPC",
+    "NETWORK",
+    "RENDER",
+    "RESOURCE",
+    "CSP",
+    "VUE",
+    "UPDATE",
+    "TELEMETRY_TRANSPORT",
+    "TELEMETRY_HTTP",
+    "TELEMETRY_RESPONSE",
+    "TELEMETRY_STATE",
+];
+pub(crate) const APP_ERROR_SCOPES: [&str; 8] = [
+    "app",
+    "window",
+    "logger",
+    "app_update",
+    "telemetry",
+    "ipc",
+    "ui",
+    "unknown",
+];
+pub(crate) const APP_ERROR_STAGES: [&str; 6] = ["startup", "runtime", "update", "flush", "ipc", "render"];
+pub(crate) const APP_ERROR_ERROR_TYPES: [&str; 8] = [
+    "TypeError",
+    "ReferenceError",
+    "SyntaxError",
+    "RangeError",
+    "DOMException",
+    "AbortError",
+    "Error",
+    "unknown",
+];
+pub(crate) const APP_ERROR_WINDOW_LABELS: [&str; 6] = [
+    "main",
+    "float-panel",
+    "float-ball",
+    "desktop-pet",
+    "desktop-activity",
+    "unknown",
+];
+pub(crate) const APP_ERROR_RESOURCE_KINDS: [&str; 8] = [
+    "img", "script", "link", "font", "style", "media", "other", "unknown",
+];
+pub(crate) const APP_ERROR_RESOURCE_SCHEMES: [&str; 9] = [
+    "bundled", "http", "https", "file", "data", "blob", "tauri", "other", "unknown",
 ];
 
-fn sanitize_action(raw: Option<&str>) -> Option<String> {
+pub(crate) fn sanitize_action(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     let bytes = s.as_bytes();
     if bytes.is_empty()
@@ -189,13 +251,30 @@ fn sanitize_action(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn sanitize_reason(raw: Option<&str>) -> Option<String> {
+pub(crate) fn sanitize_reason(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if APP_ERROR_REASONS.contains(&s) {
         Some(s.to_string())
     } else {
         None
     }
+}
+
+/// 短 ASCII 错误码：字母开头，[A-Za-z0-9_.-]，1..=32 字节。
+pub(crate) fn sanitize_error_code(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    let bytes = s.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 32
+        || !bytes[0].is_ascii_alphabetic()
+        || s.contains("..")
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 /// 仅接受本应用编译期静态相对坐标：`assets/...:行[:列]` 或 `src/...:行[:列]`。
@@ -599,6 +678,10 @@ impl State {
         if !self.enabled || !self.notice_shown || !configured() {
             return;
         }
+        self.push_urgent_event(event);
+    }
+
+    fn push_urgent_event(&mut self, event: Value) {
         let Ok(bytes) = serde_json::to_vec(&event) else { return };
         if bytes.len() as u64 > MAX_URGENT_BYTES / 2 {
             self.health_drop("queued_dropped");
@@ -616,6 +699,39 @@ impl State {
 
     fn health_drop(&mut self, metric: &str) {
         *self.health.entry(metric.to_string()).or_default() += 1;
+    }
+
+    /// 把健康桶转成 urgent `telemetry_health` 事件并清空桶；返回是否结算了指标。
+    fn flush_health_events(&mut self) -> bool {
+        if !self.enabled || !self.notice_shown || self.health.is_empty() {
+            return false;
+        }
+        let metrics = std::mem::take(&mut self.health);
+        for (metric, value) in metrics {
+            let value = value.clamp(1, 1000);
+            let mut properties = json!({
+                "component": "telemetry",
+                "operation": "telemetry_health",
+                "reason": metric,
+                "window": "hour",
+                "metric": metric,
+                "value": value,
+                "osVersion": crate::telemetry::os_version_tag(),
+            });
+            properties["fingerprint"] = json!(crate::telemetry_v2::fingerprint(
+                crate::telemetry_v2::EVENT_TELEMETRY_HEALTH,
+                "telemetry",
+                "telemetry_health",
+                &metric,
+            ));
+            properties["enqueuedAt"] = json!(now_millis());
+            if let Ok(properties) = crate::telemetry_v2::validate(crate::telemetry_v2::EVENT_TELEMETRY_HEALTH, &properties) {
+                let mut event = self.event(crate::telemetry_v2::EVENT_TELEMETRY_HEALTH, properties);
+                event["schemaVersion"] = json!(2);
+                self.push_urgent_event(event);
+            }
+        }
+        true
     }
 
     fn enqueue_event(&mut self, event: Value) {
@@ -674,17 +790,50 @@ impl State {
         let http_status = input
             .http_status
             .filter(|status| (100..=599).contains(status));
-        let fingerprint = compute_error_fingerprint(
-            "app_error",
-            &code,
+        let operation = sanitize_action(input.operation.as_deref())
+            .or_else(|| action.clone())
+            .unwrap_or_else(|| format!("{scope}_error"));
+        let reason_v2 = reason.clone().unwrap_or_else(|| "unknown".into());
+        let error_type = input
+            .error_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| APP_ERROR_ERROR_TYPES.contains(value))
+            .map(str::to_string);
+        let error_code = sanitize_error_code(input.error_code.as_deref());
+        let window_label = input
+            .window_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| APP_ERROR_WINDOW_LABELS.contains(value))
+            .map(str::to_string);
+        let resource_kind = input
+            .resource_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| APP_ERROR_RESOURCE_KINDS.contains(value))
+            .map(str::to_string);
+        let resource_scheme = input
+            .resource_scheme
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| APP_ERROR_RESOURCE_SCHEMES.contains(value))
+            .map(str::to_string);
+        // v2 稳定指纹：不含 location/action/buildId，跨版本合并同一 component+operation+reason 的异常。
+        let fingerprint = crate::telemetry_v2::fingerprint(
+            crate::telemetry_v2::EVENT_APP_ERROR,
             &scope,
-            &stage,
-            action.as_deref(),
-            reason.as_deref(),
-            location.as_deref(),
-            http_status,
+            &operation,
+            &reason_v2,
         );
-        let key = fingerprint.clone();
+        // 内部聚合 key 额外带受控定位维度：指纹聚类不变，各窗口/资源协议分别成行，
+        // 避免合并时 windowLabel/resourceScheme 等维度被后到事件覆盖丢失。
+        let key = error_key_from_parts(
+            &fingerprint,
+            window_label.as_deref(),
+            resource_kind.as_deref(),
+            resource_scheme.as_deref(),
+        );
         if self.error_windows.len() >= MAX_ERROR_KEYS && !self.error_windows.contains_key(&key) {
             self.health_drop("quota_exhausted");
             return;
@@ -701,8 +850,10 @@ impl State {
         } else {
             None
         };
-        let previous_count = queued_position
-            .and_then(|position| self.queue[position]["properties"]["count"].as_u64())
+        let previous_properties = queued_position.map(|position| self.queue[position]["properties"].clone());
+        let previous_count = previous_properties
+            .as_ref()
+            .and_then(|props| props["count"].as_u64())
             .unwrap_or(0);
         if previous_count >= MAX_ERROR_COUNT_PER_EVENT {
             self.health_drop("quota_exhausted");
@@ -718,8 +869,10 @@ impl State {
             self.health_drop("quota_exhausted");
             return;
         }
-        self.error_units_today = self.error_units_today.saturating_add(added_units);
         let mut properties = json!({
+            "component": scope.clone(),
+            "operation": operation,
+            "reason": reason_v2,
             "code": code,
             "scope": scope,
             "stage": stage,
@@ -728,9 +881,6 @@ impl State {
         });
         if let Some(action) = action {
             properties["action"] = json!(action);
-        }
-        if let Some(reason) = reason {
-            properties["reason"] = json!(reason);
         }
         if let Some(location) = location {
             properties["location"] = json!(location);
@@ -741,26 +891,62 @@ impl State {
         if let Some(retryable) = input.retryable {
             properties["retryable"] = json!(retryable);
         }
-        attach_os_version(&mut properties);
-        if let Some(position) = queued_position {
-            properties["count"] = json!(next_count);
-            self.queue[position] = self.event("app_error", properties);
-            // 窗口计数与队列里的 count 同步增长：units 是窗口维度的累计单位，
-            // 只在入队时写一次会让它永远停在 1（后续判断/统计读到的是过期值）。
-        if let Some(window) = self.error_windows.get_mut(&key) {
-            window.units = units;
+        if let Some(value) = error_type {
+            properties["errorType"] = json!(value);
         }
-    } else {
-            // 上一窗口的计数已发送；新一轮从 1 开始，不能跨窗口重复累计。
-            self.error_windows.insert(
-                key.clone(),
-                ErrorWindow {
-                    first_at: now,
-                    units,
-                },
-            );
-            properties["count"] = json!(1);
-            self.enqueue("app_error", properties);
+        if let Some(value) = error_code {
+            properties["errorCode"] = json!(value);
+        }
+        if let Some(value) = window_label {
+            properties["windowLabel"] = json!(value);
+        }
+        if let Some(value) = resource_kind {
+            properties["resourceKind"] = json!(value);
+        }
+        if let Some(value) = resource_scheme {
+            properties["resourceScheme"] = json!(value);
+        }
+        attach_os_version(&mut properties);
+        if let Some(previous) = &previous_properties {
+            // 同 key 合并保留首条定位与可选字段，仅补写缺失项（首条无 location 时采用新坐标）。
+            for field in ["action", "location", "httpStatus", "retryable", "errorType", "errorCode"] {
+                if let Some(value) = previous.get(field).filter(|value| !value.is_null()) {
+                    properties[field] = value.clone();
+                }
+            }
+        }
+        // 新窗口的 previous_count 是 0，next_count 就是 1：两个分支只在入队方式上不同。
+        properties["count"] = json!(next_count);
+        properties["enqueuedAt"] = json!(now);
+        // 先校验再扣配额：校验失败时事件会被丢弃，配额不能跟着涨。
+        if let Err(error) =
+            crate::telemetry_v2::validate(crate::telemetry_v2::EVENT_APP_ERROR, &properties)
+        {
+            log::warn!("遥测 app_error 未通过 v2 校验：{error}");
+            return;
+        }
+        self.error_units_today = self.error_units_today.saturating_add(added_units);
+        let mut event = self.event("app_error", properties);
+        event["schemaVersion"] = json!(2);
+        match queued_position {
+            Some(position) => {
+                self.queue[position] = event;
+                // 窗口计数与队列里的 count 同步增长：units 是窗口维度的累计单位，
+                // 只在入队时写一次会让它永远停在 1（后续判断/统计读到的是过期值）。
+                if let Some(window) = self.error_windows.get_mut(&key) {
+                    window.units = units;
+                }
+            }
+            None => {
+                self.error_windows.insert(
+                    key.clone(),
+                    ErrorWindow {
+                        first_at: now,
+                        units,
+                    },
+                );
+                self.enqueue_event(event);
+            }
         }
     }
 
@@ -1213,12 +1399,31 @@ pub(crate) fn record_health(metric: &str, value: u64) {
     }
 }
 
+fn error_key_from_parts(
+    fingerprint: &str,
+    window_label: Option<&str>,
+    resource_kind: Option<&str>,
+    resource_scheme: Option<&str>,
+) -> String {
+    format!(
+        "{fingerprint}|{}|{}|{}",
+        window_label.unwrap_or(""),
+        resource_kind.unwrap_or(""),
+        resource_scheme.unwrap_or("")
+    )
+}
+
 fn error_key(event: &Value) -> String {
     if let Some(fp) = event["properties"]["fingerprint"]
         .as_str()
         .filter(|s| !s.is_empty())
     {
-        return fp.to_string();
+        return error_key_from_parts(
+            fp,
+            event["properties"]["windowLabel"].as_str(),
+            event["properties"]["resourceKind"].as_str(),
+            event["properties"]["resourceScheme"].as_str(),
+        );
     }
     let status = event["properties"]["httpStatus"]
         .as_u64()
@@ -1384,6 +1589,9 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
         *guard = Some(state);
     }
     tauri::async_runtime::spawn(async {
+        // 启动首次 flush 前结算上次进程遗留的健康桶，避免短时运行窗口内指标永远发不出去。
+        // 结算会同步读盘/写盘，放到阻塞线程池执行，不占 tokio worker。
+        let _ = tauri::async_runtime::spawn_blocking(flush_health_if_needed).await;
         flush().await;
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.tick().await;
@@ -1422,36 +1630,13 @@ pub fn initialize(app: &AppHandle, crash_count: usize) {
 /// 在同步退出回调里限时执行异步任务：`tokio::time::timeout` 必须在 async 块内部
 /// 构造，放在 `block_on` 参数位置会先于 runtime 上下文求值并在主线程直接 panic。
 fn flush_health_if_needed() {
-    let Ok(mut guard) = STATE.lock() else { return };
-    let Some(state) = guard.as_mut() else { return };
-    if !state.enabled || !state.notice_shown || state.health.is_empty() {
+    if !configured() {
         return;
     }
-    let metrics = std::mem::take(&mut state.health);
-    for (metric, value) in metrics {
-        let value = value.clamp(1, 1000);
-        let properties = json!({
-            "component": "telemetry",
-            "operation": "telemetry_health",
-            "reason": metric,
-            "window": "hour",
-            "metric": metric,
-            "value": value,
-            "osVersion": crate::telemetry::os_version_tag(),
-        });
-        let mut properties = properties;
-        properties["fingerprint"] = json!(crate::telemetry_v2::fingerprint(
-            crate::telemetry_v2::EVENT_TELEMETRY_HEALTH,
-            "telemetry",
-            "telemetry_health",
-            &metric,
-        ));
-        properties["enqueuedAt"] = json!(now_millis());
-        if let Ok(properties) = crate::telemetry_v2::validate(crate::telemetry_v2::EVENT_TELEMETRY_HEALTH, &properties) {
-            let mut event = state.event(crate::telemetry_v2::EVENT_TELEMETRY_HEALTH, properties);
-            event["schemaVersion"] = json!(2);
-            state.enqueue_urgent(event);
-        }
+    let Ok(mut guard) = STATE.lock() else { return };
+    let Some(state) = guard.as_mut() else { return };
+    if !state.flush_health_events() {
+        return;
     }
     if let Err(error) = save(state) {
         log::warn!("遥测健康状态写入失败：{error}");
@@ -1467,6 +1652,8 @@ fn block_on_with_timeout<F: Future<Output = ()>>(timeout: Duration, future: F) {
 pub fn shutdown() {
     record("app_exit", json!({}));
     if configured() {
+        // 先结算健康桶（quota_exhausted 等），随退出 flush 一起发送；2s 内未发出则留队列下次补发。
+        flush_health_if_needed();
         // 退出阶段最多等待 2 秒（含锁竞争与网络），超时直接退出，未发出的事件留在本地队列下次补发。
         block_on_with_timeout(
             SHUTDOWN_FLUSH_TIMEOUT,
@@ -1533,6 +1720,26 @@ pub fn telemetry_record_error(input: TelemetryErrorInput) {
     record_error(input);
 }
 
+#[tauri::command]
+pub fn telemetry_health_note(metric: String, value: u64) -> Result<(), String> {
+    const METRICS: [&str; 5] = [
+        "queued_dropped",
+        "rejected",
+        "quota_exhausted",
+        "send_failed",
+        "send_delayed",
+    ];
+    if !METRICS.contains(&metric.as_str()) {
+        return Err("metric 非法".into());
+    }
+    // 0 是调用方算错了，静默改成 1 会把计数凭空放大；直接拒绝。
+    if value == 0 {
+        return Err("value 非法".into());
+    }
+    record_health(&metric, value.min(1000));
+    Ok(())
+}
+
 /// Rust 后端结构化错误上报：复用同一白名单枚举与配额，绝不携带自由文本。
 pub(crate) fn record_internal_error(
     code: ErrorCode,
@@ -1552,6 +1759,12 @@ pub(crate) fn record_internal_error(
         location,
         http_status: None,
         retryable,
+        operation: None,
+        error_type: None,
+        error_code: None,
+        window_label: None,
+        resource_kind: None,
+        resource_scheme: None,
     });
 }
 
@@ -1661,6 +1874,12 @@ fn classify_flush_failure(result: &Result<(), String>) -> Option<TelemetryErrorI
         location: None,
         http_status,
         retryable: Some(retryable),
+        operation: None,
+        error_type: None,
+        error_code: None,
+        window_label: None,
+        resource_kind: None,
+        resource_scheme: None,
     })
 }
 
@@ -1839,6 +2058,12 @@ mod tests {
             location: Some("src/update.rs:88".into()),
             http_status: Some(503),
             retryable: Some(true),
+            operation: None,
+            error_type: None,
+            error_code: None,
+            window_label: None,
+            resource_kind: None,
+            resource_scheme: None,
         }
     }
 
@@ -2011,6 +2236,12 @@ mod tests {
                 location: None,
                 http_status: Some(429),
                 retryable: Some(true),
+                operation: None,
+                error_type: None,
+                error_code: None,
+                window_label: None,
+                resource_kind: None,
+                resource_scheme: None,
             },
             1_200,
         );
@@ -2040,13 +2271,19 @@ mod tests {
                 location: Some("C:/Users/alice/app/src/main.rs:42".into()),
                 http_status: None,
                 retryable: Some(false),
+                operation: None,
+                error_type: None,
+                error_code: None,
+                window_label: None,
+                resource_kind: None,
+                resource_scheme: None,
             },
             2_000,
         );
         assert_eq!(state.queue.len(), 1);
         let props = &state.queue[0]["properties"];
         assert!(props.get("action").is_none());
-        assert!(props.get("reason").is_none());
+        assert_eq!(props.get("reason"), Some(&serde_json::json!("unknown")));
         assert!(props.get("location").is_none());
         let raw = serde_json::to_string(props).unwrap();
         assert!(!raw.contains("alice") && !raw.contains("secret") && !raw.contains("Bearer"));
@@ -2113,6 +2350,13 @@ mod tests {
     }
 
     #[test]
+    fn health_note_rejects_zero_and_unknown_metrics() {
+        // 0 计数是调用方算错了；静默 clamp 成 1 会让健康计数凭空增长
+        assert!(telemetry_health_note("rejected".into(), 0).is_err());
+        assert!(telemetry_health_note("not_a_metric".into(), 1).is_err());
+    }
+
+    #[test]
     fn unconfigured_build_does_not_queue_errors() {
         let mut state = State::new(random_id());
         state.notice_shown = true;
@@ -2144,6 +2388,83 @@ mod tests {
         settle_flush(&mut state, Ok(()), &batch);
         assert!(state.queue.is_empty(), "在途期间追加的聚合必须随结算清掉");
         assert!(state.error_windows.is_empty());
+    }
+
+    #[test]
+    fn same_fingerprint_splits_rows_by_dimensions_and_fills_missing_location() {
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        state.error_day = today();
+        let input = |window: Option<&str>, location: Option<&str>, error_type: Option<&str>| TelemetryErrorInput {
+            code: ErrorCode::Render,
+            scope: ErrorScope::Window,
+            stage: ErrorStage::Runtime,
+            action: None,
+            reason: Some("type_error".into()),
+            location: location.map(str::to_string),
+            http_status: None,
+            retryable: None,
+            operation: Some("window_error".into()),
+            error_type: error_type.map(str::to_string),
+            error_code: None,
+            window_label: window.map(str::to_string),
+            resource_kind: None,
+            resource_scheme: None,
+        };
+
+        state.record_error_at(input(Some("float-panel"), None, Some("TypeError")), 1_000);
+        state.record_error_at(input(Some("float-ball"), Some("assets/index.js:3:40"), Some("TypeError")), 1_000);
+        assert_eq!(state.queue.len(), 2, "同指纹不同 windowLabel 必须拆成两行");
+        assert_eq!(state.queue[0]["properties"]["fingerprint"], state.queue[1]["properties"]["fingerprint"]);
+        assert_eq!(state.queue[0]["properties"]["windowLabel"], "float-panel");
+        assert_eq!(state.queue[1]["properties"]["windowLabel"], "float-ball");
+        assert_eq!(state.queue[1]["properties"]["location"], "assets/index.js:3:40");
+
+        // 同维度合并：首条无 location 时补写；已存在的 errorType 不被后到事件覆盖。
+        state.record_error_at(input(Some("float-panel"), Some("assets/index.js:9:9"), Some("RangeError")), 1_100);
+        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.queue[0]["properties"]["count"], 2);
+        assert_eq!(state.queue[0]["properties"]["location"], "assets/index.js:9:9");
+        assert_eq!(state.queue[0]["properties"]["errorType"], "TypeError");
+
+        // 首条已有 location 时保留首条，不被后到坐标覆盖。
+        state.record_error_at(input(Some("float-panel"), Some("assets/index.js:99:1"), Some("TypeError")), 1_200);
+        assert_eq!(state.queue[0]["properties"]["count"], 3);
+        assert_eq!(state.queue[0]["properties"]["location"], "assets/index.js:9:9");
+
+        // 结算按维度 key 清理窗口，避免下一窗口重复叠加。
+        let batch = state.queue.clone();
+        settle_flush(&mut state, Ok(()), &batch);
+        assert!(state.queue.is_empty());
+        assert!(state.error_windows.is_empty());
+    }
+
+    #[test]
+    fn health_bucket_flushes_to_urgent_events_immediately() {
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        state.health.insert("quota_exhausted".into(), 3);
+        state.health.insert("send_failed".into(), 0);
+        assert!(state.flush_health_events());
+        assert!(state.health.is_empty());
+        assert_eq!(state.urgent_queue.len(), 2);
+        let quota = state
+            .urgent_queue
+            .iter()
+            .find(|event| event["properties"]["metric"] == "quota_exhausted")
+            .unwrap();
+        assert_eq!(quota["name"], "telemetry_health");
+        assert_eq!(quota["schemaVersion"], 2);
+        assert_eq!(quota["properties"]["value"], 3);
+        assert_eq!(quota["properties"]["window"], "hour");
+        assert_eq!(quota["properties"]["reason"], "quota_exhausted");
+        let failed = state
+            .urgent_queue
+            .iter()
+            .find(|event| event["properties"]["metric"] == "send_failed")
+            .unwrap();
+        assert_eq!(failed["properties"]["value"], 1, "0 值按 1 上报，避免空指标");
+        assert!(!state.flush_health_events(), "空桶不再生成事件");
     }
 
     #[test]
@@ -2530,6 +2851,12 @@ mod tests {
                 location: loc.clone(),
                 http_status: None,
                 retryable: Some(false),
+                operation: None,
+                error_type: None,
+                error_code: None,
+                window_label: None,
+                resource_kind: None,
+                resource_scheme: None,
             },
             1_000_000,
         );
@@ -2538,16 +2865,12 @@ mod tests {
         assert_eq!(props["location"], "src/pty.rs:205");
         assert_eq!(
             props["fingerprint"],
-            compute_error_fingerprint(
-                "app_error",
-                "UNCLASSIFIED",
+            json!(crate::telemetry_v2::fingerprint(
+                crate::telemetry_v2::EVENT_APP_ERROR,
                 "app",
-                "runtime",
-                Some("pty_open"),
-                Some("io"),
-                Some("src/pty.rs:205"),
-                None,
-            )
+                "pty_open",
+                "io",
+            ))
         );
         if let Some(tag) = os_version_tag() {
             assert_eq!(props["osVersion"], tag);
@@ -2578,6 +2901,12 @@ mod tests {
                     location: Some(format!("src/lib.rs:{}", idx + 1)),
                     http_status: None,
                     retryable: Some(false),
+                    operation: None,
+                    error_type: None,
+                    error_code: None,
+                    window_label: None,
+                    resource_kind: None,
+                    resource_scheme: None,
                 },
             );
             assert!(!persisted, "初始化前不应直接落盘，应暂存在启动缓冲");
@@ -2595,6 +2924,12 @@ mod tests {
             location: Some("src/proxy.rs:335".into()),
             http_status: None,
             retryable: Some(true),
+            operation: None,
+            error_type: None,
+            error_code: None,
+            window_label: None,
+            resource_kind: None,
+            resource_scheme: None,
         }];
         drain_early_errors_into(&mut unconsented, &mut unconsented_early);
         assert!(unconsented_early.is_empty());
@@ -2670,6 +3005,69 @@ mod tests {
         assert_eq!(classified_html.reason.as_deref(), Some("parse"));
 
         server.abort();
+    }
+
+    #[test]
+    fn error_events_use_v2_contract_with_stable_fingerprint() {
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        state.error_day = today();
+        let first = TelemetryErrorInput {
+            code: ErrorCode::Ipc,
+            scope: ErrorScope::Ipc,
+            stage: ErrorStage::Ipc,
+            action: Some("zcode_reset_status".into()),
+            reason: Some("network".into()),
+            location: Some("assets/Workbench.js:44:12".into()),
+            http_status: Some(503),
+            retryable: Some(true),
+            operation: None,
+            error_type: Some("TypeError".into()),
+            error_code: Some("ECONNREFUSED".into()),
+            window_label: Some("float-panel".into()),
+            resource_kind: None,
+            resource_scheme: None,
+        };
+        state.record_error_at(first, 5_000);
+        let second = TelemetryErrorInput {
+            code: ErrorCode::Ipc,
+            scope: ErrorScope::Ipc,
+            stage: ErrorStage::Ipc,
+            action: Some("zcode_reset_status".into()),
+            reason: Some("network".into()),
+            location: None,
+            http_status: None,
+            retryable: Some(true),
+            operation: None,
+            error_type: Some("TypeError".into()),
+            error_code: Some("ECONNREFUSED".into()),
+            window_label: Some("float-panel".into()),
+            resource_kind: None,
+            resource_scheme: None,
+        };
+        state.record_error_at(second, 6_000);
+        assert_eq!(state.queue.len(), 1);
+        let event = &state.queue[0];
+        assert_eq!(event["schemaVersion"], 2);
+        let props = &event["properties"];
+        assert_eq!(props["component"], "ipc");
+        assert_eq!(props["operation"], "zcode_reset_status");
+        assert_eq!(props["reason"], "network");
+        assert_eq!(props["windowLabel"], "float-panel");
+        assert_eq!(props["errorType"], "TypeError");
+        assert_eq!(props["errorCode"], "ECONNREFUSED");
+        assert_eq!(props["count"], 2);
+        assert_eq!(
+            props["fingerprint"],
+            json!(crate::telemetry_v2::fingerprint(
+                crate::telemetry_v2::EVENT_APP_ERROR,
+                "ipc",
+                "zcode_reset_status",
+                "network",
+            ))
+        );
+        let raw = serde_json::to_string(props).unwrap();
+        assert!(!raw.contains("secret") && !raw.contains('\\'));
     }
 
     /// 需要本地遥测配置与网络；会向接收端真实发送一条 app_start。

@@ -248,7 +248,7 @@ export async function pushProject(
       failed += 1
       const reason = error instanceof Error ? error.message : String(error)
       messages.push(`${label}：${reason}`)
-      logError('sync', '会话推送失败', { session: item.session.id, message: reason })
+      logError('sync', '会话推送失败', { operation: 'session_push', session: item.session.id, message: reason })
     }
     options.onProgress?.(done, total, label)
   }

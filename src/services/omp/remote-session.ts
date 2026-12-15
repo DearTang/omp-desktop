@@ -50,12 +50,13 @@ async function handleSessionOpen(sessionId: string): Promise<void> {
       const sessions = await listSessions(300, false)
       const meta = sessions.find((item) => item.id === sessionId)
       if (!meta) {
-        logError('remote', '手机请求打开的会话既不在册也不在会话索引里', { sessionId })
+        logError('remote', '手机请求打开的会话既不在册也不在会话索引里', { operation: 'session_lookup', sessionId })
         return
       }
       cwd = meta.cwd
     } catch (error) {
       logError('remote', '会话索引读取失败，无法恢复手机请求的会话', {
+        operation: 'session_index_read',
         sessionId,
         message: String(error),
       })
@@ -77,7 +78,7 @@ async function handleSessionCreate(cwd: string): Promise<void> {
   // 手机只能在本机登记过的项目下建会话：随手一个目录等于让它在任意路径
   // 起 omp 进程，越过了侧栏能做的所有校验
   if (!projects.projects[cwd] || projects.isProjectArchived(cwd)) {
-    logError('remote', '手机请求新建会话的项目目录不在本机登记列表', { cwd })
+    logError('remote', '手机请求新建会话的项目目录不在本机登记列表', { operation: 'session_create_project', cwd })
     return
   }
   logInfo('remote', '手机请求新建会话，转发到工作台欢迎态', { cwd })
@@ -174,7 +175,7 @@ export async function startRemoteSessionRequests(): Promise<() => void> {
     ) {
       handleTagUpdate(payload.cwd, payload.tags)
     } else {
-      logError('remote', '手机端会话请求形状不认识', { payload: JSON.stringify(payload) })
+      logError('remote', '手机端会话请求形状不认识', { operation: 'session_request_shape', payload: JSON.stringify(payload) })
     }
   })
 }

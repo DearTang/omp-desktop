@@ -6,14 +6,16 @@
  * 用法：
  *   node scripts/resolve-telemetry-location.mjs <buildId> <assets/...:line[:col]> [--target desktop|mobile]
  */
-import { existsSync, readFileSync } from 'node:fs'
-import { resolve, sep } from 'node:path'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { basename, dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 const B64_MAP = new Map([...B64].map((ch, idx) => [ch, idx]))
 const LOCATION_RE = /^(assets\/[A-Za-z0-9._/-]+):([1-9]\d{0,5})(?::([1-9]\d{0,5}))?$/
+// 与前端 normalizeTelemetryAssetPath 的 hash 规则一致：assets/<name>-<8位hash>.<ext>.map
+const HASHED_MAP_RE = /^(.+?)-[A-Za-z0-9_-]{8}(\.[A-Za-z0-9]+)\.map$/
 
 function decodeVlqSegment(segment) {
   const values = []
@@ -120,10 +122,29 @@ export function resolveTelemetryLocation({ root = ROOT, buildId, location, targe
   if (!mapPath.startsWith(`${targetRoot}${sep}`)) {
     throw new Error(`非法的 SourceMap 归档路径：${location}`)
   }
+  let resolvedMapPath = mapPath
   if (!existsSync(mapPath)) {
+    // 遥测上报的 location 已剥离构建 hash（assets/index.js），归档 map 仍保留 hash 文件名。
+    const dir = dirname(mapPath)
+    const assetName = basename(assetPath)
+    const dot = assetName.lastIndexOf('.')
+    const stem = dot > 0 ? assetName.slice(0, dot) : assetName
+    const ext = dot > 0 ? assetName.slice(dot) : ''
+    const candidates = existsSync(dir)
+      ? readdirSync(dir).filter((name) => {
+          const match = HASHED_MAP_RE.exec(name)
+          return match !== null && match[1] === stem && match[2] === ext
+        })
+      : []
+    if (candidates.length > 1) {
+      throw new Error(`存在多个候选归档 SourceMap（${candidates.join('、')}）：${mapPath}`)
+    }
+    if (candidates.length === 1) resolvedMapPath = resolve(dir, candidates[0])
+  }
+  if (!existsSync(resolvedMapPath)) {
     throw new Error(`未找到归档 SourceMap：${mapPath}`)
   }
-  const mapData = JSON.parse(readFileSync(mapPath, 'utf8'))
+  const mapData = JSON.parse(readFileSync(resolvedMapPath, 'utf8'))
   const hit = lookupSourceMap(mapData, Number(rawLine), rawCol ? Number(rawCol) : 1)
   if (!hit || !hit.source) return null
   const normalizedSource = hit.source.replace(/^(?:\.\.\/)+/, '')
@@ -135,7 +156,7 @@ export function resolveTelemetryLocation({ root = ROOT, buildId, location, targe
     line: hit.line,
     column: hit.column,
     name: hit.name,
-    mapPath,
+    mapPath: resolvedMapPath,
   }
 }
 

@@ -57,7 +57,7 @@ myui/         上游组件库（node_modules/myui，不复制源码）
 ### 第一步：安装固定 tag 的 MyUI
 
 ```bash
-pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.49.0
+pnpm add myui@git+https://gitee.com/argustang/my-ui.git#v1.56.0
 pnpm add vue reka-ui vue-i18n
 # 使用 Element Plus 兼容组件或 myui/element-theme 时再安装
 pnpm add -D element-plus

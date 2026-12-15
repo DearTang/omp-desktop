@@ -20,6 +20,14 @@ import { parseCron, nextCronRun } from './cron'
 import { logError, logInfo } from '@/services/logger'
 import { OmpSession } from './rpc-client'
 import { bindTaskSession, registerSession } from './session-registry'
+import { isSelectorProviderDisabled } from '@/config/ompProviders'
+
+/** 该选择器能否作为会话模型下发（空 / 裸 id 都算可用）；被禁用供应商名下不下发 */
+function usableScheduleModel(selector: string, disabled: ReadonlyArray<string>): string | undefined {
+  const trimmed = selector.trim()
+  if (!trimmed) return undefined
+  return isSelectorProviderDisabled(trimmed, disabled) ? undefined : trimmed
+}
 
 /** 扫描间隔（与 auto-switch 引擎同档：30s 足够分钟粒度，还兜得住一次丢拍） */
 const TICK_MS = 30_000
@@ -97,7 +105,7 @@ async function executeSchedule(task: ScheduleTask, trigger: 'cron' | 'manual'): 
       message,
       type: 'error',
     })
-    logError('schedule', `定时任务执行失败：${task.name}`, { schedule: task.id, message })
+    logError('schedule', `定时任务执行失败：${task.name}`, { operation: 'task_run', schedule: task.id, message })
   }
 
   try {
@@ -128,7 +136,9 @@ async function executeSchedule(task: ScheduleTask, trigger: 'cron' | 'manual'): 
     }
     await session.start({
       cwd: task.cwd,
-      model: task.model || settings.resolvedModel || undefined,
+      // 被禁用供应商名下的模型不下发：任务里存的固定模型可能指着已禁用的那家，
+      // 传下去就是无人值守的一次必然失败。不传时 omp 用默认模型，任务照常跑。
+      model: usableScheduleModel(task.model || settings.resolvedModel, settings.disabledProviders),
       thinking: task.thinking || settings.defaultThinking || undefined,
       approvalMode: CHAT_MODE_APPROVAL_TIER[normalizeChatMode(task.mode)],
       appendSystemPrompt: injectText,

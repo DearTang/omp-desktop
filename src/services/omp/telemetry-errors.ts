@@ -1,10 +1,14 @@
-import { telemetryRecordError } from '@/api/omp/commands'
-import { isTauriRuntime } from '@/api/omp/bridge'
+import { telemetryHealthNote, telemetryRecordError } from '@/api/omp/commands'
+import { getTauriWindowLabel, isTauriRuntime } from '@/api/omp/bridge'
 import type {
   TelemetryErrorCode,
   TelemetryErrorInput,
   TelemetryErrorReason,
   TelemetryErrorScope,
+  TelemetryErrorType,
+  TelemetryResourceKind,
+  TelemetryResourceScheme,
+  TelemetryWindowLabel,
 } from '@/api/omp/types'
 
 const WINDOW_MS = 5 * 60_000
@@ -64,7 +68,34 @@ const VALID_REASONS: Record<TelemetryErrorReason, true> = {
   panic: true,
   unclean_exit: true,
   unknown: true,
+  resource_load: true,
 }
+
+const ERROR_TYPES: Record<TelemetryErrorType, true> = {
+  TypeError: true,
+  ReferenceError: true,
+  SyntaxError: true,
+  RangeError: true,
+  DOMException: true,
+  AbortError: true,
+  Error: true,
+  unknown: true,
+}
+const WINDOW_LABELS: Record<TelemetryWindowLabel, true> = {
+  main: true,
+  'float-panel': true,
+  'float-ball': true,
+  'desktop-pet': true,
+  'desktop-activity': true,
+  unknown: true,
+}
+const RESOURCE_KINDS: Record<TelemetryResourceKind, true> = {
+  img: true, script: true, link: true, font: true, style: true, media: true, other: true, unknown: true,
+}
+const RESOURCE_SCHEMES: Record<TelemetryResourceScheme, true> = {
+  bundled: true, http: true, https: true, file: true, data: true, blob: true, tauri: true, other: true, unknown: true,
+}
+const ERROR_CODE_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,31}$/
 
 const ERROR_NAME_REASONS: Record<string, TelemetryErrorReason> = {
   TypeError: 'type_error',
@@ -76,16 +107,17 @@ const ERROR_NAME_REASONS: Record<string, TelemetryErrorReason> = {
 }
 
 const MESSAGE_REASON_RULES: Array<[RegExp, TelemetryErrorReason]> = [
+  [/资源加载失败|资源加载错误|加载资源失败|资源加载异常|\b(?:failed to load|load failed|loading failed)\b/i, 'resource_load'],
   [/\b(?:enoent|not\s+found|os error 2)\b|找不到|不存在|未找到/i, 'not_found'],
   [/\b(?:etimedout|timed?\s*out)\b|超时/i, 'timeout'],
   [/\b(?:tls|ssl|x509|certificate|handshake)\b|证书/i, 'tls'],
   [/\b(?:(?:http|status)\s*[:=]?\s*429|too many requests|rate\s*limit)\b|限流|过于频繁/i, 'rate_limited'],
   [/\b(?:(?:http|status)\s*[:=]?\s*(?:401|403)|unauthorized|forbidden|invalid[_\s-]?token|site_key)\b|未登录|未授权|鉴权失败/i, 'auth'],
-  [/\b(?:eacces|eperm|permission denied|access is denied|os error 5)\b|拒绝访问|权限不足/i, 'permission'],
+  [/\b(?:eacces|eperm|permission denied|access is denied|os error 5)\b|拒绝访问|权限不足|权限拒绝|权限受限/i, 'permission'],
   [/\b(?:not configured|missing config)\b|未配置|缺少配置/i, 'missing_config'],
   [/\b(?:unexpected token|parse error|syntax error|invalid\s+(?:json|yaml|toml)|(?:json|yaml|toml)\s+(?:parse|syntax|decode|error))\b|解析失败|反序列化失败/i, 'parse'],
   [/\b(?:aborted|cancell?ed)\b|已取消/i, 'aborted'],
-  [/\b(?:econnrefused|econnreset|enotfound|dns|fetch failed|failed to fetch|network\s*error|offline)\b|网络|连接失败/i, 'network'],
+  [/\b(?:econnrefused|econnreset|enotfound|dns|fetch failed|failed to fetch|network\s*error|offline|error sending request|request failed|failed to connect|connection refused)\b|网络|连接失败|连接\s*\S*\s*失败|网关失败|连接被拒绝/i, 'network'],
   [/\b(?:HTTP\s+5\d{2}|bad gateway|service unavailable|internal server error)\b/i, 'server_error'],
   [/\b(?:enospc|ebusy|disk full|i\/o error)\b|读写失败|写入失败|读取失败|磁盘/i, 'io'],
   [/\b(?:spawn|exit code|terminated)\b|子进程|进程异常|退出码/i, 'process'],
@@ -112,6 +144,12 @@ export function sanitizeTelemetryAction(value: unknown): string | undefined {
 }
 
 const WRAPPER_FRAME_RE = /(?:^|\/)(?:bridge|logger|telemetry-errors)(?:-[A-Za-z0-9_-]+)?\.(?:js|ts)$/
+const ASSET_HASH_SUFFIX_RE = /^(assets\/.+?)-[A-Za-z0-9_-]{8}(\.[A-Za-z0-9]+)$/
+
+/** 剥离 Vite 构建 hash，使 location 跨版本稳定（assets/bridge-CoJqxnyI.js → assets/bridge.js）。 */
+export function normalizeTelemetryAssetPath(path: string): string {
+  return path.replace(ASSET_HASH_SUFFIX_RE, '$1$2')
+}
 
 /** 从静态 source 或 JS stack 提取本应用相对坐标（`assets/...:行[:列]` / `src/...:行[:列]`），优先跳过公共封装帧指向业务调用点。 */
 export function sanitizeTelemetryLocation(value: unknown): string | undefined {
@@ -124,10 +162,12 @@ export function sanitizeTelemetryLocation(value: unknown): string | undefined {
     const candidate = match?.[1]
     if (!candidate || candidate.length > 96 || candidate.includes('//')) continue
     if (!STATIC_LOCATION_RE.test(candidate)) continue
-    const path = candidate.slice(0, candidate.indexOf(':'))
-    if (path.length > 80 || path.endsWith('/')) continue
-    if (!WRAPPER_FRAME_RE.test(path)) return candidate
-    fallback ??= candidate
+    const rawPath = candidate.slice(0, candidate.indexOf(':'))
+    if (rawPath.length > 80 || rawPath.endsWith('/')) continue
+    const path = normalizeTelemetryAssetPath(rawPath)
+    const normalized = path === rawPath ? candidate : path + candidate.slice(rawPath.length)
+    if (!WRAPPER_FRAME_RE.test(path)) return normalized
+    fallback ??= normalized
   }
   return fallback
 }
@@ -163,6 +203,65 @@ export function classifyTelemetryReason(extra: unknown, fallbackMessage?: string
     }
   }
   return undefined
+}
+
+export function sanitizeTelemetryErrorCode(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!ERROR_CODE_RE.test(trimmed) || trimmed.includes('..')) return undefined
+  return trimmed
+}
+
+function extractTelemetryErrorType(extra: unknown): TelemetryErrorType | undefined {
+  if (!extra || typeof extra !== 'object') return undefined
+  const record = extra as Record<string, unknown>
+  const raw = record.errorType ?? record.name
+  if (typeof raw !== 'string') return undefined
+  return Object.hasOwn(ERROR_TYPES, raw) ? (raw as TelemetryErrorType) : undefined
+}
+
+function extractTelemetryErrorCode(extra: unknown): string | undefined {
+  if (!extra || typeof extra !== 'object') return undefined
+  return sanitizeTelemetryErrorCode((extra as Record<string, unknown>).code)
+}
+
+function extractTelemetryOperation(extra: unknown): string | undefined {
+  if (!extra || typeof extra !== 'object') return undefined
+  // operation 决定指纹粒度。缺它时退回 action 的解析链（command/action/…），
+  // 否则同一 scope 下的错误会塌缩成一个指纹。
+  return sanitizeTelemetryAction((extra as Record<string, unknown>).operation) ?? extractTelemetryAction(extra)
+}
+
+function extractTelemetryWindowLabel(extra: unknown): TelemetryWindowLabel | undefined {
+  if (extra && typeof extra === 'object') {
+    const raw = (extra as Record<string, unknown>).windowLabel
+    if (typeof raw === 'string' && Object.hasOwn(WINDOW_LABELS, raw)) return raw as TelemetryWindowLabel
+  }
+  try {
+    const label = getTauriWindowLabel()
+    if (label && Object.hasOwn(WINDOW_LABELS, label)) return label as TelemetryWindowLabel
+  } catch {
+    // 读取窗口标签失败不影响错误上报
+  }
+  return undefined
+}
+
+function extractTelemetryResourceKind(extra: unknown): TelemetryResourceKind | undefined {
+  if (!extra || typeof extra !== 'object') return undefined
+  const record = extra as Record<string, unknown>
+  const raw = record.resourceKind ?? record.resourceTag
+  if (typeof raw !== 'string') return undefined
+  const normalized = raw.trim().toLowerCase()
+  if (Object.hasOwn(RESOURCE_KINDS, normalized)) return normalized as TelemetryResourceKind
+  return normalized ? 'other' : undefined
+}
+
+function extractTelemetryResourceScheme(extra: unknown): TelemetryResourceScheme | undefined {
+  if (!extra || typeof extra !== 'object') return undefined
+  const raw = (extra as Record<string, unknown>).resourceScheme
+  if (typeof raw !== 'string') return undefined
+  const normalized = raw.trim().toLowerCase()
+  return Object.hasOwn(RESOURCE_SCHEMES, normalized) ? (normalized as TelemetryResourceScheme) : undefined
 }
 
 export function telemetryErrorHttpStatus(extra: unknown, fallbackMessage?: string): number | undefined {
@@ -213,23 +312,61 @@ export function createTelemetryErrorLimiter(
   const calls: number[] = []
   let reporting = false
 
+  let pendingDrops = 0
+  let lastDropReportAt = 0
+  const reportDrops = (at: number): void => {
+    if (pendingDrops <= 0) return
+    if (lastDropReportAt > 0 && at - lastDropReportAt < COALESCE_WINDOW_MS) return
+    const value = Math.min(pendingDrops, 1000)
+    pendingDrops = 0
+    lastDropReportAt = at
+    try {
+      void Promise.resolve(telemetryHealthNote('quota_exhausted', value)).catch(() => undefined)
+    } catch {
+      // 健康计数失败不得影响日志与错误上报
+    }
+  }
+  const noteDrop = (at: number): void => {
+    pendingDrops += 1
+    reportDrops(at)
+  }
+
   return (scope: string, extra?: unknown, message?: string): void => {
     if (reporting || (!isTauriRuntime() && !import.meta.env.DEV)) return
+    const at = now()
+    if (pendingDrops > 0) reportDrops(at)
     const input = classifyTelemetryError(scope)
     const action = extractTelemetryAction(extra)
     const reason = classifyTelemetryReason(extra, message)
     const location = extractTelemetryLocation(extra)
     const httpStatus = telemetryErrorHttpStatus(extra, message)
+    const operation = extractTelemetryOperation(extra)
+    const errorType = extractTelemetryErrorType(extra)
+    const errorCode = extractTelemetryErrorCode(extra)
+    const windowLabel = extractTelemetryWindowLabel(extra)
+    const resourceKind = extractTelemetryResourceKind(extra)
+    const resourceScheme = extractTelemetryResourceScheme(extra)
     if (action !== undefined) input.action = action
     if (reason !== undefined) input.reason = reason
     if (location !== undefined) input.location = location
     if (httpStatus !== undefined) input.httpStatus = httpStatus
-    const key = `${input.code}:${input.scope}:${input.stage}:${input.action ?? ''}:${input.reason ?? ''}:${input.location ?? ''}:${input.httpStatus ?? ''}`
-    const at = now()
+    if (operation !== undefined) input.operation = operation
+    if (errorType !== undefined) input.errorType = errorType
+    if (errorCode !== undefined) input.errorCode = errorCode
+    if (windowLabel !== undefined) input.windowLabel = windowLabel
+    if (resourceKind !== undefined) input.resourceKind = resourceKind
+    if (resourceScheme !== undefined) input.resourceScheme = resourceScheme
+    const key = `${input.code}:${input.scope}:${input.stage}:${input.action ?? ''}:${input.reason ?? ''}:${input.location ?? ''}:${input.httpStatus ?? ''}:${input.operation ?? ''}:${input.windowLabel ?? ''}:${input.resourceKind ?? ''}:${input.resourceScheme ?? ''}`
     const previous = lastSent.get(key)
-    if (previous !== undefined && at >= previous && at - previous < COALESCE_WINDOW_MS) return
+    if (previous !== undefined && at >= previous && at - previous < COALESCE_WINDOW_MS) {
+      noteDrop(at)
+      return
+    }
     while (calls.length > 0 && at - calls[0] >= WINDOW_MS) calls.shift()
-    if (calls.length >= MAX_CALLS) return
+    if (calls.length >= MAX_CALLS) {
+      noteDrop(at)
+      return
+    }
     if (lastSent.size >= MAX_KEYS) lastSent.delete(lastSent.keys().next().value!)
     lastSent.set(key, at)
     calls.push(at)

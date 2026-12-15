@@ -10,10 +10,16 @@ const FLOAT_BALL_COMMANDS: &[&str] = &[
     "show_main_window",
     // 右键菜单：球窗口只有 64×64，HTML 浮层放不下 → 弹原生菜单
     "float_open_menu",
+    // 遥测是只增日志的诊断通道：辅助窗口的错误日志也必须能进遥测；
+    // 字段已有 Rust 白名单/配额校验，不暴露任何主窗口能力。
+    "telemetry_record_error",
+    "telemetry_health_note",
 ];
 
 const FLOAT_PANEL_COMMANDS: &[&str] = &[
     "last_quota",
+    "telemetry_record_error",
+    "telemetry_health_note",
     "float_panel_pinned",
     "close_float_panel",
     "hide_float_panel",
@@ -36,6 +42,8 @@ const FLOAT_PANEL_COMMANDS: &[&str] = &[
 ];
 
 const DESKTOP_PET_COMMANDS: &[&str] = &[
+    "telemetry_record_error",
+    "telemetry_health_note",
     "pet_manifest",
     "pet_sheet_fetch",
     "pet_cache_load",
@@ -46,7 +54,12 @@ const DESKTOP_PET_COMMANDS: &[&str] = &[
 ];
 
 /// 桌面操作提示小窗只需要补显与隐藏自己；展示内容由主窗口触发。
-const DESKTOP_ACTIVITY_COMMANDS: &[&str] = &["desktop_activity_latest", "desktop_activity_hide"];
+const DESKTOP_ACTIVITY_COMMANDS: &[&str] = &[
+    "desktop_activity_latest",
+    "desktop_activity_hide",
+    "telemetry_record_error",
+    "telemetry_health_note",
+];
 
 /// 按真实 Tauri 窗口标签校验应用命令。
 ///
@@ -197,6 +210,12 @@ mod tests {
         // 重置额度不属于其它辅助窗口的 UI 能力，保持最小权限
         assert!(authorize_command("zcode_reset_status", "float-ball").is_err());
         assert!(authorize_command("zcode_reset_use", "desktop-pet").is_err());
+
+        // 遥测记录/健康计数是只增诊断通道：辅助窗口的错误也必须能上报；字段由 Rust 白名单校验。
+        for label in ["float-ball", "float-panel", "desktop-pet", "desktop-activity"] {
+            assert!(authorize_command("telemetry_record_error", label).is_ok());
+            assert!(authorize_command("telemetry_health_note", label).is_ok());
+        }
     }
 
     #[test]

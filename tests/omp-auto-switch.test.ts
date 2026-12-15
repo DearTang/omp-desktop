@@ -210,6 +210,23 @@ describe('手动执行规则（runRuleNow）', () => {
 
     expect(result.primaryChanged).toBe(false)
   })
+
+  it('目标供应商被禁用：不切换、不登记，手动执行仍留日志并带上原因', async () => {
+    const settings = useOmpSettingsStore()
+    settings.disabledProviders = ['target']
+    const session = fakeSession('t1', 'src/model-a')
+    registerSession(session)
+
+    const result = await runRuleNow(rule())
+
+    expect(session.setModel).not.toHaveBeenCalled()
+    expect(result.switched).toBe(0)
+    expect(result.pending).toBe(0)
+    expect(result.skipped).toBe('provider-disabled')
+    const logs = useOmpAutoswitchStore().logs
+    expect(logs).toHaveLength(1)
+    expect(logs[0].trigger).toBe('manual')
+  })
 })
 
 /**

@@ -125,6 +125,13 @@ const SLOW_RPC_MS = 5_000
  */
 const COMMANDS_TIMEOUT_MS = 30_000
 /**
+ * 启动期模型/命令/统计刷新的兜底下发延时：首条用户输入写入管道后立即下发，
+ * 没有用户输入的会话（打开历史会话）等这么久再发。
+ */
+const STARTUP_REFRESH_FALLBACK_MS = 1_000
+/** omp 侧归为"用户输入"的 RPC 命令：启动期刷新必须排到它们之后（见 deferStartupRefresh） */
+const USER_INPUT_COMMANDS: Record<string, true> = { prompt: true, steer: true, follow_up: true, abort_and_prompt: true }
+/**
  * omp RPC ready 握手超时：防止启动异常时所有待发送命令永久等待。
  *
  * **不是"启动慢"的判据**。实测（2026-11-19，Windows + bun 直启）：omp 在
@@ -599,6 +606,9 @@ export class OmpSession {
 
   private statsTimer: ReturnType<typeof setTimeout> | null = null
   private stateTimer: ReturnType<typeof setTimeout> | null = null
+  /** 启动期刷新的兜底定时器与待发标记（见 deferStartupRefresh） */
+  private startupRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  private startupRefreshPending = false
 
   /**
    * runtime 释放通知（自然退出或主动 dispose 共用）。
@@ -998,6 +1008,11 @@ export class OmpSession {
     this.statsTimer = null
     if (this.stateTimer !== null) clearTimeout(this.stateTimer)
     this.stateTimer = null
+    if (this.startupRefreshTimer !== null) {
+      clearTimeout(this.startupRefreshTimer)
+      this.startupRefreshTimer = null
+    }
+    this.startupRefreshPending = false
     for (const off of this.unlisteners) off()
     this.unlisteners = []
     this.chunkReassembler.reset()
@@ -1227,7 +1242,7 @@ export class OmpSession {
       // omp 的错误帧带 machine-readable code（如 get_messages_page 忙态的 session_busy），
       // 只透传文本会把可重试判定逼成字符串匹配；code 挂上，调用方按语义处理
       if (typeof frame.code === 'string') (error as Error & { code?: string }).code = frame.code
-      logError('session', 'RPC 响应失败', { tabId: this.tabId, requestType: request.type, requestId: id, code, message: error.message })
+      logError('session', 'RPC 响应失败', { operation: request.type, tabId: this.tabId, requestType: request.type, requestId: id, code, message: error.message })
       request.reject(error)
     }
   }
@@ -1248,6 +1263,7 @@ export class OmpSession {
         // 引擎卡死（长时间无任何帧）、进程已退出。带上这三项才能直接从日志定性。
         const lastFrameAt = this.state.lastFrameAt
         logError('session', 'RPC 请求超时', {
+          operation: type,
           tabId: this.tabId,
           requestType: type,
           requestId: id,
@@ -1271,9 +1287,11 @@ export class OmpSession {
         clearTimeout(request.timer)
         this.pending.delete(id)
       }
-      logError('session', 'RPC stdin 写入失败', { tabId: this.tabId, requestType: type, requestId: id, code: 'stdin_failed', message: error instanceof Error ? error.message : String(error) })
+      logError('session', 'RPC stdin 写入失败', { operation: type, tabId: this.tabId, requestType: type, requestId: id, code: 'stdin_failed', message: error instanceof Error ? error.message : String(error) })
       throw error
     }
+    // 用户输入已写入管道：启动期刷新紧随其后下发，不挡在首条消息前面（见 deferStartupRefresh）
+    if (USER_INPUT_COMMANDS[type]) this.flushStartupRefresh()
     return promise
   }
 
@@ -1564,6 +1582,37 @@ export class OmpSession {
     } catch {
       // 不抛：调用方多为帧驱动的 void 调用，失败只影响 overlay，下一帧自然重试
     }
+  }
+
+  /**
+   * 登记启动期的模型/命令/统计刷新，但不立即下发。
+   *
+   * omp 的 RPC 队列是串行的，而 get_available_models 要等后台模型刷新完成才返回
+   * （实测 1.3~10 秒）；启动瞬间就发会把排在后面的首条消息一起挡住。所以改为：
+   * 首条用户输入写入管道后紧随其后下发（与首条回合并发），没有用户输入的会话
+   * （打开历史会话）由兜底定时器触发。
+   */
+  deferStartupRefresh(): void {
+    if (this.disposed || this.startupRefreshPending) return
+    this.startupRefreshPending = true
+    void this.waitForInputReady()
+      .then(() => {
+        if (!this.startupRefreshPending || this.startupRefreshTimer !== null) return
+        this.startupRefreshTimer = setTimeout(() => this.flushStartupRefresh(), STARTUP_REFRESH_FALLBACK_MS)
+      })
+      .catch(() => undefined)
+  }
+
+  private flushStartupRefresh(): void {
+    if (this.startupRefreshTimer !== null) {
+      clearTimeout(this.startupRefreshTimer)
+      this.startupRefreshTimer = null
+    }
+    if (!this.startupRefreshPending || this.disposed) return
+    this.startupRefreshPending = false
+    void this.refreshModels().catch(() => undefined)
+    void this.refreshCommands().catch(() => undefined)
+    void this.refreshSessionStats().catch(() => undefined)
   }
 
   async refreshModels(): Promise<void> {

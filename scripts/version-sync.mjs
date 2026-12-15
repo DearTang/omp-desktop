@@ -75,7 +75,7 @@ export function findVersionMismatches(state) {
  * （本机已经被 PowerShell 的 GBK 误读坑坏过两个文件，不能再冒这个险）。
  * 同文件系统内 rename 是原子的，失败时原文件完好。
  */
-async function atomicWrite(path, text) {
+export async function atomicWrite(path, text) {
   const tempPath = `${path}.version-sync.tmp`
   await writeFile(tempPath, text, 'utf8')
   try {

@@ -538,6 +538,16 @@ export type TelemetryErrorReason =
   | 'not_found' | 'timeout' | 'network' | 'tls' | 'auth' | 'permission' | 'missing_config'
   | 'parse' | 'io' | 'process' | 'rate_limited' | 'server_error' | 'invalid_input'
   | 'type_error' | 'reference_error' | 'dom_error' | 'aborted' | 'panic' | 'unclean_exit' | 'unknown'
+  | 'resource_load'
+export type TelemetryErrorType =
+  | 'TypeError' | 'ReferenceError' | 'SyntaxError' | 'RangeError'
+  | 'DOMException' | 'AbortError' | 'Error' | 'unknown'
+export type TelemetryWindowLabel =
+  | 'main' | 'float-panel' | 'float-ball' | 'desktop-pet' | 'desktop-activity' | 'unknown'
+export type TelemetryResourceKind =
+  | 'img' | 'script' | 'link' | 'font' | 'style' | 'media' | 'other' | 'unknown'
+export type TelemetryResourceScheme =
+  | 'bundled' | 'http' | 'https' | 'file' | 'data' | 'blob' | 'tauri' | 'other' | 'unknown'
 
 /** 只传封闭分类与脱敏静态坐标，不传 message、stack、路径或 URL。 */
 export interface TelemetryErrorInput {
@@ -549,6 +559,12 @@ export interface TelemetryErrorInput {
   location?: string
   httpStatus?: number
   retryable?: boolean
+  operation?: string
+  errorType?: TelemetryErrorType
+  errorCode?: string
+  windowLabel?: TelemetryWindowLabel
+  resourceKind?: TelemetryResourceKind
+  resourceScheme?: TelemetryResourceScheme
 }
 
 /** 代理连通性测试结果（Rust proxy_test_connection） */

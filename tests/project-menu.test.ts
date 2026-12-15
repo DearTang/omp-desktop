@@ -59,6 +59,8 @@ describe('项目菜单', () => {
     expect(document.querySelector('.project-menu-list')?.className).toContain('project-menu-list')
     const style = await readFile('src/views/workbench/components/ProjectMenu.vue', 'utf8')
     expect(style).toMatch(/\.project-menu-list\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/s)
+    // 弹层自身按 reka 的可用高度收缩，内层 flex 让列表滚动而搜索框留驻（窗口压小时不再顶出视口）
+    expect(style).toMatch(/\.my-popper\.project-menu-popper\s*\{[^}]*max-height:\s*var\(--reka-popper-available-height/s)
     expect(document.querySelectorAll('.project-menu-action')).toHaveLength(2)
     wrapper.unmount()
   })

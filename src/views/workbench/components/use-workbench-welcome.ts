@@ -11,6 +11,7 @@ import { compactSession, handoffSession } from '@/services/omp/context-guard'
 import { isRemoteLeaseStale, stripRemoteErrorCode } from '@/services/omp/remote-dev'
 import { parsePromptSequence } from '@/utils/prompt-sequence'
 import { stripModeDirective, stripSkillExpansion } from '@/config/ompPrompts'
+import { logInfo } from '@/services/logger'
 import type ComposerBar from './ComposerBar.vue'
 import type { useComposerExtras } from './composer-extras'
 import type { NewSessionBranchChoice } from './session-branch'
@@ -37,6 +38,9 @@ export function nextTemporaryTaskId(): string {
 export function isTemporaryTaskId(id: string | null | undefined): boolean {
   return typeof id === 'string' && /^new-\d+-\d+$/.test(id)
 }
+
+/** 超过该阈值才记录新会话启动分段耗时，避免正常路径刷日志 */
+const SLOW_SESSION_START_MS = 3000
 
 interface WelcomeOptions {
   route: ReturnType<typeof useRoute>
@@ -190,6 +194,7 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
     const text = welcomeDraft.value.trim()
     const welcomeDraftAtSend = welcomeDraft.value
     if (!text || creating.value || extras.optimizing.value) return
+    const startedAt = Date.now()
     // 目标快照：会话起来后登记；Hermes 后端没有 omp goal，跳过
     const goalDraft = hermesMode.value && selectedRemoteHostId.value ? null : (welcomeGoal?.value ?? null)
     creating.value = true
@@ -205,6 +210,36 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
     remoteWorkspacePath = remoteHostId ? remoteWorkspace.value : undefined
     const remoteBackend = remoteHostId && hermesMode.value ? 'hermes' as const : 'omp' as const
     const taskAtRoute = String(route.query.task ?? '')
+    let createStartedAt = 0
+    let createdSessionAt = 0
+    let navigatedAt = 0
+    let readyAt = 0
+
+    /**
+     * 进入会话页 / 同步真实会话 id。
+     *
+     * `afterReady=false`：createSession 一返回就先用临时 taskId 切进会话页，
+     * 让 omp 冷启动期间显示「正在启动会话…」而不是把用户扣在欢迎页（实测 10s+）。
+     * `afterReady=true`：initialLoad 完成后的兜底——adoptSessionFileId 通常已把
+     * 路由替换成会话文件 id；若还没换且 id 已就位就补一次 replace。
+     * 路由失败只降级为停在欢迎态，不抛出。
+     */
+    const enterSession = async (session: OmpSession, tempTaskId: string, afterReady: boolean): Promise<boolean> => {
+      if (session.isDisposed || session.state?.status?.exited) return false
+      const current = String(route.query.task ?? '')
+      const sessionId = session.state?.status?.sessionId || ''
+      const target = afterReady && sessionId ? sessionId : tempTaskId
+      if (current === taskAtRoute) {
+        await router.push({ path: '/workbench', query: { task: target, cwd: workspace } }).catch(() => undefined)
+        return String(route.query.task ?? '') === target
+      }
+      if (afterReady && current === tempTaskId && sessionId) {
+        await router.replace({ path: '/workbench', query: { task: sessionId, cwd: workspace } }).catch(() => undefined)
+        return true
+      }
+      return current === target
+    }
+
     const consumeWelcomeDraft = (sourceCwd: string) => {
       if (welcomeDraft.value !== welcomeDraftAtSend) return
       welcomeDraft.value = ''
@@ -241,6 +276,7 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
         remoteHermesGatewayUrl = ''
         remoteHermesTunnelId = ''
       }
+      createStartedAt = Date.now()
       const { session, ready: sessionReady } = await createSession({
         taskId,
         title,
@@ -252,6 +288,11 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
         hermesMode: Boolean(remoteHostId && hermesMode.value),
         maxCost: welcomeMaxCost?.value,
       })
+      createdSessionAt = Date.now()
+      // 立刻切到会话页：omp 冷启动期间 TranscriptPane 显示「正在启动会话…」，
+      // 临时 taskId 的路由由 adoptSessionFileId 迁移成真实 id；刷新拿临时 id
+      // 会被路由 watcher 送回欢迎页，不会当历史会话去 --resume。
+      if (await enterSession(session, taskId, false)) navigatedAt = Date.now()
       applyGoalDraft(session, goalDraft)
       if (initBeforePrompt) {
         try {
@@ -265,18 +306,12 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
       const images = remoteHostId ? [] : extras.buildImages()
       const firstPrompt = session.prompt(message, 'followUp', images)
       void firstPrompt.catch(() => undefined)
-      // 路由只等 initialLoad（其中已把临时 taskId 迁成 omp 会话文件 id）：等首条
-      // 消息的完整回合会让欢迎页在冷启动 + 历史加载期间停住，失败回填也拿不到
-      // 会话态才有的 composerRef。
+      // initialLoad（refreshState + loadHistory）只作为首条消息下发与 id 同步的闸门，
+      // 不再阻塞切页——切页已在 createSession 返回时完成。
       await sessionReady
-      // 等待就绪期间会话已被关闭/退出时不得再跳过去：否则路由监听会把 new-<ts> 当历史会话 --resume 必崩
-      if (!session.isDisposed && !session.state.status.exited && String(route.query.task ?? '') === taskAtRoute) {
-        // 路由要指向**当前**的会话 id：推旧键会让路由监听按「历史会话」处理——
-        // 查不到在册条目就当成历史会话去 resume，刚建好的会话被重开一遍。
-        // 路由失败（重复导航/被中止）只降级为停在欢迎态，不能连坐草稿消费。
-        const routeTaskId = session.state?.status?.sessionId || taskId
-        await router.push({ path: '/workbench', query: { task: routeTaskId, cwd: workspace } }).catch(() => undefined)
-      }
+      readyAt = Date.now()
+      // 兜底：adoptSessionFileId 没来得及把路由换成真实 id 时补一次。
+      if (await enterSession(session, taskId, true) && !navigatedAt) navigatedAt = Date.now()
       try {
         await firstPrompt
         consumeWelcomeDraft(preparedSource?.sourceCwd || workspace)
@@ -286,8 +321,25 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
         toast(error instanceof Error ? error.message : t('omp.sendFailed'), { type: 'error' })
         void composerRef.value?.fillDraft(text, { overwrite: false })
       }
+      const finishedAt = Date.now()
+      if (finishedAt - startedAt >= SLOW_SESSION_START_MS) {
+        logInfo('session', '新会话启动耗时', {
+          taskId,
+          tabId: session.tabId,
+          totalMs: finishedAt - startedAt,
+          preMs: createStartedAt - startedAt,
+          createMs: createdSessionAt - createStartedAt,
+          navMs: navigatedAt ? navigatedAt - createdSessionAt : -1,
+          readyMs: readyAt - createdSessionAt,
+          promptMs: finishedAt - readyAt,
+        })
+      }
       refreshTasksSoon()
     } catch (error) {
+      // 已提前切进会话页却在 ready 前失败：送回欢迎态，别让用户留在空会话页。
+      if (navigatedAt && String(route.query.task ?? '') === taskId) {
+        await router.replace({ path: '/workbench', query: { ...route.query, task: taskAtRoute || 'new' } }).catch(() => undefined)
+      }
       const message = error instanceof Error ? error.message : String(error)
       if (remoteHostId && isRemoteLeaseStale(message)) {
         const takeover = await confirmDialog({
@@ -310,16 +362,13 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
               hermesMode: Boolean(remoteHostId && hermesMode.value),
               maxCost: welcomeMaxCost?.value,
             })
+            if (await enterSession(retriedSession, taskId, false)) navigatedAt = Date.now()
             applyGoalDraft(retriedSession, goalDraft)
             const retryMessage = extras.buildMessage(text, retriedSession)
             const retryPrompt = retriedSession.prompt(retryMessage, 'followUp', remoteHostId ? [] : extras.buildImages())
             void retryPrompt.catch(() => undefined)
             await retriedReady
-            if (!retriedSession.isDisposed && !retriedSession.state.status.exited && String(route.query.task ?? '') === taskAtRoute) {
-              // 与主路径同一口径：临时 taskId 已在 initialLoad 里迁成真实会话 id。
-              const routeTaskId = retriedSession.state?.status?.sessionId || taskId
-              await router.push({ path: '/workbench', query: { task: routeTaskId, cwd: workspace } }).catch(() => undefined)
-            }
+            await enterSession(retriedSession, taskId, true)
             await retryPrompt
             consumeWelcomeDraft(preparedSource?.sourceCwd || workspace)
             void autoNameSession(retriedSession, taskId, text)

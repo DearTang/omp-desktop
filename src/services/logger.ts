@@ -454,6 +454,28 @@ function resourceName(target: EventTarget | null): string | null {
   return `${tag.toLowerCase()}${url ? `: ${url}` : ''}`
 }
 
+/** 资源类型只落封闭枚举，不携带资源地址/文件名。 */
+function resourceKindOf(tag: string): string {
+  const lower = tag.toLowerCase()
+  if (lower === 'img' || lower === 'script' || lower === 'link' || lower === 'style') return lower
+  if (lower.includes('font')) return 'font'
+  if (lower === 'video' || lower === 'audio' || lower === 'source' || lower === 'iframe') return 'media'
+  return 'other'
+}
+
+/** 资源 scheme 只取协议头，不携带路径；本地盘符路径归为 file。 */
+function resourceSchemeOf(url: string): string {
+  if (!url) return 'unknown'
+  if (url.startsWith('/') || url.startsWith('assets/')) return 'bundled'
+  if (url.startsWith('http://')) return 'http'
+  if (url.startsWith('https://')) return 'https'
+  if (url.startsWith('data:')) return 'data'
+  if (url.startsWith('blob:')) return 'blob'
+  if (url.startsWith('tauri:')) return 'tauri'
+  if (url.startsWith('file:') || /^[A-Za-z]:[\\/]/.test(url)) return 'file'
+  return 'other'
+}
+
 /** 接管全局错误通道（幂等）；console.log/info 保持原生，避免接管正常输出。 */
 export function installLogger(): void {
   if (installed) return
@@ -486,7 +508,14 @@ export function installLogger(): void {
     const resource = resourceName(event.target)
     if (resource) {
       const resourceTag = resource.split(':')[0]
-      emit('error', 'resource', `资源加载失败：${resource}`, { resourceTag })
+      const url = event.target instanceof Element
+        ? (event.target.getAttribute('src') ?? event.target.getAttribute('href') ?? '')
+        : ''
+      emit('error', 'resource', `资源加载失败：${resource}`, {
+        resourceTag,
+        resourceKind: resourceKindOf(resourceTag),
+        resourceScheme: resourceSchemeOf(url),
+      })
       return
     }
     // 捕获阶段会收到所有 DOM 子节点的非冒泡 error 事件；非资源标签的节点事件不属于 window 脚本异常。

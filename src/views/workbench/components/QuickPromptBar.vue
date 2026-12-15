@@ -14,12 +14,14 @@
  *   行首固定组的宽度同样从测量行实测扣除，临时词再多也不会裁掉项目 chip。
  */
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { MyDialog, MyIcon, MyInput, MyPopover, MyTextArea, toast } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpPromptsStore, resolvedPrompts } from '@/stores/modules/omp-prompts'
+import { MANUAL_QA_QUICK_PROMPT } from '@/config/ompPrompts'
+import { manualQaChecklistPresent } from '@/services/omp/manual-qa'
 import { addTempPrompt, removeTempPrompt, restoreTempPrompt, useTempPrompts } from './temp-prompts'
 import { parsePromptSequence } from '@/utils/prompt-sequence'
 
@@ -44,8 +46,35 @@ const { t } = useLocale()
 
 const projectType = computed(() => projects.projectTypeOf(props.cwd || settings.activeWorkspace))
 
+/**
+ * 带文件门槛的内置提示词（如「真机测试」）只在清单存在的项目里出现：
+ * 探测未返回时按「不满足」处理——宁可晚几十毫秒出现，也不要出现后消失。
+ * 探测结果是缓存的 Promise，同一项目重复切换不重复列目录。
+ */
+const satisfiedBuiltins = ref<ReadonlySet<string>>(new Set())
+
+/** 卸载标记：探测是异步的，晚到的结果会对着已摘除的节点重渲染 */
+let disposed = false
+
+async function refreshSatisfied(cwd: string): Promise<void> {
+  const present = await manualQaChecklistPresent(cwd)
+  // 切项目够快时旧结果会晚到，别让它把新项目的结论盖回去
+  if (disposed || !barRef.value?.isConnected || cwd !== (props.cwd || settings.activeWorkspace)) return
+  satisfiedBuiltins.value = present ? new Set([MANUAL_QA_QUICK_PROMPT.key]) : new Set()
+}
+
+// 不用 immediate：挂载那一刻 barRef 还没赋值，写进去的状态会被上面的守卫丢掉
+watch(
+  () => props.cwd || settings.activeWorkspace,
+  (cwd) => {
+    // 切项目先按「不满足」处理，不让上一个项目的结论滞留到新探测返回
+    satisfiedBuiltins.value = new Set()
+    void refreshSatisfied(cwd)
+  },
+)
+
 const storedPrompts = computed(() =>
-  resolvedPrompts(promptsStore.$state, projectType.value, props.cwd || settings.activeWorkspace),
+  resolvedPrompts(promptsStore.$state, projectType.value, props.cwd || settings.activeWorkspace, satisfiedBuiltins.value),
 )
 
 /**
@@ -189,6 +218,11 @@ function scheduleRecompute(): void {
   })
 }
 
+// KeepAlive 失活期间 DOM 离屏，晚到的结果会被 isConnected 守卫丢弃：重新激活时补一次探测
+onActivated(() => {
+  void refreshSatisfied(props.cwd || settings.activeWorkspace)
+})
+
 onMounted(async () => {
   // ResizeObserver 不可用的环境（个别测试/旧运行时）退化为仅在挂载与集合变化时重算
   if (typeof ResizeObserver === 'function' && barRef.value) {
@@ -197,9 +231,11 @@ onMounted(async () => {
   }
   await nextTick()
   recompute()
+  void refreshSatisfied(props.cwd || settings.activeWorkspace)
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   observer?.disconnect()
   observer = null
   if (recomputeFrame !== null) cancelAnimationFrame(recomputeFrame)

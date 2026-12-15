@@ -145,7 +145,16 @@ function choose(project: ProjectOption): void {
 </template>
 
 <style scoped lang="scss">
+.project-menu {
+  // 弹层限高后由列表滚动，头部（搜索）保持可见
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .project-menu-search {
+  flex: none;
   display: flex;
   align-items: center;
   gap: $space-2;
@@ -176,6 +185,8 @@ function choose(project: ProjectOption): void {
 }
 
 .project-menu-list {
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: min(60vh, 480px);
   padding: $space-1;
   overflow-y: auto;
@@ -263,10 +274,19 @@ function choose(project: ProjectOption): void {
 .my-popper.project-menu-popper {
   width: min(420px, calc(100vw - 96px));
   max-width: calc(100vw - 96px);
+  // 窗口被压小或上方放不下翻到下方时，按 reka 给的可用高度收缩，
+  // 否则 60vh 的列表高度照旧把整个弹层顶出视口
+  max-height: var(--reka-popper-available-height, calc(100vh - 24px));
+  display: flex;
+  flex-direction: column;
 
   .my-popover__body {
+    flex: 1 1 auto;
+    min-height: 0;
     padding: 0;
     overflow: hidden;
+    display: flex;
+    flex-direction: column;
   }
 
   .project-menu-search input {

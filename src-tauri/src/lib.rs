@@ -561,6 +561,7 @@ pub fn run() {
                 telemetry::telemetry_set,
                 telemetry::telemetry_acknowledge,
                 telemetry::telemetry_record_error,
+                telemetry::telemetry_health_note,
                 logging::app_log_dir,
                 logging::app_log_settings,
                 logging::app_log_tail,

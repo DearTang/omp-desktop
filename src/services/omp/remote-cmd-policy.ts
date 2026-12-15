@@ -67,6 +67,7 @@ const DENY: Record<string, true> = {
   'telemetry_set': true,
   'telemetry_acknowledge': true,
   'telemetry_record_error': true,
+  'telemetry_health_note': true,
   // 诊断包含本地日志与遥测健康状态，仅桌面反馈弹窗可读取/导出
   'diagnostics_preview': true,
   'export_diagnostics': true,

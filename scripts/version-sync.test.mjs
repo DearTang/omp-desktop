@@ -132,3 +132,26 @@ test('version sync is idempotent', async () => {
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('test config sync writes Cargo version + -test and logs the previous value', async () => {
+  const root = await createFixture({ cargo: '2.10.0' })
+  const testConfPath = join(root, 'src-tauri', 'tauri.test.conf.json')
+  await writeJson(testConfPath, { version: '0.0.0-test' })
+  const logs = []
+  const originalLog = console.log
+  console.log = (...args) => logs.push(args.join(' '))
+
+  try {
+    const { syncTestVersion } = await import(new URL('./sync-test-version.mjs', import.meta.url).href)
+    const result = await syncTestVersion(root)
+    assert.deepEqual(result, { changed: true, previous: '0.0.0-test', version: '2.10.0-test' })
+    assert.match(logs.join('\n'), /0\.0\.0-test -> 2\.10\.0-test/)
+    const conf = JSON.parse(await readFile(testConfPath, 'utf8'))
+    assert.equal(conf.version, '2.10.0-test')
+
+    assert.equal((await syncTestVersion(root)).changed, false)
+  } finally {
+    console.log = originalLog
+    await rm(root, { recursive: true, force: true })
+  }
+})

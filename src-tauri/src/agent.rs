@@ -1340,7 +1340,7 @@ pub(crate) fn start_agent_process(
                     telemetry_source,
                     uptime,
                     startup_phase,
-                    &crate::omp_env::version_probe_sync(),
+                    &crate::omp_env::version_probe_cached(),
                     telemetry_resumed,
                     detail.as_deref(),
                 );

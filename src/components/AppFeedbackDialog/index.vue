@@ -136,7 +136,7 @@ async function loadLogTail(): Promise<void> {
     logTailTruncated.value = tail.truncated
   } catch (error) {
     // 读不到日志不是致命问题：用户仍可复制诊断信息 + 手动开目录取
-    logError('feedback', '读取日志尾部失败', { message: error instanceof Error ? error.message : String(error) })
+    logError('feedback', '读取日志尾部失败', { operation: 'log_tail_read', message: error instanceof Error ? error.message : String(error) })
     logTail.value = ''
   } finally {
     logTailLoading.value = false

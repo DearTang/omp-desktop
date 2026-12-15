@@ -460,6 +460,14 @@ export interface QuickPromptDef {
   icon: string
   label: BilingualText
   prompt: BilingualText
+  /**
+   * 该提示词只在**含这些项目相对文件**的工作区里出现。
+   *
+   * 用于「只能在这个仓库里跑」的入口：真机测试要读 `docs/manual-qa.json`、
+   * 跑 `pnpm test:manual`，在别的项目里点它必然 ENOENT。判定依据是数据是否
+   * 存在，不是仓库路径（换机器、fork、远程端都成立）。
+   */
+  requiresProjectFiles?: string[]
 }
 
 export function bilingual(text: BilingualText, locale: string): string {
@@ -477,11 +485,12 @@ export const COMMON_QUICK_PROMPT: QuickPromptDef = {
   },
 }
 
-/** 真机测试入口：点击即发送，仍走提示词管理的编辑、启停与排序。 */
+/** 真机测试入口：点击即发送，仍走提示词管理的编辑、启停与排序；只在带清单的仓库里出现。 */
 export const MANUAL_QA_QUICK_PROMPT: QuickPromptDef = {
   key: 'manual-qa-test',
   icon: 'CircleCheck',
   label: { zh: '真机测试', en: 'Device QA' },
+  requiresProjectFiles: ['docs/manual-qa.json'],
   prompt: {
     zh: '请执行 ompDesktop 真机测试。先读取 docs/15-manual-qa.md，再运行 pnpm test:manual -- --json；核对 src-tauri/Cargo.toml 与实际运行版本，版本不一致时停止。只测试登记版本严格小于当前运行版本的条目；仅 X.Y.Z-test 包可测同核心版本 X.Y.Z 登记项，更高版本仍不可测，登记版本本身带 -test 不享受同版本放行。逐项按前置条件、步骤和预期结果实测，保存证据，再用 pnpm test:manual -- record 记录实际测试版本、结果、omp 版本、环境和证据；记录版本必须与运行版本完整一致，不能省略 -test 后缀。通过项归档，失败或阻塞项保留；核心回归项在后续版本复测。重复功能与测试点归并，不重复提问。最后列出通过、失败、阻塞及版本限制未测的数量。\nenter',
     en: 'Run ompDesktop device QA. Read docs/15-manual-qa.md, then run pnpm test:manual -- --json. Compare src-tauri/Cargo.toml with the running app version and stop on mismatch. Test only items whose recorded version is strictly older than the running version. Only an X.Y.Z-test build may test items recorded for X.Y.Z; newer items remain ineligible, and recorded versions carrying -test do not get same-version access. Follow each preconditions, steps and expected result, save evidence, then record the actual tested version, result, omp version, environment and evidence with pnpm test:manual -- record. The recorded tested version must exactly match the running version, including -test. Archive passed items; keep failed or blocked items; rerun core regression items in later versions. Merge duplicate features and test points instead of asking again. Finish with counts for passed, failed, blocked and version-skipped items.\nenter',

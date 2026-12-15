@@ -18,6 +18,8 @@ import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyDialog, MyDraggableList, MyEmpty, MyIcon, confirmDialog, confirmDialogAction, notify, toast } from '@/components/MyUI'
+import { collectReferenceConflicts, confirmProviderDisable, describeConflicts, applyReferenceRepair } from '@/services/omp/reference-repair'
+import type { ReferenceConflict } from '@/services/omp/reference-audit'
 import type { SelectOption } from '@/components/MyUI'
 import {
   deleteModelsProvider,
@@ -843,16 +845,92 @@ function providerToggleHint(entry: ProviderEntry): string {
 /**
  * 切换供应商启停。
  *
- * 只翻桌面端的 localStorage 标记（不写 omp 配置）：所有模型选择界面即时过滤，
- * 指向它的默认模型 / 角色 / 规则原样保留，重新启用即恢复。
+ * 只翻桌面端的 localStorage 标记（不写 omp 配置）：所有模型选择界面即时过滤。
  * 面板卡片照常留在列表里——禁用的供应商也必须能在这里点回来。
+ *
+ * **禁用前先查引用**：默认模型 / 模型角色 / 定时任务 / 自动切换规则 / 子代理 /
+ * 降级链 / 配额源可能还指着这家。有失效引用时弹三态确认：清理并禁用 / 仅禁用 /
+ * 取消。用户选「仅禁用」也照常禁用——引用留着，执行点会各自跳过它们
+ * （不拦下发就只是把问题藏起来）。
  */
-function toggleProvider(entry: ProviderEntry): void {
+async function toggleProvider(entry: ProviderEntry): Promise<void> {
   // 电源按钮是「切换」：当前是启用的（disabled=false），点一下就变成禁用。
   const enabled = entry.disabled
-  settings.setProviderEnabled(entry.id, enabled)
-  const name = entry.alias
-  toast(enabled ? t('omp.providerEnabled', { name }) : t('omp.providerDisabled', { name }), { type: 'info' })
+  if (providerToggling.value) return
+  providerToggling.value = true
+  try {
+    if (!enabled) {
+      // 扫描子代理要 spawn，可能数秒：不加锁时连点会叠出多个确认弹窗。
+      // 名单里要带上「即将被禁用的这一家」，否则查不到它名下的引用。
+      const conflicts = await collectReferenceConflicts({
+        withSubagents: true,
+        disabledProviders: [...settings.disabledProviders, entry.id],
+      }).catch(() => [])
+      if (!(await confirmProviderDisable(conflicts))) return
+    }
+    settings.setProviderEnabled(entry.id, enabled)
+    const name = entry.alias
+    toast(enabled ? t('omp.providerEnabled', { name }) : t('omp.providerDisabled', { name }), { type: 'info' })
+    // 刚刚清理过的引用不该还挂在提示条上
+    void refreshReferenceConflicts()
+  } finally {
+    providerToggling.value = false
+  }
+}
+
+/* ---------- 失效引用提示条 ----------
+ * 禁用供应商是显式动作（有弹窗），模型被删是异步发生的（改 models.yml / omp 升级
+ * 改名），所以还要一条常驻提示：面板打开时扫一次，有失效引用就摆在顶部。
+ */
+const referenceConflicts = ref<ReferenceConflict[]>([])
+const referenceChecking = ref(false)
+/** 启停流程进行中：扫描 + 确认弹窗期间挡住重复点击 */
+const providerToggling = ref(false)
+
+/** 扫描进行中又收到刷新请求：结束后补扫一次，不丢最后一次触发 */
+let referenceRefreshQueued = false
+
+/** 扫一次失效引用（面板挂载与保存供应商后调用；扫描失败静默，不打断面板） */
+async function refreshReferenceConflicts(): Promise<void> {
+  if (referenceChecking.value) {
+    referenceRefreshQueued = true
+    return
+  }
+  referenceChecking.value = true
+  try {
+    referenceConflicts.value = await collectReferenceConflicts({ withSubagents: true })
+  } catch {
+    referenceConflicts.value = []
+  } finally {
+    referenceChecking.value = false
+  }
+  if (referenceRefreshQueued) {
+    referenceRefreshQueued = false
+    await refreshReferenceConflicts()
+  }
+}
+
+/** 供应商/模型保存或删除后：先重拉目录快照，再重扫失效引用（避免用旧目录误判） */
+async function refreshReferenceConflictsAfterCatalogChange(): Promise<void> {
+  await ensureModelCatalogFresh({ force: true }).catch(() => undefined)
+  await refreshReferenceConflicts()
+}
+
+/** 提示条点击：先看清单再决定清理（与禁用时的三态弹窗同一份文案） */
+async function openReferenceRepair(): Promise<void> {
+  const conflicts = referenceConflicts.value
+  if (conflicts.length === 0) return
+  const action = await confirmDialogAction({
+    title: t('omp.refConflictTitle'),
+    message: `${t('omp.refConflictBody', { n: conflicts.length })} ${describeConflicts(conflicts)}`,
+    type: 'warning',
+    confirmButtonText: t('omp.refConflictRepair'),
+    cancelButtonText: t('omp.refConflictKeep'),
+  })
+  if (action !== 'confirm') return
+  const done = await applyReferenceRepair(conflicts)
+  toast(t('omp.refConflictRepaired', { n: done }), { type: 'success' })
+  await refreshReferenceConflicts()
 }
 
 const allEntries = computed<ProviderEntry[]>(() => {
@@ -1372,6 +1450,7 @@ async function importPreset(preset: OmpProviderPreset): Promise<void> {
     markClean()
     // 预设补进来的模型同样改了 models.yml，共享目录快照标脏
     settings.invalidateModelCatalog()
+    void refreshReferenceConflictsAfterCatalogChange()
     void refreshAllSessionModels()
     notifyConfigUpdatedIfRunning()
     // 预设带入的新模型也要有压缩阈值
@@ -1520,6 +1599,7 @@ async function saveProvider(): Promise<boolean> {
     notifyConfigUpdatedIfRunning()
     // 共享目录快照（欢迎页 / 设置页默认模型）也标脏：否则回欢迎页仍是旧清单
     settings.invalidateModelCatalog()
+    void refreshReferenceConflictsAfterCatalogChange()
     // 模型配置同步开着就把这次的改动推给同组其他电脑。
     // 失败只记日志不弹窗：同步是增强，不是保存的前置条件，用户不该被它打断。
     void pushModelsQuietly()
@@ -1555,6 +1635,7 @@ async function removeProvider(id: string) {
     notifyConfigUpdatedIfRunning()
     // 删掉的供应商可能还在共享目录快照里：标脏，回欢迎页/设置页时重拉
     settings.invalidateModelCatalog()
+    void refreshReferenceConflictsAfterCatalogChange()
     // 同步开着就把删除也推出去（按 id 覆盖合并语义下，其他电脑上那份仍在，
     // 但共享桶里的这份已不含它）
     void pushModelsQuietly()
@@ -1936,6 +2017,8 @@ async function fetchModelMeta(options: { silent?: boolean; force?: boolean } = {
     const models = await ensureModelCatalogFresh({ force: options.force })
     if (!selection.value.id && models.length > 0) selectProvider('omp', models[0].provider)
     if (!silent) toast(t('omp.modelMetaFetched', { n: models.length }), { type: 'success' })
+    // 目录刚刷新过：「模型还在不在」的判据变了，失效引用要重扫一遍
+    void refreshReferenceConflicts()
   } catch (error) {
     if (!silent) errorText.value = error instanceof Error ? error.message : t('omp.detectFail')
   }
@@ -1950,6 +2033,9 @@ async function handleProviderAuthenticated(_provider: OmpLoginProvider): Promise
 
 onMounted(() => {
   void loadConfig()
+  // 失效引用体检：目录快照就位后才判得准「模型还在不在」，这里先跑一次，
+  // 目录刷新完成后再补一次（fetchModelMeta 的调用方各自触发，这里兜首帧）
+  void refreshReferenceConflicts()
   // 有缓存就先渲染（进面板不再等 omp 冷启动）；缓存为空或过期才去拉，且有过期缓存时静默补
   const stale =
     Date.now() - settings.modelCatalogAt > MODEL_CATALOG_TTL_MS ||
@@ -2043,6 +2129,18 @@ onBeforeRouteLeave(async () => {
           {{ t('omp.providerAdd') }}
         </MyButton>
       </div>
+    </div>
+
+    <!-- 失效引用提示条：模型被删 / 供应商被禁用后，既有引用还指着它。
+         常驻在这里而不是弹窗——这是「需要用户决定」而非「操作结果」。 -->
+    <div v-if="referenceConflicts.length > 0" class="ref-conflict-bar">
+      <MyIcon name="Warning" :size="15" decorative />
+      <!-- role=status 只包播报文本：live region 里塞按钮会让读屏把操作项当状态播出来 -->
+      <span class="ref-conflict-text" role="status">{{ t('omp.refConflictBar', { n: referenceConflicts.length }) }}</span>
+      <span class="detail-flex" />
+      <MyButton size="small" variant="secondary" @click="openReferenceRepair">
+        {{ t('omp.refConflictReview') }}
+      </MyButton>
     </div>
 
     <p v-if="errorText" class="panel-error" role="alert">{{ errorText }}</p>
@@ -2961,6 +3059,28 @@ onBeforeRouteLeave(async () => {
   margin: 0;
   font-size: $fs-xs;
   color: var(--danger);
+}
+
+/* 失效引用提示条：与错误条同一行高，但用警示色而非危险色（不是失败，是待处理） */
+.ref-conflict-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: $space-2;
+  margin: 0 $space-3 $space-2;
+  padding: $space-2 $space-3;
+  border: 1px solid var(--border-strong);
+  border-radius: $radius-sm;
+  background: var(--bg-elevated);
+  color: var(--warning);
+  font-size: $fs-xs;
+}
+
+.ref-conflict-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .panel-body {

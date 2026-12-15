@@ -46,6 +46,13 @@
 - 验证：`pnpm test:typecheck`、受影响 185 项 Vitest、双端构建与 bundle、Playwright 9 passed（同一既存 flaky）；浏览器实测自定义 footer 桌面 8px / 窄屏 12px、等宽 154px / 高 48px。
 - 剩余意见收敛为：EP 存量按功能域迁移（569 标签 / 49 文件）、两套 EP 外观来源收敛、巨型组件与远程会话端到端验证。
 
+### 第三轮跟进（2026-12-15，MyUI v1.56.0）
+
+- 依赖升级到 `v1.56.0`（commit `1ef4c15`），锁文件同步；`docs/09-distribution.md`、`docs/README.md` 的固定 tag 示例更新到 v1.56.0，升级步骤改为 `pnpm install --no-frozen-lockfile`。
+- 消费端核对无需源码适配：MyCommandPalette 动态层级栈、MyDataTable/MyFilterBar 新增包裹层、危险确认框焦点变化与图标注册表再出口均未命中应用侧内部类/旧行为依赖。
+- 本次只做依赖升级与消费端兼容合并；GenUI、library 规格、401 刷新、权限组合、MySplitPane 等新能力未接入。
+- 验证：`pnpm test:typecheck`、双端构建、`check:bundle`（entry gzip 404601 B / 432000 B）、脚本单测 43 项、myui 相关 64 项通过；全量前端 4317 项中 12 项失败为与 myui 无关的既有失败（静态断言与交互测试漂移）。Edge 浏览器（dev 模式构建 + mock 数据）验证工作台、命令面板、定时任务弹窗 EP 下拉、插件弹窗 Esc、设置页、Showcase 列表/表格页与 390px 移动端均正常，无横向溢出与控制台错误。
+- `pnpm test:browser` 受未提交的遥测首启「匿名使用统计说明」弹窗遮挡与 dev server 中途断开影响，需在遥测改动侧补测试适配后复跑。
 
 尚未完成：
 

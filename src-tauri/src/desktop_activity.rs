@@ -101,23 +101,35 @@ fn show_impl(app: &tauri::AppHandle, payload: ActivityPayload) -> Result<(), Str
 /// 显示但不激活：浮窗只做告知，激活会把用户正在操作的应用顶下去；更关键的是
 /// Windows 的 `Process.MainWindowTitle` 会变成 `desktop-activity`，按标题定位
 /// 主窗口的外部工具（内置桌面技能里的 `pc focus`）随即找不到 OMP Desktop
-/// （2026-12-14 真机测试 QA-029）。
+/// （2026-12-14 与 2026-12-15 两次真机测试 QA-029）。
 ///
-/// 扩展样式只设一次：`WS_EX_NOACTIVATE` 让点击与显示都不激活窗口，
-/// `WS_EX_TOOLWINDOW` 把它排除在「主窗口」判定之外；后者要 `FRAMECHANGED`
-/// 才由系统重新登记窗口身份。
+/// 三条样式缺一不可，且**只有前两条不够**：`WS_EX_NOACTIVATE` 让点击与显示都不
+/// 激活窗口；`WS_EX_TOOLWINDOW` 只影响任务栏与 Alt+Tab，**不影响** .NET
+/// `Process.MainWindowHandle` 的判定——它只看「顶层窗口 + `GetWindow(GW_OWNER)==0`
+/// + 可见」，所以浮窗一旦显示就会顶掉主窗口的标题（实测 exStyle 含 TOOLWINDOW
+/// 仍如此）。因此必须再给浮窗设 owner 主窗口：有 owner 的窗口不进主窗口判定。
+/// 扩展样式只在第一次设，`FRAMECHANGED` 让系统重新登记窗口身份。
 #[cfg(windows)]
 fn show_without_activating(window: &tauri::WebviewWindow) -> Result<(), String> {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GWLP_HWNDPARENT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     static STYLE_APPLIED: AtomicBool = AtomicBool::new(false);
     let handle = window.hwnd().map_err(|error| error.to_string())?;
     let hwnd: HWND = handle.0;
+    // owner 必须每次显示都设：窗口重建后 owner 不继承，而主窗口判定只看它
+    let owner = window
+        .app_handle()
+        .get_webview_window("main")
+        .and_then(|main| main.hwnd().ok())
+        .map(|handle| handle.0 as isize);
     unsafe {
+        if let Some(owner) = owner {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
+        }
         if !STYLE_APPLIED.load(Ordering::SeqCst) {
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let wanted = style | WS_EX_NOACTIVATE as isize | WS_EX_TOOLWINDOW as isize;

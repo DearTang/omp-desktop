@@ -1979,8 +1979,14 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       const content = `// 预览文件：${path}\nexport const preview = true\n`
       return { path, content, bytes: content.length, lines: 2, truncated: false, isBinary: false, utf8Valid: true } as T
     }
-    case 'list_project_dir':
-      return [] as T
+    case 'list_project_dir': {
+      // 预览里按项目名模拟「带清单 / 不带清单」两种工作区：真机测试入口按项目是否
+      // 有 docs/manual-qa.json 决定显示，不模拟这条就永远看不到该 chip
+      const cwd = String(args.cwd ?? '').replace(/\\/g, '/').replace(/\/+$/, '')
+      return (args.dir === 'docs' && /\/ompdesktop$/i.test(cwd)
+        ? [{ name: 'manual-qa.json', path: 'docs/manual-qa.json', isDir: false }]
+        : []) as T
+    }
     case 'write_project_file':
       return { ok: true } as T
     case 'read_image_file':
