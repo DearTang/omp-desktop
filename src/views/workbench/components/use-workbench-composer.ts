@@ -7,7 +7,7 @@ import type { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { filterDeclaredModels, filterDisabledModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos, MODEL_CATALOG_TTL_MS } from '@/services/omp/model-catalog'
 import { CHAT_MODE_DOT_COLORS, CHAT_MODE_META, CHAT_MODES, normalizeChatMode, type OmpChatMode } from '@/config/ompPrompts'
-import { configuredLevelOf, effortsOf, thinkingLevelsFor } from '@/services/omp/thinking-levels'
+import { configuredLevelOf, effortsOf, leanDefaultThinkingOf, thinkingLevelsFor } from '@/services/omp/thinking-levels'
 import { requestUsageRefresh } from '@/services/omp/usage-refresh'
 import { fallbackSlashCommands } from '@/services/omp/skill-commands'
 import { getSession } from '@/services/omp/session-registry'
@@ -36,6 +36,7 @@ interface ComposerOptions {
   currentProjectPath: Ref<string>
   welcomeRemoteScope: Ref<RemoteFileScope | undefined>
   pendingRuleCount: Ref<number>
+  newSessionLean: Ref<boolean>
   sessionUi: Ref<SessionUiState>
   toggleTerminal: () => void
   t: ReturnType<typeof import('@/composables/useLocale').useLocale>['t']
@@ -55,6 +56,7 @@ export function useWorkbenchComposer(options: ComposerOptions) {
     currentProjectPath,
     welcomeRemoteScope,
     pendingRuleCount,
+    newSessionLean,
     sessionUi,
     toggleTerminal,
     t,
@@ -298,16 +300,23 @@ export function useWorkbenchComposer(options: ComposerOptions) {
   function selectorOf(model: OmpModelInfo): string {
     return model.provider ? `${model.provider}/${model.id}` : model.id
   }
+  /** 精简会话的新建初值：按当前模型归一化的 medium（明确不支持思考的模型为空）。 */
+  const welcomeLeanThinking = computed(() => leanDefaultThinkingOf(welcomeSelectedModel.value) ?? undefined)
   const welcomeThinkingOptions = computed<SelectOption[]>(() => {
     if (welcomeRemote.value) return []
     const levels = [...thinkingLevelsFor(welcomeSelectedModel.value)]
-    if (settings.defaultThinking && !levels.includes(settings.defaultThinking)) levels.unshift(settings.defaultThinking)
+    const target = newSessionLean.value ? welcomeLeanThinking.value : settings.defaultThinking
+    if (newSessionLean.value && !target) return []
+    if (target && !levels.includes(target)) levels.unshift(target)
     return levels.map((level) => ({ value: level, label: `${t('omp.thinking')}: ${level}` }))
   })
   let welcomeThinkingTouched = false
   const welcomeThinkingValue = computed({
-    get: () => settings.defaultThinking,
+    get: () =>
+      newSessionLean.value ? (welcomeLeanThinking.value ?? settings.defaultThinking) : settings.defaultThinking,
     set: (value: string) => {
+      // 精简会话的新建思考档固定为归一化 medium，不写回全局默认；会话内可再手调。
+      if (newSessionLean.value) return
       welcomeThinkingTouched = true
       settings.defaultThinking = value as typeof settings.defaultThinking
     },
@@ -373,6 +382,8 @@ export function useWorkbenchComposer(options: ComposerOptions) {
 
   watch(welcomeSelectedModel, (model, previous) => {
     if (!model) return
+    // 精简模式下新建思考档固定走归一化 medium，不把模型档案/最高档写回全局默认或被全局默认覆盖。
+    if (newSessionLean.value) return
     const selector = selectorOf(model)
     if (previous && selector === selectorOf(previous)) return
     const configured = configuredLevelOf(settings.modelProfiles[selector])

@@ -59,7 +59,7 @@ function setup(options: { createError?: Error; promptThrowsSync?: Error } = {}) 
         welcomeDraft, creating: ref(false), pendingSequence: ref([]),
         handleSlashKeydown: () => false, handleWelcomeFileKeydown: () => false,
         currentProjectHome: ref('F:/demo'), selectedRemoteHostId: ref(''), remoteWorkspace: ref(''),
-        hermesMode: ref(false), newSessionBranch: ref(null), newSessionWorktree: ref(false),
+        hermesMode: ref(false), newSessionBranch: ref(null), newSessionWorktree: ref(false), newSessionLean: ref(false),
         composerRef: ref(null), ensureWorkspace: async () => 'F:/demo',
         createSession: async () => {
           if (options.createError) throw options.createError

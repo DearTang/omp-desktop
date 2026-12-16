@@ -30,7 +30,7 @@ import { repairMaxTokens } from './max-tokens-repair'
 import { clearRetryState, pushSystemLine } from './transcript'
 import { selectorMatches } from './auto-switch'
 import { fallbackCandidates } from './fallback-chain'
-import { carryThinkingLevelToModel } from './thinking-levels'
+import { carryThinkingLevelAfterSwitch, leanThinkingSwitchOf, type LeanThinkingSwitch } from './thinking-levels'
 import { compactIfModelOverflow } from './context-guard'
 import { probeModelHealth } from '@/api/omp/commands'
 import { logWarn } from '../logger'
@@ -280,10 +280,12 @@ async function restoreOriginalModel(
   recovery: RecoveryState,
 ): Promise<void> {
   const settings = useOmpSettingsStore()
+  // 快照必须在 setModel 之前取：切换后补拉的状态已是新模型的档位
+  const leanSwitch = leanThinkingSwitchOf(session, session.state.models ?? [])
   state.fallbackSwitching = true
   try {
     await session.setModel(recovery.original)
-    await finishFallbackSwitch(session, recovery.original)
+    await finishFallbackSwitch(session, recovery.original, leanSwitch)
     state.triedModels = []
     cancelRecovery(state)
     pushSystemLine(
@@ -444,9 +446,13 @@ export function clampIntervalSeconds(value: number): number {
 }
 
 /** 降级切换后的收尾：与桌面选择器同一套（思考档对齐 + 溢出压缩） */
-async function finishFallbackSwitch(session: OmpSession, selector: string): Promise<void> {
+async function finishFallbackSwitch(
+  session: OmpSession,
+  selector: string,
+  snapshot: LeanThinkingSwitch,
+): Promise<void> {
   const settings = useOmpSettingsStore()
-  await carryThinkingLevelToModel(session, selector, {
+  await carryThinkingLevelAfterSwitch(session, selector, snapshot, {
     available: session.state.models,
     // 与远程路径同口径：没有「本机手调过等级」的记账，就近迁移而不是拉满最高档
     touched: true,
@@ -478,6 +484,8 @@ async function runFallback(
     if (gen !== state.gen) return true
     if (session.isDisposed || session.state.status.exited) return true
     try {
+      // 快照必须在 setModel 之前取：切换后补拉的状态已是新模型的档位
+      const leanSwitch = leanThinkingSwitchOf(session, session.state.models ?? [])
       state.fallbackSwitching = true
       try {
         await session.setModel(target)
@@ -485,7 +493,7 @@ async function runFallback(
         state.fallbackSwitching = false
       }
       state.triedModels.push(target)
-      await finishFallbackSwitch(session, target)
+      await finishFallbackSwitch(session, target, leanSwitch)
       clearTimer(state)
       state.attempts = 0
       // tried 里此时含起点模型 + 之前切换过的模型：它的长度就是本个备用模型的序号

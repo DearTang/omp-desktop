@@ -17,6 +17,8 @@ export interface OpenTask {
   pendingTitle: boolean
   /** 远端连接已断开：保留只读 transcript，允许手动重连 */
   connectionLost?: boolean
+  /** 会话级精简模式：重启/切换模型等链路据此保持精简档位与注入规则 */
+  lean?: boolean
   /** 恢复的历史会话标题槽为空：首条消息后补命名 */
   pendingUnnamedTitle: boolean
   /** 本会话启动费用上限（USD）；不持久化，由输入区显式设置后重开生效 */
@@ -37,6 +39,8 @@ export interface CreateSessionOptions {
   maxCost?: number
   workspace: string
   remoteHostId?: string
+  /** 会话级精简模式：新会话显式传入；恢复会话按桌面侧标记表自动解析 */
+  lean?: boolean
   backend?: 'omp' | 'hermes'
   remoteWorkspace?: string
   remoteForce?: boolean

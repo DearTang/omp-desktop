@@ -240,6 +240,7 @@ mod tests {
             model: String::new(),
             parent_session: String::new(),
             owned: false,
+            lean: false,
         }
     }
 

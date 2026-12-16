@@ -1176,6 +1176,8 @@ export interface SessionMeta {
    * 直接调 `cli.js` 的工具）写在同一项目目录的会话为 false。
    */
   owned?: boolean
+  /** 桌面端会话级精简标记（Rust 按桌面侧标记表回填；老会话/外部导入缺省 false）。 */
+  lean?: boolean
 }
 
 /** 会话白名单状态（Rust desktop_sessions_state / enable_desktop_only）。 */

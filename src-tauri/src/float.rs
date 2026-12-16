@@ -57,6 +57,7 @@ pub(crate) fn build_window(
         .build()
         .map_err(|e| e.to_string())?;
     compact_style(&window, width, height);
+    watch_transparency(&window);
     Ok(window)
 }
 
@@ -122,7 +123,112 @@ fn compact_style(window: &tauri::WebviewWindow, width: f64, height: f64) {
         }
     }
     let _ = window.set_size(tauri::LogicalSize::new(width, height));
+    reapply_transparency(window);
 }
+
+/// 透明窗口的 DWM 登记在显示 / 显示配置变化 / DWM 合成变化后会丢失：
+/// tao 只在建窗时对隐藏窗口调用一次 DwmEnableBlurBehindWindow，系统关闭
+/// 「透明效果」或显示配置变化后窗口矩形会被当作不透明面涂黑（球圆外黑方块）。
+/// 子类化监听这些时机，延迟到消息循环外重登记（与 tao 建窗时的空区域写法一致）。
+#[cfg(windows)]
+const WM_FLOAT_REAPPLY_DWM: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x51;
+#[cfg(windows)]
+const FLOAT_TRANSPARENCY_SUBCLASS_ID: usize = 0x4642_414C; // "FBAL"
+
+/// 让整个窗口透明（空区域 blur-behind）：与 tao 建窗时的登记同一写法。
+///
+/// # Safety
+/// `hwnd` 必须是当前进程内仍存活的窗口句柄；窗口销毁后不得再调用。
+#[cfg(windows)]
+unsafe fn enable_dwm_transparency(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+    let region = CreateRectRgn(0, 0, -1, -1);
+    let blur = DWM_BLURBEHIND {
+        dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+        fEnable: 1,
+        hRgnBlur: region,
+        fTransitionOnMaximized: 0,
+    };
+    let _ = DwmEnableBlurBehindWindow(hwnd, &blur);
+    if !region.is_null() {
+        let _ = DeleteObject(region);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn float_transparency_subclass_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    uid_subclass: usize,
+    _ref_data: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_NCDESTROY, WM_SHOWWINDOW,
+    };
+    match msg {
+        WM_SHOWWINDOW | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
+            // 不在 wndproc 内改 DWM 状态：投递到消息循环后再重登记
+            PostMessageW(hwnd, WM_FLOAT_REAPPLY_DWM, 0, 0);
+        }
+        WM_FLOAT_REAPPLY_DWM => {
+            enable_dwm_transparency(hwnd);
+            return 0;
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(float_transparency_subclass_proc), uid_subclass);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// 重登记一次透明（DPI 变化后 compact_style 调）
+#[cfg(windows)]
+fn reapply_transparency(window: &tauri::WebviewWindow) {
+    if let Ok(handle) = window.hwnd() {
+        let hwnd: windows_sys::Win32::Foundation::HWND = handle.0;
+        // SAFETY: hwnd 来自存活窗口；enable_dwm_transparency 只调用 Win32 DWM/GDI。
+        unsafe {
+            enable_dwm_transparency(hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn reapply_transparency(_window: &tauri::WebviewWindow) {}
+
+/// 给窗口挂透明重登记子类化（桌面宠物 / 悬浮球 / 面板 / 操作提示窗共用 build_window）
+#[cfg(windows)]
+fn watch_transparency(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    let Ok(handle) = window.hwnd() else {
+        log::warn!("float: 获取窗口句柄失败，跳过透明重登记挂载");
+        return;
+    };
+    let hwnd: windows_sys::Win32::Foundation::HWND = handle.0;
+    // SAFETY: hwnd 来自存活窗口；回调在 WM_NCDESTROY 自行摘除。
+    unsafe {
+        enable_dwm_transparency(hwnd);
+        if SetWindowSubclass(
+            hwnd,
+            Some(float_transparency_subclass_proc),
+            FLOAT_TRANSPARENCY_SUBCLASS_ID,
+            0,
+        ) == 0
+        {
+            log::warn!("float: 透明窗口子类化挂载失败");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn watch_transparency(_window: &tauri::WebviewWindow) {}
 
 /// 悬浮球窗口：默认贴在屏幕右缘、垂直居中（随缩放换算物理像素）
 fn spawn_ball(app: tauri::AppHandle) -> Result<(), String> {

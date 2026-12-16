@@ -83,6 +83,7 @@ import AppPerfPanel from './components/AppPerfPanel.vue'
 import SidebarLabelSubmenu from './components/SidebarLabelSubmenu.vue'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { useOmpFlowLibraryStore } from '@/stores/modules/omp-flow-library'
+import { useOmpSessionFlagsStore } from '@/stores/modules/omp-session-flags'
 import { appUpdateAvailable, appUpdateTag } from '@/services/omp/app-update-flag'
 import { remoteEnabled } from '@/services/omp/remote-flag'
 import ProjectTypeBadge from '@/views/workbench/components/ProjectTypeBadge.vue'
@@ -1917,6 +1918,11 @@ async function copySessionTask(task: { id: string; title: string; cwd: string; f
   }
   try {
     const meta = await copySession(task.file)
+    // 精简标记随副本继承（Rust 已复制标记文件；同步本进程缓存，否则同进程立即打开副本会按普通会话启动）
+    const flags = useOmpSessionFlagsStore()
+    await flags.ensureLoaded()
+    if (flags.has(task.id)) await flags.copy(task.id, meta.id)
+    else if (meta.lean === true) await flags.mark(meta.id)
     // 副本文件名里的标题槽与原会话一致（定宽 256 字节不重排）：只能靠本地显示名区分两条
     const base = projectsStore.sessionTitleOf(task.id, task.title)
     const name = nextCopyName(base, takenCopyNames(task.cwd))

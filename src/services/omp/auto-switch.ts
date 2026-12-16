@@ -25,6 +25,7 @@ import { useOmpAutoswitchStore, type AutoSwitchRule, type AutoSwitchTrigger } fr
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { isSelectorProviderDisabled } from '@/config/ompProviders'
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
+import { carryThinkingLevelAfterSwitch, leanThinkingSwitchOf } from './thinking-levels'
 import { allSessions } from './session-registry'
 import { setSystemLineListener } from './transcript'
 import { snapshotDrained } from '@/utils/quota'
@@ -174,8 +175,19 @@ async function applyRule(
     result.matched += 1
     if (selectorMatches(current, rule.toSelector)) continue
     try {
+      // 快照必须在 setModel 之前取：切换后补拉的状态已是新模型的档位
+      const leanSwitch = leanThinkingSwitchOf(session, session.state.models ?? [])
       // 传完整选择器：setModel 需要 provider 才能命中（裸 id 会因归属不明被拒）
       await session.setModel(rule.toSelector)
+      if (leanSwitch.lean) {
+        const settings = useOmpSettingsStore()
+        await carryThinkingLevelAfterSwitch(session, rule.toSelector, leanSwitch, {
+          available: session.state.models ?? [],
+          touched: true,
+          defaultThinking: settings.defaultThinking,
+          profiles: settings.modelProfiles,
+        })
+      }
       result.switched += 1
     } catch {
       // 单个会话失败不阻断其余会话

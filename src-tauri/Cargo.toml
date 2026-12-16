@@ -139,7 +139,10 @@ windows-sys = { version = "0.61.2", features = [
     # 用来区分「应用自己」与「引擎替用户项目拉起的工具」
     "Wdk_System_Threading",
     # window_material.rs：主窗口亚克力背景材质（DwmSetWindowAttribute）
+    # float.rs：辅助小窗透明登记丢失后的重登记（DwmEnableBlurBehindWindow）
     "Win32_Graphics_Dwm",
+    # float.rs：透明重登记用 CreateRectRgn / DeleteObject 构造空模糊区域
+    "Win32_Graphics_Gdi",
     # window_material.rs：Win10 降级按名解析 SetWindowCompositionAttribute
     "Win32_System_LibraryLoader",
 ] }

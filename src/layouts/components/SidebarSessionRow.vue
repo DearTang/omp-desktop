@@ -20,7 +20,7 @@ import { statusCssStyle, taskRunStateSemantics } from '@/services/omp/status-sem
 const { t } = useLocale()
 
 const props = defineProps<{
-  task: { id: string; title: string; cwd: string; modified: number }
+  task: { id: string; title: string; cwd: string; modified: number; lean?: boolean }
   /** 当前打开的任务 */
   active: boolean
   pinned: boolean
@@ -147,6 +147,12 @@ const statusTip = computed(() => {
           <span class="wb-task-remote">
             <MyIcon name="Monitor" />
             <span>{{ remoteLabel }}</span>
+          </span>
+        </MyTooltip>
+        <MyTooltip v-if="task.lean" :content="t('omp.leanBadgeHint')" placement="right">
+          <span class="wb-task-lean">
+            <MyIcon name="Lightning" />
+            <span>{{ t('omp.leanBadge') }}</span>
           </span>
         </MyTooltip>
         <!-- 人格标签：这个会话启动时用的是哪条人格。注入之后无从反推，
@@ -373,6 +379,20 @@ const statusTip = computed(() => {
   border-radius: $radius-full;
   background: var(--bg-elevated);
   color: var(--text-secondary);
+  font-size: var(--font-size-metadata);
+  line-height: 1.5;
+}
+
+.wb-task-lean {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 0 4px;
+  border: 1px solid var(--accent-subtle);
+  border-radius: $radius-full;
+  background: var(--accent-subtle);
+  color: var(--accent);
   font-size: var(--font-size-metadata);
   line-height: 1.5;
 }

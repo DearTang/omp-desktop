@@ -401,6 +401,8 @@ pub fn run() {
                 sessions::enable_desktop_only,
                 sessions::delete_sessions,
                 sessions::copy_session,
+                sessions::session_lean_list,
+                sessions::session_lean_set,
                 sessions::session_usage,
                 sessions::get_session_tail_state,
                 prompt_index::list_session_prompts,

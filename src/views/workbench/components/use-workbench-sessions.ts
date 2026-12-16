@@ -27,6 +27,10 @@ import { OmpSession } from '@/services/omp/rpc-client'
 import { HermesSession } from '@/services/hermes/session'
 import { classifyOmpExit, fallbackExitDetail, pickRetryModel, pickSessionFallback, restoreFailedModel, type SessionFallbackKind } from '@/services/omp/session-exit-reason'
 import { sessionSpawnModelArgs, usableRecordedModel } from '@/services/omp/session-start-args'
+import { catalogToModelInfos } from '@/services/omp/model-catalog'
+import { thinkingModelBySelector } from '@/services/omp/thinking-levels'
+import { isLeanSkippedInjection, resolveLeanSessionArgs, type LeanSessionArgs } from '@/services/omp/session-lean'
+import { useOmpSessionFlagsStore } from '@/stores/modules/omp-session-flags'
 import { useMcpDefaultSet } from '@/composables/useMcpDefaultSet'
 import { discardSessionMcpOverrides, resolveSessionMcpAllowed, sessionUnlistedMcpServers, setSessionMcpAllowed } from '@/services/omp/session-mcp-overrides'
 import { clearMcpApplyPending, markMcpApplyPending, pendingMcpApply } from '@/services/omp/mcp-pending'
@@ -78,6 +82,7 @@ export function restartOptionsForTask(
     ...(resumeId ? { resumeId } : {}),
     workspace: task.workspace,
     maxCost: task.maxCost,
+    ...(task.lean ? { lean: true } : {}),
     remoteHostId: task.remoteHostId,
     backend: task.backend,
     remoteWorkspace: task.remoteWorkspace,
@@ -435,6 +440,19 @@ function startFailedToast(error: unknown): void {
 /** 创建会话（新任务或恢复历史任务） */
 async function createSession(options: CreateSessionOptions): Promise<CreatedSession> {
   const ownTabId = `wb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  // 会话级精简标记：新建时由欢迎页显式传入；恢复时按持久化标记表自动解析（覆盖所有 resume 入口）。
+  const leanable = !options.remoteHostId && !options.hermesMode && !options.hermesGatewayUrl
+  let lean = false
+  if (leanable) {
+    if (options.lean === true) {
+      lean = true
+    } else if (options.resumeId) {
+      const flags = useOmpSessionFlagsStore()
+      await flags.ensureLoaded()
+      lean = flags.has(options.resumeId)
+    }
+    if (lean) options.lean = true
+  }
   const claim = options.resumeId && !options.remoteHostId && !options.hermesMode
     ? claimSessionStart(options.workspace, options.resumeId, ownTabId)
     : null
@@ -459,6 +477,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
         ready: true,
         pendingTitle: false,
         pendingUnnamedTitle: false,
+        ...(lean ? { lean: true } : {}),
       })
     }
     return { session: reused, ready: reused.waitForInputReady() }
@@ -474,6 +493,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
   const session = options.hermesGatewayUrl || options.hermesMode
     ? new HermesSession(tabId, { gatewayUrl: options.hermesGatewayUrl, tunnelId: options.hermesTunnelId })
     : new OmpSession(tabId)
+  if (lean && session instanceof OmpSession) session.lean = true
   // 恢复会话不传 model / thinking：omp 会按会话文件的记录还原（理由见 session-start-args）
   // 唯一例外是自动切换登记的待切换模型 —— 那是用户明确要求的改写，覆盖 omp 的还原值。
   // 读取即消费（take）：会话一旦启动，omp 自己会把模型写回会话文件，无需再留记录。
@@ -492,6 +512,20 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     recordedModel: options.resumeId ? tasksStore.recordedModelOf(options.resumeId) : '',
     knownSelectors: settings.modelCatalog.map((item) => item.selector),
   })
+  // 精简启动参数只在这一处求解：工具白名单/CLI 开关/MCP 空集/思考档同源，
+  // 恢复会话也要带上前三项（思考档由 omp 按会话文件还原）。
+  const leanArgs: LeanSessionArgs | null = lean
+    ? resolveLeanSessionArgs(
+        thinkingModelBySelector(
+          catalogToModelInfos(settings.modelCatalog),
+          spawnModel.model || settings.resolvedModel,
+        ),
+      )
+    : null
+  if (leanArgs && !options.resumeId) {
+    if (leanArgs.thinking) spawnModel.thinking = leanArgs.thinking
+    else delete spawnModel.thinking
+  }
   // 新会话以设置里的默认模式起步；会话内模式下拉只改本会话（不回写默认）。
   //
   // 恢复历史会话也走这里，即：模式**不随会话还原**，一律按当前全局默认起步。
@@ -766,6 +800,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 消息时补命名；omp 自己有名字的会话不置位，避免覆盖既有标题
     pendingUnnamedTitle: !!options.resumeId && !options.title.trim(),
     maxCost: options.maxCost ?? taskMaxCosts.get(tabId),
+    ...(lean ? { lean: true } : {}),
   }
   openTasks.value.push(openTask)
   // 桌面操作提示按 tabId 取会话标题：新会话先用占位名，自动命名后再更新
@@ -830,11 +865,14 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
           // 人格（角色覆盖）：人格整段进系统提示词，只对新会话生效
           ['persona', composePersonaPromptFor(persona, settings.outputLanguage)],
         ]
-    const injectText = injectSegments.map(([, text]) => text).filter(Boolean).join(' ')
+    const activeInjectSegments = lean
+      ? injectSegments.filter(([name]) => !isLeanSkippedInjection(name))
+      : injectSegments
+    const injectText = activeInjectSegments.map(([, text]) => text).filter(Boolean).join(' ')
     logInfo('session', '会话注入分段长度', {
       taskId: options.taskId,
       total: injectText.length,
-      segments: injectSegments
+      segments: activeInjectSegments
         .filter(([, text]) => text)
         .map(([name, text]) => `${name}:${text.length}`)
         .join(' '),
@@ -850,8 +888,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     //
     // 默认集要 await：它读一次 mcp.json（含项目级），拿不到时回落空集
     // （一个都不加载）——静默拉起一堆服务器比不加载危险，见 useMcpDefaultSet。
-    if (!options.remoteHostId) await mcpDefaultSet.load(options.workspace)
-    if (!options.remoteHostId && mcpDefaultSet.error.value) {
+    if (!options.remoteHostId && !lean) await mcpDefaultSet.load(options.workspace)
+    if (!options.remoteHostId && !lean && mcpDefaultSet.error.value) {
       toast(t('omp.mcpDefaultSetFailed'), { type: 'warning' })
     }
     await session.start({
@@ -866,6 +904,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       model: options.remoteHostId ? undefined : spawnModel.model,
       thinking: options.remoteHostId ? undefined : spawnModel.thinking,
       maxCost: options.maxCost ?? taskMaxCosts.get(tabId),
+      cliFlags: leanArgs?.cliFlags,
+      allowedTools: leanArgs?.allowedTools,
       excludedTools: options.remoteHostId ? undefined : settings.disabledTools,
       // 项目的附加工作区目录 → omp --add-dir（多根）。只对**新**会话下发：
       // resume 的历史会话根集由 omp 会话文件自己还原，重复下发会让同名目录
@@ -875,7 +915,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       // 工作树会话按源项目算：绑定记在项目根上，worktree 目录本身不是项目。
       // resume 的会话也要带：overlay 每次启动都重写，不传等于绑定失效。
       expertAgents: options.remoteHostId ? undefined : projectsStore.projectExpertAgentsOf(worktreeOwnerOf(options.workspace) || options.workspace),
-      mcpAllowed: options.remoteHostId ? undefined : resolveSessionMcpAllowed(options.resumeId ?? '', mcpDefaultSet.defaultSetFor(options.workspace)),
+      mcpAllowed: options.remoteHostId ? undefined : leanArgs ? leanArgs.mcpAllowed : resolveSessionMcpAllowed(options.resumeId ?? '', mcpDefaultSet.defaultSetFor(options.workspace)),
       appendSystemPrompt: injectText,
       // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下。
       // 文案语言随界面语言走（扩展只输出一种语言的弹窗/拦截原因）。
@@ -1088,6 +1128,11 @@ async function adoptSessionFileId(session: OmpSession, task: OpenTask, currentId
     // 侧栏取并集，多一个命中无害，而删掉它会让「id 迁移失败重试」的路径丢掉记录
     const persona = projectsStore.sessionPersonaOf(currentId)
     if (persona) projectsStore.setSessionPersona(sessionId, persona)
+    // 精简标记随正式会话 id 迁移（新建 new-<ts> → 文件 id；resume fork 旧 id → 新 id）：
+    // 旧 id 已不对应会话文件，用 move 而不是再 mark 一条，否则标记表随每次 fork 增长
+    if (task.lean && !task.remoteHostId) {
+      await useOmpSessionFlagsStore().move(currentId, sessionId)
+    }
     // 旧临时键的绑定撤掉（只解绑、不动注册表）：空闲超时按 tabId 反查时才不会拿到旧键、清错运行记录
     dropTaskBinding(currentId)
     // 文件 id 就位 = omp 已就绪、会话文件已在磁盘上：此刻刷新侧栏必能扫到。
@@ -1756,6 +1801,8 @@ watch(
         ready: true,
         pendingTitle: false,
         pendingUnnamedTitle: false,
+        // 在册会话自己知道是不是精简启动（后台定时任务/别处已起的会话也要带徽标与切模型规则）
+        ...(bound.lean ? { lean: true } : {}),
       })
       return
     }

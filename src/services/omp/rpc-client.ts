@@ -125,8 +125,8 @@ const SLOW_RPC_MS = 5_000
  * 所以给足余量；它已不在会话启动的关键路径上，超时只影响 `/` 补全清单。
  */
 const COMMANDS_TIMEOUT_MS = 30_000
-/** 听写启动超时：要等麦克风就绪，比普通命令短，比设备唤起长 */
-const DICTATION_START_TIMEOUT_MS = 15_000
+/** 听写启动超时：含首次下载约 800 MB 语音模型，对齐 omp 协议上限 600 秒 */
+const DICTATION_START_TIMEOUT_MS = 600_000
 /**
  * 启动期模型/命令/统计刷新的兜底下发延时：首条用户输入写入管道后立即下发，
  * 没有用户输入的会话（打开历史会话）等这么久再发。
@@ -480,6 +480,11 @@ export class OmpSession {
   readonly backend: 'omp' | 'hermes' = 'omp'
   /** 本进程的启动费用上限（USD）；undefined = 不限制，不写全局设置 */
   maxCost?: number
+  /**
+   * 本会话是否以「精简模式」启动（会话级属性，镜像到桌面侧 session-lean.json）。
+   * 供自动重试/自动切换等只管 OmpSession 的服务判断切模型时是否保持精简中档。
+   */
+  lean = false
 
   /**
    * 本会话当前对话模式（会话级覆盖）：由创建方按全局默认（settings.chatMode）赋初值，
@@ -1758,8 +1763,9 @@ export class OmpSession {
 
   /**
    * 开始语音听写：omp 进程自己采本机麦克风，识别文本经 `dictation_*` 帧流回（见 onDictation），
-   * 只填草稿不发送。`dictation_start` 要等麦克风真正开始录才回响应，所以给短超时——
-   * 设备被占用或权限被拒时不能让按钮一直转。
+   * 只填草稿不发送。`dictation_start` 要等麦克风真正开始录才回响应：首次使用还要先下载
+   * 本地语音模型（约 800 MB），omp 协议给的上限是 600 秒，不能让按钮 15 秒就假超时；
+   * 准备阶段可取消，设备被占用或权限被拒时 omp 会直接回错误，不必靠短超时兜底。
    */
   async startDictation(captureId: string): Promise<void> {
     await this.send('dictation_start', { captureId }, DICTATION_START_TIMEOUT_MS)

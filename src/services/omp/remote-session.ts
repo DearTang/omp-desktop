@@ -28,7 +28,7 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { CHAT_MODE_APPROVAL_TIER, normalizeChatMode } from '@/config/ompPrompts'
 import { logError, logInfo, logWarn } from '@/services/logger'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
-import { carryThinkingLevelToModel } from './thinking-levels'
+import { carryThinkingLevelAfterSwitch, leanThinkingSwitchOf } from './thinking-levels'
 import { compactIfModelOverflow } from './context-guard'
 
 /** 手机端会话键 → 在册会话。历史会话（只有会话文件）返回 undefined。 */
@@ -125,6 +125,8 @@ async function handleSessionModel(sessionId: string, selector: string): Promise<
     logWarn('remote', '手机请求切换模型的会话不在运行，忽略', { sessionId, selector })
     return
   }
+  // 快照必须在 setModel 之前取：切换后补拉的状态已是新模型的档位
+  const leanSwitch = leanThinkingSwitchOf(session, session.state.models ?? [])
   try {
     await session.setModel(selector)
   } catch (error) {
@@ -133,7 +135,7 @@ async function handleSessionModel(sessionId: string, selector: string): Promise<
     return
   }
   const settings = useOmpSettingsStore()
-  await carryThinkingLevelToModel(session, selector, {
+  await carryThinkingLevelAfterSwitch(session, selector, leanSwitch, {
     // 远程路径没有「用户在本机手调过等级」的记账，按已调过处理（就近迁移）：
     // 拉满最高档对远程场景太激进，保持用户当前档位语义更接近
     available: session.state.models,

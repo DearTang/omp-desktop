@@ -173,9 +173,12 @@ export function useWorkbenchFiles(options: FileOptions) {
   /** 新会话的分支意图与 worktree 开关；不持久化，每次新建任务回到默认。 */
   const newSessionBranch = ref<NewSessionBranchChoice | null>(null)
   const newSessionWorktree = ref(false)
+  /** 新会话的精简模式开关：不持久化，新建后由会话级标记表接管。 */
+  const newSessionLean = ref(false)
   watch(selectedRemoteHostId, () => {
     newSessionBranch.value = null
     newSessionWorktree.value = false
+    newSessionLean.value = false
     if (!activeTask.value) {
       sessionUi.value.focusedFilePath = ''
       sessionUi.value.focusedFileRoot = ''
@@ -187,6 +190,7 @@ export function useWorkbenchFiles(options: FileOptions) {
   watch(currentProjectPath, () => {
     newSessionBranch.value = null
     newSessionWorktree.value = false
+    newSessionLean.value = false
     if (!activeTask.value) {
       sessionUi.value.focusedFilePath = ''
       sessionUi.value.focusedFileRoot = ''
@@ -198,7 +202,10 @@ export function useWorkbenchFiles(options: FileOptions) {
   watch(
     () => activeTask.value?.taskId,
     (taskId) => {
-      if (!taskId) newSessionWorktree.value = false
+      if (!taskId) {
+        newSessionWorktree.value = false
+        newSessionLean.value = false
+      }
     },
   )
 
@@ -251,6 +258,7 @@ export function useWorkbenchFiles(options: FileOptions) {
     onOpenGitPanel,
     newSessionBranch,
     newSessionWorktree,
+    newSessionLean,
     openRemoteFileTree,
   }
 }

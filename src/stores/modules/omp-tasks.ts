@@ -33,6 +33,8 @@ export interface TaskItem {
    * 只对**未运行**的会话有意义：运行中的会话以 omp 运行时上报的 model 为准。
    */
   model?: string
+  /** 桌面端会话级精简标记（Rust 按 session-lean.json 回填） */
+  lean?: boolean
   /** 当前会话所在主机；用于远端分组显示，不参与本机路径操作。 */
   remoteHostId?: string
   remoteHostName?: string
@@ -202,6 +204,7 @@ export const useOmpTasksStore = defineStore('ompdesktop-tasks', {
           timestamp: session.timestamp,
           modified: session.modified,
           model: session.model,
+          lean: session.lean === true ? true : undefined,
         }))
     },
   },

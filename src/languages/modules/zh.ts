@@ -3969,6 +3969,13 @@ export default {
     newSessionWorktreeLabel: 'Worktree',
     newSessionWorktreeHint:
       '开启后本次新建任务在独立工作树（~/.omp/wt）中进行，主检出目录不动；每次新建任务默认关闭。选择非当前分支时也会自动使用独立工作树。',
+    newSessionLeanLabel: '精简',
+    newSessionLeanHint:
+      '开启后本次新建会话以精简模式启动：仅启用 read/edit/write/bash/grep/glob 6 个基础工具；关闭 LSP、技能、第三方扩展、子智能体、调试、工作流、网页搜索、app 控制与 ask，不加载 MCP；思考档固定为中等且不写全局默认（会话内可手动调整；切模型忽略模型档案默认档）。标记仅作用于本会话，重启后重开仍保持，已有会话不可切换，重新新建自动恢复普通模式。',
+    leanBadge: '精简',
+    leanBadgeHint:
+      '精简会话：仅 6 个基础工具，无 LSP / 技能 / 扩展 / MCP / 子智能体 / 调试 / 工作流 / 网页搜索 / app 控制 / ask，思考档默认中等（不跟随模型档案）',
+    leanThinkingReadonlyHint: '精简会话的新建思考档固定为中等；启动后可到输入栏单独调整本会话思考档',
     worktreeCreateEmpty: '创建结果缺少工作树路径',
     worktreeCreateAborted: '所选分支的工作树创建失败，会话未启动：{reason}',
     sideGroupRunning: '正在运行',
@@ -4458,7 +4465,8 @@ export default {
     dictationStart: '语音输入',
     dictationStop: '结束语音输入',
     dictationListening: '正在聆听…',
-    dictationPreparing: '正在准备语音输入…',
+    dictationPreparingTip: '正在准备语音输入…首次使用需下载约 800 MB 语音模型，请稍候',
+    dictationStartFailed: '语音输入启动失败：请检查麦克风权限；首次使用需要联网下载约 800 MB 语音模型，网络或代理不可用时也会失败。',
     dictationEnableTitle: '启用语音输入？',
     dictationEnableBody: 'omp 的语音识别当前是关闭的（stt.enabled）。启用后，omp 会用这台电脑的麦克风把你说的话转成文字写进输入框，不会自动发送；识别语言随界面语言设为 {language}。',
     dictationFailed: '语音输入失败：{reason}',

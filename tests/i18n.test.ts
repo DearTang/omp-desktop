@@ -75,6 +75,11 @@ describe('MyUI i18n', () => {
       'omp.crossSessionAwaitingTitle',
       'omp.crossSessionAwaitingDesc',
       'omp.longTextCollapsed',
+      'omp.newSessionLeanLabel',
+      'omp.newSessionLeanHint',
+      'omp.leanBadge',
+      'omp.leanBadgeHint',
+      'omp.leanThinkingReadonlyHint',
     ]
     for (const locale of ['zh-CN', 'en'] as const) {
       setLocale(locale)

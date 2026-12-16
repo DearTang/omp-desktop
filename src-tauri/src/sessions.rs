@@ -45,6 +45,10 @@ pub struct SessionMeta {
     /// 不进索引缓存：白名单运行期会变，缓存里恒 false，读回后统一重算。
     #[serde(default)]
     pub owned: bool,
+    /// 桌面端会话级精简标记（见 `session-lean.json`）：true = 该会话以精简参数启动。
+    /// 不进索引缓存：标记运行期会变，缓存里恒 false，读回后统一重算（同 `owned`）。
+    #[serde(default)]
+    pub lean: bool,
 }
 
 impl SessionMeta {
@@ -602,6 +606,7 @@ fn read_session_meta(path: &PathBuf, modified: f64, size: u64) -> Option<Session
         model: read_last_model_change(path, size),
         parent_session: header.parent_session,
         owned: false,
+        lean: false,
     })
 }
 
@@ -683,6 +688,7 @@ fn write_cache(sessions: &[SessionMeta]) {
         .cloned()
         .map(|mut session| {
             session.owned = false;
+            session.lean = false;
             session
         })
         .collect();
@@ -699,6 +705,147 @@ fn write_cache(sessions: &[SessionMeta]) {
     }
     // 缓存写失败不影响本次结果：下次冷启动退化为全量扫描
     let _ = fs::write(&path, text);
+}
+
+/* ---------- 精简会话标记 ---------- */
+
+const LEAN_STORE_VERSION: u32 = 1;
+static LEAN_STORE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[derive(Serialize, Deserialize, Default)]
+struct LeanStore {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+/// 复制会话时继承精简标记：读表与写表在同一把锁内，避免与删/改标记的写交错。
+/// 源未标记返回 `Ok(false)`，不触碰磁盘。
+fn copy_lean_mark(source: &str, target: &str) -> Result<bool, String> {
+    if source.is_empty() || target.is_empty() {
+        return Ok(false);
+    }
+    let path = lean_store_path().ok_or("无法定位用户主目录")?;
+    let _guard = lock(&LEAN_STORE_LOCK);
+    let mut set = read_lean_ids_at(&path);
+    if !set.contains(source) {
+        return Ok(false);
+    }
+    if set.insert(target.to_string()) {
+        write_lean_ids_at(&path, &set)?;
+    }
+    Ok(true)
+}
+
+/// 标记表落点：`~/.omp/agent/.ompdesktop/session-lean.json`（与会话数据同盘）。
+fn lean_store_path() -> Option<PathBuf> {
+    let home = if cfg!(target_os = "windows") {
+        std::env::var("USERPROFILE").ok().map(PathBuf::from)
+    } else {
+        std::env::var("HOME").ok().map(PathBuf::from)
+    }?;
+    Some(
+        home.join(".omp")
+            .join("agent")
+            .join(".ompdesktop")
+            .join("session-lean.json"),
+    )
+}
+
+fn read_lean_ids_at(path: &Path) -> HashSet<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    match serde_json::from_str::<LeanStore>(&text) {
+        Ok(store) => store
+            .ids
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect(),
+        Err(error) => {
+            log::warn!(
+                "精简会话标记解析失败，按无标记处理：{}：{error}",
+                path.display()
+            );
+            HashSet::new()
+        }
+    }
+}
+
+fn read_lean_ids() -> HashSet<String> {
+    lean_store_path()
+        .map(|path| read_lean_ids_at(&path))
+        .unwrap_or_default()
+}
+
+fn write_lean_ids_at(path: &Path, ids: &HashSet<String>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建精简会话标记目录失败：{e}"))?;
+    }
+    let mut sorted: Vec<String> = ids.iter().cloned().collect();
+    sorted.sort();
+    let store = LeanStore {
+        version: LEAN_STORE_VERSION,
+        ids: sorted,
+    };
+    let text = serde_json::to_string_pretty(&store)
+        .map_err(|e| format!("序列化精简会话标记失败：{e}"))?;
+    crate::file_storage::atomic_write(path, text.as_bytes())
+}
+
+fn set_lean_ids_at(path: &Path, ids: Vec<String>, lean: bool) -> Result<(), String> {
+    let mut set = read_lean_ids_at(path);
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if lean {
+            set.insert(id.to_string());
+        } else {
+            set.remove(id);
+        }
+    }
+    write_lean_ids_at(path, &set)
+}
+
+fn set_lean_ids(ids: Vec<String>, lean: bool) -> Result<(), String> {
+    let path = lean_store_path().ok_or("无法定位用户主目录")?;
+    let _guard = lock(&LEAN_STORE_LOCK);
+    set_lean_ids_at(&path, ids, lean)
+}
+
+fn annotate_lean_with(sessions: &mut [SessionMeta], ids: &HashSet<String>) {
+    for session in sessions {
+        session.lean = ids.contains(&session.id);
+    }
+}
+
+fn annotate_lean(sessions: &mut [SessionMeta]) {
+    let ids = read_lean_ids();
+    annotate_lean_with(sessions, &ids);
+}
+
+/// 运行期读总表：前端会话创建/恢复前按 resumeId 查精简标记。
+#[tauri::command]
+pub async fn session_lean_list() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut ids: Vec<String> = read_lean_ids().into_iter().collect();
+        ids.sort();
+        Ok(ids)
+    })
+    .await
+    .map_err(|e| format!("精简会话标记读取任务失败：{e}"))?
+}
+
+/// 增删会话级精简标记（桌面侧独立文件，不写 omp 会话 JSONL）。
+#[tauri::command]
+pub async fn session_lean_set(ids: Vec<String>, lean: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_lean_ids(ids, lean))
+        .await
+        .map_err(|e| format!("精简会话标记写入任务失败：{e}"))?
 }
 
 /// 增量合并：mtime 与 size 都未变的文件直接复用缓存条目，其余重新解析。
@@ -864,6 +1011,7 @@ fn list_sessions_impl(cap: usize, refresh: bool) -> Result<Vec<SessionMeta>, Str
             sessions.truncate(cap);
             // 白名单运行期会变（新会话记账），缓存里不带该标记，每次返回前重算
             crate::desktop_sessions::annotate(&mut sessions);
+            annotate_lean(&mut sessions);
             return Ok(sessions);
         }
     }
@@ -905,6 +1053,7 @@ fn list_sessions_impl(cap: usize, refresh: bool) -> Result<Vec<SessionMeta>, Str
     // 缓存写入前不带 owned（见 write_cache），返回给前端的这一份才标注
     write_cache(&sessions);
     crate::desktop_sessions::annotate(&mut sessions);
+    annotate_lean(&mut sessions);
     Ok(sessions)
 }
 
@@ -1125,7 +1274,47 @@ fn delete_sessions_impl(files: Vec<String>) -> Result<usize, String> {
         .ok_or("无法定位用户主目录")?
         .canonicalize()
         .map_err(|e| format!("定位会话目录失败：{e}"))?;
-    Ok(delete_sessions_at(&root, &files))
+    // 删除前解析会话 id（缓存优先，缺失时读文件头）；删除成功后同步清掉精简标记。
+    // 必须在目录边界校验之后：请求来自前端，先按任意路径 open 就成了越界读侧信道。
+    let in_root = |file: &str| -> bool {
+        PathBuf::from(file)
+            .canonicalize()
+            .map(|path| path.starts_with(&root))
+            .unwrap_or(false)
+    };
+    let mut tagged: Vec<(String, String)> = Vec::new();
+    if let Some(cache) = read_cache() {
+        for session in &cache.sessions {
+            let normalized = session.file.replace('\\', "/");
+            if files
+                .iter()
+                .any(|file| file.replace('\\', "/") == normalized)
+                && !tagged.iter().any(|(id, _)| id == &session.id)
+            {
+                tagged.push((session.id.clone(), session.file.clone()));
+            }
+        }
+    }
+    for file in files.iter().filter(|file| in_root(file)) {
+        if let Some(meta) = read_session_meta(&PathBuf::from(file), 0.0, 0) {
+            if !meta.id.is_empty() && !tagged.iter().any(|(id, _)| id == &meta.id) {
+                tagged.push((meta.id, file.clone()));
+            }
+        }
+    }
+    let deleted = delete_sessions_at(&root, &files);
+    // 只清真正消失的会话：删除失败的文件仍在盘上，恢复时仍应保持精简标记
+    let removed: Vec<String> = tagged
+        .into_iter()
+        .filter(|(_, file)| !Path::new(file).exists())
+        .map(|(id, _)| id)
+        .collect();
+    if !removed.is_empty() {
+        if let Err(error) = set_lean_ids(removed, false) {
+            log::warn!("清理被删会话的精简标记失败：{error}");
+        }
+    }
+    Ok(deleted)
 }
 
 #[tauri::command]
@@ -1298,7 +1487,22 @@ pub async fn copy_session(file: String) -> Result<SessionMeta, String> {
             .ok_or("无法定位用户主目录")?
             .canonicalize()
             .map_err(|e| format!("定位会话目录失败：{e}"))?;
-        copy_session_at(&root, &file)
+        // 目录边界校验由 copy_session_at 负责，但它会先写副本：源会话 id 要在边界内
+        // 自行确认后再读，否则先 open 任意路径就成了越界读侧信道。
+        let source_id = PathBuf::from(&file)
+            .canonicalize()
+            .ok()
+            .filter(|path| path.starts_with(&root))
+            .and_then(|path| read_session_meta(&path, 0.0, 0))
+            .map(|meta| meta.id)
+            .unwrap_or_default();
+        let mut meta = copy_session_at(&root, &file)?;
+        match copy_lean_mark(&source_id, &meta.id) {
+            Ok(true) => meta.lean = true,
+            Ok(false) => {}
+            Err(error) => log::warn!("复制精简会话标记失败：{error}"),
+        }
+        Ok(meta)
     })
     .await
     .map_err(|e| format!("会话复制任务失败：{e}"))?
@@ -3204,7 +3408,57 @@ mod tests {
             model: String::new(),
             parent_session: String::new(),
             owned: false,
+            lean: false,
         }
+    }
+
+    #[test]
+    fn lean_store_roundtrip_and_removal() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-lean-store-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("session-lean.json");
+        set_lean_ids_at(&path, vec!["s1".into(), "s2".into()], true).expect("写入标记");
+        let ids = read_lean_ids_at(&path);
+        assert!(ids.contains("s1") && ids.contains("s2"));
+        set_lean_ids_at(&path, vec!["s1".into()], false).expect("移除标记");
+        let ids = read_lean_ids_at(&path);
+        assert!(!ids.contains("s1"));
+        assert!(ids.contains("s2"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lean_store_corrupt_file_falls_back_to_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-lean-corrupt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("session-lean.json");
+        std::fs::write(&path, "{ broken json").expect("写坏文件");
+        assert!(read_lean_ids_at(&path).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn annotate_lean_marks_only_listed_ids() {
+        let mut sessions = vec![meta("a.jsonl", 2.0, 10), meta("b.jsonl", 1.0, 10)];
+        let mut ids = HashSet::new();
+        ids.insert(sessions[0].id.clone());
+        annotate_lean_with(&mut sessions, &ids);
+        assert!(sessions[0].lean);
+        assert!(!sessions[1].lean);
     }
 
     #[test]

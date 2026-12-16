@@ -1541,6 +1541,10 @@ function mockQuotaQueryTest(args: EventPayload): EventPayload {
 export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promise<T> {
   const tabId = String(args.tabId ?? '')
   switch (cmd) {
+    case 'session_lean_list':
+      return [] as T
+    case 'session_lean_set':
+      return undefined as T
     case 'desktop_activity_latest':
       // 浏览器预览没有真实浮窗：返回一条示例，用于核对提示卡样式
       return { session: '预览会话 · 桌面操作', action: '点击', target: 'ref 42（保存按钮）' } as unknown as T

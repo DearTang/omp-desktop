@@ -37,7 +37,7 @@ function setup(prompt: Promise<void>) {
         welcomeDraft, welcomeGoal, creating: ref(false), pendingSequence,
         handleSlashKeydown: () => false, handleWelcomeFileKeydown: () => false,
         currentProjectHome: ref('F:/demo'), selectedRemoteHostId: ref(''), remoteWorkspace: ref(''),
-        hermesMode: ref(false), newSessionBranch: ref(null), newSessionWorktree: ref(false),
+        hermesMode: ref(false), newSessionBranch: ref(null), newSessionWorktree: ref(false), newSessionLean: ref(false),
         composerRef: ref(null), ensureWorkspace: async () => 'F:/demo',
         createSession: async () => ({ session, ready: Promise.resolve() }),
         defaultSessionTitle: () => '新会话', titleFromText: () => '标题',

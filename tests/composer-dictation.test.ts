@@ -125,6 +125,33 @@ describe('输入栏语音听写', () => {
     expect(wrapper.find('.dictation-btn').classes()).not.toContain('is-dictating')
   })
 
+  it('准备阶段按钮为禁用态并显示模型下载提示，预览行可取消', async () => {
+    runtime.tauri = true
+    const session = makeSession({ tabId: 'tab-preparing' })
+    const wrapper = mountComposer(session)
+    await wrapper.find('.dictation-btn').trigger('click')
+    await vi.waitFor(() => expect(session.startDictation).toHaveBeenCalledTimes(1))
+
+    const btn = wrapper.find('.dictation-btn')
+    expect(btn.attributes('aria-disabled')).toBe('true')
+    expect(btn.classes()).toContain('is-preparing')
+    expect(btn.classes()).not.toContain('is-dictating')
+    expect(btn.attributes('aria-label')).toContain('800 MB')
+    const preview = wrapper.find('.dictation-preview')
+    expect(preview.text()).toContain('首次使用需下载约 800 MB 语音模型')
+    expect(preview.find('.dictation-cancel').exists()).toBe(true)
+
+    // 准备阶段再点按钮不能取消或重发，取消只走预览行按钮
+    await btn.trigger('click')
+    expect(session.startDictation).toHaveBeenCalledTimes(1)
+    expect(session.stopDictation).not.toHaveBeenCalled()
+
+    await preview.find('.dictation-cancel').trigger('click')
+    await vi.waitFor(() => expect(wrapper.find('.dictation-preview').exists()).toBe(false))
+    expect(session.stopDictation).toHaveBeenCalledTimes(1)
+    expect(draftOf(wrapper)).toBe('')
+  })
+
   it('结束帧带 error 时不写入草稿；别的采集的迟到帧被忽略', async () => {
     runtime.tauri = true
     // 草稿按会话落盘：换一个 tabId，避免读回上一个用例写进草稿的文本

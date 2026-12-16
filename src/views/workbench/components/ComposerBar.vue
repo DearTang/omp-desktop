@@ -31,7 +31,7 @@ import { toOmpImages, useOmpQueueStore } from '@/stores/modules/omp-queue'
 import type { QueuedMessage } from '@/stores/modules/omp-queue'
 import { compactIfModelOverflow } from '@/services/omp/context-guard'
 import { logError, logInfo } from '@/services/logger'
-import { defaultLevelOf, carryThinkingLevelToModel } from '@/services/omp/thinking-levels'
+import { defaultLevelOf, carryThinkingLevelAfterSwitch, leanThinkingSwitchOf, type LeanThinkingSwitch } from '@/services/omp/thinking-levels'
 import { filterDeclaredModels, filterDisabledModels, mergeDeclaredMissing } from '@/config/ompProviders'
 import { catalogToModelInfos } from '@/services/omp/model-catalog'
 import { supportsFastMode } from '@/services/omp/fast-mode'
@@ -104,6 +104,8 @@ const props = defineProps<{
   /** 工作台共享的会话变更统计；胶囊与副窗口读同一份结果。 */
   sessionChanges?: import('../composables/use-session-changes').SessionChangesView
   ready?: boolean
+  /** 会话级精简模式：切模型时保持归一化中档，不拉满最高档 */
+  lean?: boolean
   /** 斜杠命令面板的高度天花板（会话态传顶部项目行），透传给 SlashCommandMenu */
   menuCeiling?: HTMLElement | null
   /**
@@ -192,6 +194,11 @@ const dictation = useDictation({
       inputRef.value?.setCaret(next.caret)
     })
   },
+})
+const dictationPreparing = computed(() => dictation.state.value.phase === 'starting')
+const dictationTip = computed(() => {
+  if (dictationPreparing.value) return t('omp.dictationPreparingTip')
+  return dictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')
 })
 
 /* ---------- prompt 历史（↑/↓ 召回，Ctrl+↑ 选择器） ---------- */
@@ -499,6 +506,13 @@ const modelValue = computed({
     // 会话内切换只改本会话（omp set_model）；全局默认在设置页/欢迎页调整
     if (!props.session || !value) return
     const session = props.session
+    // 精简会话：必须在 setModel **之前**取旧模型与旧档位——setModel 会触发
+    // get_state 补拉，成功后再读到的已是新模型的档位，手调判断会随刷新时序漂移
+    const lean = leanThinkingSwitchOf(
+      { lean: props.lean === true, state: session.state },
+      models.value,
+      session.state.status.model || (remoteSession.value ? '' : settings.resolvedModel || ''),
+    )
     // 切换失败必须让用户看见：此前 catch 成空吞掉错误，界面看起来「点了没反应、
     // 还是原来的模型」——正是 omp 报 Model not found 时的表现
     try {
@@ -509,7 +523,7 @@ const modelValue = computed({
     }
     // 新模型可能不接受当前思考等级（实测 glm-5.2 只吃 high/max、minimal 会被拒）：
     // 按 omp 上报的清单就近迁移，避免切换后每次提交都撞「等级不受支持」
-    await carryThinkingLevelTo(value)
+    await carryThinkingLevelTo(value, lean)
     // 新模型窗口可能装不下当前上下文（切到小窗口模型）：主动压缩，否则本轮请求会被拒
     void compactIfModelOverflow(session)
   },
@@ -519,10 +533,10 @@ const modelValue = computed({
  * 切模型后把思考等级对齐到新模型。逻辑在 thinking-levels.ts 的共享函数里
  * （手机端远程切模型走同一条路，单一实现防止两端口径漂移），这里只喂参。
  */
-async function carryThinkingLevelTo(selector: string): Promise<void> {
+async function carryThinkingLevelTo(selector: string, snapshot: LeanThinkingSwitch): Promise<void> {
   const session = props.session
   if (!session || remoteSession.value) return
-  await carryThinkingLevelToModel(session, selector, {
+  await carryThinkingLevelAfterSwitch(session, selector, snapshot, {
     available: models.value,
     touched: thinkingTouched.value,
     defaultThinking: settings.defaultThinking,
@@ -2235,7 +2249,21 @@ defineExpose({
     </div>
 
     <div v-if="dictation.active.value" class="dictation-preview" aria-live="polite">
-      {{ dictation.state.value.preview || t('omp.dictationListening') }}
+      <span class="dictation-preview-text">
+        {{
+          dictationPreparing
+            ? t('omp.dictationPreparingTip')
+            : dictation.state.value.preview || t('omp.dictationListening')
+        }}
+      </span>
+      <button
+        v-if="dictationPreparing"
+        type="button"
+        class="dictation-cancel"
+        @click="dictation.stop()"
+      >
+        {{ t('common.cancel') }}
+      </button>
     </div>
 
     <div ref="controlsRef" class="composer-controls" :class="{ 'is-collapsed': controlsCollapsed }">
@@ -2245,17 +2273,14 @@ defineExpose({
         </button>
       </MyTooltip>
 
-      <MyTooltip
-        v-if="dictationAvailable"
-        :content="dictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')"
-        placement="top"
-      >
+      <MyTooltip v-if="dictationAvailable" :content="dictationTip" placement="top">
         <button
           type="button"
           class="tool-btn dictation-btn"
-          :class="{ 'is-dictating': dictation.active.value }"
-          :aria-label="dictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')"
+          :class="{ 'is-dictating': dictation.active.value && !dictationPreparing, 'is-preparing': dictationPreparing }"
+          :aria-label="dictationTip"
           :aria-pressed="dictation.active.value"
+          :aria-disabled="dictationPreparing ? 'true' : undefined"
           :disabled="!props.session || props.session.state.status.exited || optimizing"
           @click="dictation.toggle"
         >
@@ -2896,7 +2921,7 @@ defineExpose({
   cursor: pointer;
   transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
 
-  &:hover:not(:disabled) {
+  &:hover:not(:disabled):not(.is-preparing) {
     background: var(--bg-elevated);
     color: var(--text-primary);
   }
@@ -2912,7 +2937,16 @@ defineExpose({
   color: var(--accent);
 }
 
+/* 准备阶段（首次下载语音模型 / 等麦克风就绪）：按钮置灰不可重复触发，取消走预览行 */
+.tool-btn.dictation-btn.is-preparing {
+  color: var(--text-disabled);
+  cursor: progress;
+}
+
 .dictation-preview {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
   min-height: 1.5em;
   margin: 0 $space-3 $space-2;
   padding: $space-1 $space-2;
@@ -2922,6 +2956,21 @@ defineExpose({
   font-size: $fs-sm;
   font-style: italic;
   overflow-wrap: anywhere;
+}
+
+.dictation-cancel {
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-style: normal;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent-hover);
+  }
 }
 
 /* 行首附件钮与同行图标按钮同形：透明无框、hover 才浮出底色。

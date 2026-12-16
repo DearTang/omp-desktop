@@ -52,6 +52,15 @@ export function useDictation(options: {
     toast(t('omp.dictationFailed', { reason }), { type })
   }
 
+  /** omp 侧不把模型下载/麦克风初始化的具体原因透出 RPC，只回通用文案；映射成可操作提示 */
+  function failStart(reason: string): void {
+    if (reason === 'Failed to start dictation' || reason === 'Dictation is unavailable') {
+      toast(t('omp.dictationStartFailed'), { type: 'warning' })
+      return
+    }
+    fail(reason)
+  }
+
   /** 解绑捕获会话的回调：避免旧会话残留回调把迟到帧喂进当前实例 */
   function detachCapture(): void {
     const bound = captureSession
@@ -78,7 +87,7 @@ export function useDictation(options: {
     if (result.final) settle(result.final, captureSession)
   }
 
-  async function start(): Promise<void> {
+  async function start(retried = false): Promise<void> {
     detachCapture()
     const captureId = `dict-${Date.now()}-${++captureSeq}`
     // 先进入 starting：欢迎态临时会话冷启动期间预览行要先立起来
@@ -104,15 +113,33 @@ export function useDictation(options: {
     try {
       await session.startDictation(captureId)
     } catch (error) {
-      if (state.value.captureId !== captureId) return
-      state.value = DICTATION_IDLE
-      detachCapture()
+      // 取消/切换会话触发的 stop 已在路上：迟到的 start 拒绝属于预期取消，静默丢弃
+      if (state.value.captureId !== captureId || stopping) return
       const message = error instanceof Error ? error.message : String(error)
       if (/stt\.enabled/.test(message)) {
+        state.value = DICTATION_IDLE
+        detachCapture()
         await enableAndStart()
         return
       }
-      fail(message)
+      // 上一次超时/崩溃留下的采集还活着：先发 stop 清理，再重试一次
+      if (!retried && /already active/i.test(message)) {
+        state.value = DICTATION_IDLE
+        detachCapture()
+        try {
+          await session.stopDictation()
+        } catch (stopError) {
+          logWarn('session', '清理残留语音采集失败', {
+            message: stopError instanceof Error ? stopError.message : String(stopError),
+          })
+        }
+        if (disposed || stopping) return
+        await start(true)
+        return
+      }
+      state.value = DICTATION_IDLE
+      detachCapture()
+      failStart(message)
     }
   }
 
@@ -128,6 +155,8 @@ export function useDictation(options: {
         type: 'warning',
       })
       if (!confirmed || disposed || token !== generation) return
+      // 写配置 + 等 omp 轮询生效期间也显示准备态（按钮禁用、可取消），避免点了没反应的假死
+      state.value = { phase: 'starting', captureId: `enable-${++captureSeq}`, preview: '' }
       try {
         await saveOmpConfigEntries([
           { key: 'stt.enabled', kind: 'boolean', value: 'true' },
@@ -135,6 +164,7 @@ export function useDictation(options: {
         ])
       } catch (error) {
         if (!disposed && token === generation) {
+          state.value = DICTATION_IDLE
           fail(error instanceof Error ? error.message : String(error), 'error')
         }
         return
@@ -172,11 +202,18 @@ export function useDictation(options: {
     }
   }
 
-  /** 点一下开始，再点一下结束并落字 */
+  /** 点一下开始，再点一下结束并落字；准备阶段的按钮为 aria-disabled，取消走预览行按钮 */
   async function toggle(): Promise<void> {
     if (enabling) return
-    if (active.value) await stop()
-    else await start()
+    if (state.value.phase === 'starting') return
+    try {
+      if (active.value) await stop()
+      else await start()
+    } catch (error) {
+      logWarn('session', '语音听写切换失败', {
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
 
   // 切换会话 / 组件卸载时不能让采集悬着：omp 那头会一直录到进程退出。
@@ -186,8 +223,12 @@ export function useDictation(options: {
       void stop()
       return
     }
-    // 开启确认流程进行中切换/清空会话：取消后续的自动重试启动
-    if (!captureSession && !active.value) generation += 1
+    // 启用流程等待期（写配置/等 omp 重载，尚未绑定会话）切换会话：取消后续自动重试；
+    // 普通 starting 期间欢迎页会把临时会话写进 session（null → 新进程），不能当成切换取消
+    if (!captureSession) {
+      if (active.value && state.value.captureId?.startsWith('enable-')) void stop()
+      else if (!active.value) generation += 1
+    }
   })
   onBeforeUnmount(() => {
     disposed = true

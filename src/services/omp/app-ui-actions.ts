@@ -21,6 +21,8 @@ import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpAutoswitchStore, type AutoSwitchRule } from '@/stores/modules/omp-autoswitch'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { useOmpSessionFlagsStore } from '@/stores/modules/omp-session-flags'
+import { carryThinkingLevelAfterSwitch, leanThinkingSwitchOf } from '@/services/omp/thinking-levels'
 import {
   PENDING_SESSION_ID,
   createGuardrail,
@@ -261,7 +263,18 @@ async function dispatch(action: string, args: Args): Promise<unknown> {
     case 'sessions.active.set_model': {
       const { tabId, session } = requireSession(args)
       const selector = requiredString(args, 'selector')
+      // 快照必须在 setModel 之前取：切换后补拉的状态已是新模型的档位
+      const leanSwitch = leanThinkingSwitchOf(session, session.state.models ?? [])
       await session.setModel(selector)
+      if (leanSwitch.lean) {
+        const settings = useOmpSettingsStore()
+        await carryThinkingLevelAfterSwitch(session, selector, leanSwitch, {
+          available: session.state.models ?? [],
+          touched: true,
+          defaultThinking: settings.defaultThinking,
+          profiles: settings.modelProfiles,
+        })
+      }
       return { tabId, model: session.state.status.model, requested: selector }
     }
     case 'sessions.active.set_thinking': {
@@ -477,16 +490,28 @@ async function dispatch(action: string, args: Args): Promise<unknown> {
     case 'sessions.active.branch': {
       const { tabId, session } = requireSession(args)
       const entryId = requiredString(args, 'entryId')
+      const previousId = session.state.status.sessionId
       const result = await session.branchAt(entryId)
       await session.refreshState().catch(() => undefined)
-      return { tabId, sessionId: session.state.status.sessionId, ...result }
+      const nextId = session.state.status.sessionId
+      if (!result.cancelled && session.lean === true && nextId && nextId !== previousId) {
+        // 换文件即旧 id 作废：迁移而不是新增，否则标记表随每次 fork 增长
+        await useOmpSessionFlagsStore().move(previousId, nextId)
+      }
+      return { tabId, sessionId: nextId, ...result }
     }
     case 'sessions.active.fork': {
       const { tabId, session } = requireSession(args)
       const entryId = typeof args.entryId === 'string' && args.entryId.trim() ? args.entryId.trim() : undefined
+      const previousId = session.state.status.sessionId
       const result = await session.forkAt(entryId)
       await session.refreshState().catch(() => undefined)
-      return { tabId, sessionId: session.state.status.sessionId, ...result }
+      const nextId = session.state.status.sessionId
+      if (!result.cancelled && session.lean === true && nextId && nextId !== previousId) {
+        // 换文件即旧 id 作废：迁移而不是新增，否则标记表随每次 fork 增长
+        await useOmpSessionFlagsStore().move(previousId, nextId)
+      }
+      return { tabId, sessionId: nextId, ...result }
     }
     case 'sessions.active.export_html': {
       const { tabId, session } = requireSession(args)

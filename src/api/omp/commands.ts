@@ -440,6 +440,16 @@ export function copySession(file: string): Promise<SessionMeta> {
   return invokeCommand<SessionMeta>('copy_session', { file })
 }
 
+/** 读取桌面侧会话级精简标记表（`session-lean.json` 的 session id 列表）。 */
+export function listSessionLean(): Promise<string[]> {
+  return invokeCommand<string[]>('session_lean_list')
+}
+
+/** 增删会话级精简标记（桌面侧独立文件，不改 omp 会话 JSONL）。 */
+export function setSessionLean(ids: string[], lean: boolean): Promise<void> {
+  return invokeCommand('session_lean_set', { ids, lean })
+}
+
 /**
  * 被侧栏折叠掉的会话副本（同一会话的第 2..n 个文件，omp `--resume` 每次 fork 一个）。
  *

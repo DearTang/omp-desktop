@@ -133,6 +133,108 @@ export function normalizeThinkingLevel(model: OmpModelInfo | null | undefined, l
   return picked ?? order[0]
 }
 
+/** 按选择器在模型清单里找模型（`provider/id` 或裸 id 都认）。 */
+export function thinkingModelBySelector(
+  available: ReadonlyArray<OmpModelInfo>,
+  selector: string | undefined,
+): OmpModelInfo | null {
+  if (!selector) return null
+  return (
+    available.find(
+      (item) => `${item.provider ?? ''}/${item.id}` === selector || item.id === selector,
+    ) ?? null
+  )
+}
+
+/**
+ * 精简会话的默认思考档：medium 按模型支持档位就近归一化；明确不支持思考的模型返回 null。
+ * 模型信息缺失时退回 medium（由 omp 在启动时校验/降级）。
+ */
+export function leanDefaultThinkingOf(model?: OmpModelInfo | null): ThinkingLevel | null {
+  if (model && model.reasoning === false) return null
+  if (!model) return 'medium'
+  return normalizeThinkingLevel(model, 'medium') ?? defaultLevelOf(model) ?? 'medium'
+}
+
+/**
+ * 精简会话里用户是否手动改过思考档：以会话记录的当前档位与「切换前模型的精简默认档」
+ * 比较（不依赖组件本地 touched 标记，应用重启/切会话后仍成立）。
+ */
+export function isLeanThinkingManuallyOverridden(
+  thinking: string | undefined,
+  available: ReadonlyArray<OmpModelInfo>,
+  modelSelector: string | undefined,
+): boolean {
+  if (!thinking) return false
+  const model = thinkingModelBySelector(available, modelSelector)
+  const leanDefault = leanDefaultThinkingOf(model)
+  return Boolean(leanDefault) && thinking !== leanDefault
+}
+
+/**
+ * 对齐思考档所需的最小会话形状：真实调用方传 `OmpSession`，测试可传同形的假对象，
+ * 不必构造完整 transcript state。
+ */
+export interface ThinkingLevelSession {
+  setThinkingLevel(level: string): Promise<unknown>
+  state: { status: { thinkingLevel: string; model?: string } }
+}
+
+/**
+ * 精简会话切模型前的快照：`setModel` 会触发状态补拉，旧模型/旧档位必须在切换前取。
+ * `thinking` 是切换前的档位——迁移目标只能从它算，补拉后的值已是新模型的档位。
+ */
+export interface LeanThinkingSwitch {
+  lean: boolean
+  manualOverride: boolean
+  thinking: string
+}
+
+/**
+ * 切模型前取快照；非精简会话返回 `lean: false`，后续对齐直接跳过。
+ * `modelSelector` 供调用方在会话还没上报模型时补一个已知选择器（如设置里的默认模型）。
+ */
+export function leanThinkingSwitchOf(
+  source: Pick<ThinkingLevelSession, 'state'> & { lean: boolean },
+  available: ReadonlyArray<OmpModelInfo>,
+  modelSelector?: string,
+): LeanThinkingSwitch {
+  const thinking = source.state.status.thinkingLevel
+  if (!source.lean) return { lean: false, manualOverride: false, thinking }
+  return {
+    lean: true,
+    manualOverride: isLeanThinkingManuallyOverridden(
+      thinking,
+      available,
+      modelSelector || source.state.status.model,
+    ),
+    thinking,
+  }
+}
+
+/**
+ * 切模型后对齐思考档的唯一入口：普通会话按原规则，精简会话按 `snapshot` 走精简规则。
+ * 五个调用点（输入栏 / 自动重试 / 自动切换 / 远程控制 / app 动作）共用，防止口径漂移。
+ */
+export async function carryThinkingLevelAfterSwitch(
+  session: ThinkingLevelSession,
+  selector: string,
+  snapshot: LeanThinkingSwitch,
+  options: {
+    available: ReadonlyArray<OmpModelInfo>
+    touched: boolean
+    defaultThinking: ThinkingLevel
+    profiles: Record<string, { thinkingLevel?: string } | undefined> | null | undefined
+  },
+): Promise<void> {
+  await carryThinkingLevelToModel(session, selector, {
+    ...options,
+    ...(snapshot.lean
+      ? { lean: true, leanManualOverride: snapshot.manualOverride, leanPreviousThinking: snapshot.thinking }
+      : {}),
+  })
+}
+
 /**
  * 切换模型后把思考等级对齐到新模型（桌面选择器与手机远程控制共用，单一实现）。
  *
@@ -142,11 +244,14 @@ export function normalizeThinkingLevel(model: OmpModelInfo | null | undefined, l
  * 2. 用户没手动调过等级（`touched` 为假）→ 取该模型支持的最高档；
  * 3. 其余情况就近迁移（omp 的降级规则：取不超过目标的最接近档）。
  *
+ * 精简会话（`lean: true`）：忽略模型档案默认档；未手调（`leanManualOverride` 为假）
+ * 时保持归一化 medium，手调过则就近迁移保留。
+ *
  * 模型信息缺失时各步退化为「保持不动」，不会发出注定被拒的档位；
  * setThinkingLevel 失败静默——对齐是切模型的附带动作，不与主操作成败搅浑。
  */
 export async function carryThinkingLevelToModel(
-  session: Pick<OmpSession, 'setThinkingLevel' | 'state'>,
+  session: ThinkingLevelSession,
   selector: string,
   options: {
     /** 候选模型清单（桌面传合并目录，远程路径传 omp 上报的会话内清单） */
@@ -157,17 +262,27 @@ export async function carryThinkingLevelToModel(
     defaultThinking: ThinkingLevel
     /** 模型档案（settings.modelProfiles），键为 `provider/id` 选择器 */
     profiles: Record<string, { thinkingLevel?: string } | undefined> | null | undefined
+    /** 精简会话：忽略模型档案默认档，按精简规则对齐思考档 */
+    lean?: boolean
+    /** 精简会话切换前是否已被用户手动改过思考档（调用方按切换前模型判断） */
+    leanManualOverride?: boolean
+    /** 精简会话切换前的档位（迁移基准；缺省用当前状态） */
+    leanPreviousThinking?: string
   },
 ): Promise<void> {
-  const model =
-    options.available.find(
-      (item) => `${item.provider ?? ''}/${item.id}` === selector || item.id === selector,
-    ) ?? null
+  const model = thinkingModelBySelector(options.available, selector)
   const current = session.state.status.thinkingLevel || options.defaultThinking
   const configured = configuredLevelOf(options.profiles?.[selector])
   const efforts = effortsOf(model)
   let next: ThinkingLevel | null
-  if (configured) {
+  if (options.lean) {
+    const leanDefault = leanDefaultThinkingOf(model)
+    if (!leanDefault) return
+    // 迁移基准优先用切换前的档位：状态补拉后 status 已是新模型的值
+    const base = (options.leanPreviousThinking || current) as ThinkingLevel
+    const manual = options.leanManualOverride === true && Boolean(base)
+    next = manual ? (normalizeThinkingLevel(model, base) ?? leanDefault) : leanDefault
+  } else if (configured) {
     // 配置档可能不被该模型接受（模型换版本后档位收窄）：仍按 omp 的降级规则就近收敛
     next = normalizeThinkingLevel(model, configured) ?? configured
   } else if (!current) {

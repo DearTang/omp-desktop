@@ -65,6 +65,7 @@ interface WelcomeOptions {
   hermesMode: Ref<boolean>
   newSessionBranch: Ref<NewSessionBranchChoice | null>
   newSessionWorktree: Ref<boolean>
+  newSessionLean: Ref<boolean>
   composerRef: Ref<InstanceType<typeof ComposerBar> | null>
   ensureWorkspace: () => Promise<string>
   createSession: (options: CreateSessionOptions) => Promise<CreatedSession>
@@ -102,6 +103,7 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
     hermesMode,
     newSessionBranch,
     newSessionWorktree,
+    newSessionLean,
     composerRef,
     ensureWorkspace,
     createSession,
@@ -277,17 +279,21 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
         remoteHermesTunnelId = ''
       }
       createStartedAt = Date.now()
+      const leanForNew = !remoteHostId && newSessionLean.value
       const { session, ready: sessionReady } = await createSession({
         taskId,
         title,
         workspace,
         remoteHostId,
+        ...(leanForNew ? { lean: true } : {}),
         remoteWorkspace: remoteWorkspacePath,
         hermesGatewayUrl: remoteHermesGatewayUrl,
         hermesTunnelId: remoteHermesTunnelId,
         hermesMode: Boolean(remoteHostId && hermesMode.value),
         maxCost: welcomeMaxCost?.value,
       })
+      // 精简开关只作用于本次新建，不残留到下一个欢迎态。
+      if (leanForNew) newSessionLean.value = false
       createdSessionAt = Date.now()
       // 立刻切到会话页：omp 冷启动期间 TranscriptPane 显示「正在启动会话…」，
       // 临时 taskId 的路由由 adoptSessionFileId 迁移成真实 id；刷新拿临时 id
@@ -384,6 +390,14 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
       creating.value = false
     }
   }
+
+  // 离开工作台（含切到别的页面）即复位开关，避免下次新建无意带精简参数。
+  watch(
+    () => route.path,
+    (path) => {
+      if (path !== '/workbench') newSessionLean.value = false
+    },
+  )
 
   watch(
     () => [route.query.task, route.query.flow, route.query.t] as const,

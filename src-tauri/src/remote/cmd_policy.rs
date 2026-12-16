@@ -42,6 +42,8 @@ const DENY: &[&str] = &[
     "export_diagnostics",
     // 会话文件尾部探测：任意路径只读侧信道，远程端由桌面下发状态，无需本地探测
     "get_session_tail_state",
+    "session_lean_list",
+    "session_lean_set",
     "probe_model_health",
     "export_models_config",
     "import_models_config",

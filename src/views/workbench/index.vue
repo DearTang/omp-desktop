@@ -349,6 +349,7 @@ const {
   onOpenGitPanel,
   newSessionBranch,
   newSessionWorktree,
+  newSessionLean,
   openRemoteFileTree: openRemoteFileTreeAction,
 } = useWorkbenchFiles({
   activeTask,
@@ -505,6 +506,7 @@ const {
   currentProjectPath,
   welcomeRemoteScope,
   pendingRuleCount,
+  newSessionLean,
   sessionUi,
   toggleTerminal,
   t,
@@ -541,6 +543,7 @@ const {
   hermesMode,
   newSessionBranch,
   newSessionWorktree,
+  newSessionLean,
   composerRef,
   ensureWorkspace,
   createSession,
@@ -565,6 +568,13 @@ const welcomeDictation = useWelcomeDictation({
   input: welcomeInputRef,
 })
 const welcomeDictationAvailable = computed(() => !welcomeRemote.value && isTauriRuntime())
+const welcomeDictationPreparing = computed(
+  () => welcomeDictation.preparing.value || welcomeDictation.state.value.phase === 'starting',
+)
+const welcomeDictationTip = computed(() => {
+  if (welcomeDictationPreparing.value) return t('omp.dictationPreparingTip')
+  return welcomeDictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')
+})
 
 // 离开欢迎态（进入会话 / 切到远程项目）后临时承载会话不再有用：立刻回收
 watch(
@@ -690,6 +700,14 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
         <MyIcon name="Share" class="project-branch-icon" />
         <span class="project-branch-name">{{ sessionBranchLabel }}</span>
         <span v-if="sessionInWorktree" class="project-branch-badge">{{ t('omp.gitWorktreeBadge') }}</span>
+      </span>
+      <span
+        v-if="activeTask && activeSession && activeTask.lean"
+        class="project-branch is-worktree"
+        :title="t('omp.leanBadgeHint')"
+      >
+        <MyIcon name="Lightning" class="project-branch-icon" />
+        <span class="project-branch-name">{{ t('omp.leanBadge') }}</span>
       </span>
       <!-- 会话名称框：顶栏居中（左项目 / 中会话）。放在这里而不是会话卡片里——
            信息栏位置有限，窄窗口下次级读数会被逐级收纳，名称是最占宽度的一项；
@@ -875,6 +893,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
               :remote-scope="activeRemoteScope"
               :session-changes="sessionChanges"
               :ready="activeTask.ready"
+              :lean="activeTask.lean === true"
               :menu-ceiling="projectBarEl"
               :pending-sequence="pendingSequence"
               :rule-count="attachedRuleCount"
@@ -1102,6 +1121,13 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
                 <MyToggle v-model="newSessionWorktree" :aria-label="t('omp.newSessionWorktreeLabel')" @click.stop />
               </span>
             </MyTooltip>
+            <MyTooltip v-if="!currentProjectRemote" :content="t('omp.newSessionLeanHint')" placement="top">
+              <span class="worktree-switch" @click="newSessionLean = !newSessionLean">
+                <MyIcon name="Lightning" class="worktree-switch-icon" />
+                <span class="worktree-switch-label">{{ t('omp.newSessionLeanLabel') }}</span>
+                <MyToggle v-model="newSessionLean" :aria-label="t('omp.newSessionLeanLabel')" @click.stop />
+              </span>
+            </MyTooltip>
           </div>
 
           <div v-if="extras.attachments.value.length" class="welcome-attachments">
@@ -1188,11 +1214,21 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
           />
 
           <div v-if="welcomeDictation.active.value" class="welcome-dictation-preview" aria-live="polite">
-            {{
-              welcomeDictation.preparing.value
-                ? t('omp.dictationPreparing')
-                : welcomeDictation.state.value.preview || t('omp.dictationListening')
-            }}
+            <span class="dictation-preview-text">
+              {{
+                welcomeDictationPreparing
+                  ? t('omp.dictationPreparingTip')
+                  : welcomeDictation.state.value.preview || t('omp.dictationListening')
+              }}
+            </span>
+            <button
+              v-if="welcomeDictationPreparing"
+              type="button"
+              class="dictation-cancel"
+              @click="welcomeDictation.stop()"
+            >
+              {{ t('common.cancel') }}
+            </button>
           </div>
 
           <div
@@ -1206,17 +1242,17 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
               </button>
             </MyTooltip>
 
-            <MyTooltip
-              v-if="welcomeDictationAvailable"
-              :content="welcomeDictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')"
-              placement="top"
-            >
+            <MyTooltip v-if="welcomeDictationAvailable" :content="welcomeDictationTip" placement="top">
               <button
                 type="button"
                 class="footer-tool-btn dictation-btn"
-                :class="{ 'is-dictating': welcomeDictation.active.value }"
-                :aria-label="welcomeDictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')"
+                :class="{
+                  'is-dictating': welcomeDictation.active.value && !welcomeDictationPreparing,
+                  'is-preparing': welcomeDictationPreparing,
+                }"
+                :aria-label="welcomeDictationTip"
                 :aria-pressed="welcomeDictation.active.value"
+                :aria-disabled="welcomeDictationPreparing ? 'true' : undefined"
                 :disabled="extras.optimizing.value"
                 @click="welcomeDictation.toggle"
               >
@@ -1340,17 +1376,25 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
                 @manage="openModelSettings"
               />
 
-              <div v-if="welcomeThinkingOptions.length" class="welcome-level-select">
-                <MySelect
-                  v-model="welcomeThinkingValue"
-                  :options="welcomeThinkingOptions"
-                  size="small"
-                  :filterable="false"
-                  :clearable="false"
-                  :placeholder="t('omp.thinking')"
-                  :aria-label="t('omp.thinking')"
-                />
-              </div>
+              <MyTooltip
+                v-if="welcomeThinkingOptions.length"
+                :content="newSessionLean ? t('omp.leanThinkingReadonlyHint') : ''"
+                :disabled="!newSessionLean"
+                placement="top"
+              >
+                <div class="welcome-level-select">
+                  <MySelect
+                    v-model="welcomeThinkingValue"
+                    :options="welcomeThinkingOptions"
+                    size="small"
+                    :filterable="false"
+                    :clearable="false"
+                    :disabled="newSessionLean"
+                    :placeholder="t('omp.thinking')"
+                    :aria-label="t('omp.thinking')"
+                  />
+                </div>
+              </MyTooltip>
             </span>
 
             <MyButton
@@ -2051,7 +2095,16 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
   color: var(--accent);
 }
 
+/* 准备阶段：按钮置灰不可重复触发，取消走预览行 */
+.footer-tool-btn.dictation-btn.is-preparing {
+  color: var(--text-disabled);
+  cursor: progress;
+}
+
 .welcome-dictation-preview {
+  display: flex;
+  align-items: center;
+  gap: $space-2;
   padding: $space-1 $space-2;
   border-radius: $radius-md;
   background: var(--bg-elevated);
@@ -2059,6 +2112,21 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
   font-size: $fs-sm;
   font-style: italic;
   overflow-wrap: anywhere;
+}
+
+.welcome-dictation-preview .dictation-cancel {
+  flex-shrink: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-style: normal;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--accent-hover);
+  }
 }
 
 .workspace-chip {
@@ -2166,7 +2234,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
   font-size: $fs-sm;
   cursor: pointer;
 
-  &:hover:not(:disabled) {
+  &:hover:not(:disabled):not(.is-preparing) {
     color: var(--text-primary);
     background: var(--bg-elevated);
   }

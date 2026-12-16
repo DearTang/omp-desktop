@@ -3987,6 +3987,13 @@ export default {
     newSessionWorktreeLabel: 'Worktree',
     newSessionWorktreeHint:
       'Run this new task in an isolated worktree (~/.omp/wt) so your main checkout stays untouched; off by default for every new task. Picking a non-current branch also uses an isolated worktree.',
+    newSessionLeanLabel: 'Lite',
+    newSessionLeanHint:
+      'Start this new session in lean mode: only the 6 basic tools (read/edit/write/bash/grep/glob); LSP, skills, third-party extensions, subagents, debugging, workflows, web search, app control and ask are disabled, and no MCP servers load; thinking starts at medium without touching the global default (you can still adjust it inside the session; model profiles are ignored when switching models). The marker stays on this session across restarts, cannot be toggled on existing sessions, and new sessions return to normal.',
+    leanBadge: 'Lite',
+    leanBadgeHint:
+      'Lean session: 6 basic tools only; no LSP / skills / extensions / MCP / subagents / debugging / workflows / web search / app control / ask; thinking defaults to medium (model profiles ignored)',
+    leanThinkingReadonlyHint: 'New lean sessions fix thinking at medium; adjust this session’s thinking from the composer after start',
     worktreeCreateEmpty: 'The create result did not include a worktree path',
     worktreeCreateAborted: 'Could not create a worktree for the chosen branch; the session was not started: {reason}',
     sideGroupRunning: 'Running',
@@ -4484,7 +4491,8 @@ export default {
     dictationStart: 'Voice input',
     dictationStop: 'Stop voice input',
     dictationListening: 'Listening…',
-    dictationPreparing: 'Preparing voice input…',
+    dictationPreparingTip: 'Preparing voice input… First use downloads a ~800 MB speech model, please wait',
+    dictationStartFailed: 'Voice input could not start: check microphone permission. First use downloads a ~800 MB speech model; it will also fail if the network or proxy is unavailable.',
     dictationEnableTitle: 'Enable voice input?',
     dictationEnableBody: 'Speech-to-text is off in omp (stt.enabled). Once enabled, omp uses this computer’s microphone to type what you say into the composer — nothing is sent automatically. The recognition language is set to {language}.',
     dictationFailed: 'Voice input failed: {reason}',
