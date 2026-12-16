@@ -378,8 +378,10 @@ pub async fn use_reset(
 pub async fn zcode_reset_status(
     app: tauri::AppHandle,
     account_profile: String,
-) -> Result<ResetStatus, String> {
-    fetch_status(&app, &account_profile).await
+) -> Result<ResetStatus, crate::command_error::CommandError> {
+    fetch_status(&app, &account_profile)
+        .await
+        .map_err(crate::command_error::CommandError::quota)
 }
 
 #[tauri::command]

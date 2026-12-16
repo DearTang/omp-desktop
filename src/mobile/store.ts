@@ -41,6 +41,7 @@ import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { injectHandledFailures } from '@/services/omp/session-run-log'
 import { injectRemoteLiveSessions, injectRemoteRunStates } from '@/services/omp/session-registry'
+import { hydrateWorktreeOwners } from '@/services/omp/worktree-owners'
 import { runStatesOf } from './tab-run-states'
 
 /**
@@ -423,6 +424,8 @@ class MobileRemote {
     try {
       const projects = useOmpProjectsStore()
       const settings = useOmpSettingsStore()
+      // 工作树 → 源项目归属表必须先于分组：侧栏/项目菜单据此把 worktree 会话归组
+      if (snapshot.worktreeOwners) hydrateWorktreeOwners(snapshot.worktreeOwners)
       // 当前工作区置顶：与桌面 groupedTasks 的 activeWorkspace 分支同源。
       // 直接写字段而不走 setActiveWorkspace：那个动作会把路径追加进
       // recentWorkspaces，而远程端没有「用户选过工作区」这个事实，只是同步。

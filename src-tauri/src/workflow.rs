@@ -1693,6 +1693,7 @@ fn run_actor(
             remote_workspace: None,
             remote_force: None,
             cross_session_depth: 0,
+            disable_app_control: true,
             telemetry_resumed: false,
         },
         AgentObservers {

@@ -3,6 +3,7 @@
  * 全部依赖动态加载，落在懒加载 chunk，不占入口 gzip 预算。
  */
 import type MarkdownIt from 'markdown-it'
+import type { Token } from 'markdown-it'
 import { escapeHtml } from '@/utils/html'
 
 /**
@@ -150,7 +151,7 @@ let renderer: ((text: string) => string) | null = null
 let rendering: Promise<(text: string) => string> | null = null
 
 async function loadRenderer(): Promise<(text: string) => string> {
-  const [markdownItModule, domPurifyModule, hljsModule, ts, js, python, json, bash, yaml, xml, markdownLang] =
+  const [markdownItModule, domPurifyModule, hljsModule, ts, js, python, json, bash, yaml, xml, markdownLang, diff] =
     await Promise.all([
       import('markdown-it'),
       import('dompurify'),
@@ -163,6 +164,7 @@ async function loadRenderer(): Promise<(text: string) => string> {
       import('highlight.js/lib/languages/yaml'),
       import('highlight.js/lib/languages/xml'),
       import('highlight.js/lib/languages/markdown'),
+      import('highlight.js/lib/languages/diff'),
     ])
 
   // 懒加载 chunk 内引入官方暗色高亮主题（代码块固定深底，深浅主题均可读）
@@ -180,6 +182,7 @@ async function loadRenderer(): Promise<(text: string) => string> {
   hljs.registerLanguage('xml', xml.default)
   hljs.registerLanguage('html', xml.default)
   hljs.registerLanguage('markdown', markdownLang.default)
+  hljs.registerLanguage('diff', diff.default)
 
   const md: MarkdownIt = new MarkdownItConstructor({
     html: false,
@@ -281,6 +284,73 @@ async function loadRenderer(): Promise<(text: string) => string> {
   md.renderer.rules.text = (tokens, idx) => linkifyPaths(tokens[idx].content)
   // 行内代码整段是路径时整体成链（名字带空格的路径才点得准，见 linkifyInlineCode）
   md.renderer.rules.code_inline = (tokens, idx) => `<code>${linkifyInlineCode(tokens[idx].content)}</code>`
+
+  /**
+   * `:::` 指令块（语法对齐 omp 的块：`:::name Title` 起一行，同样长度的冒号行收尾，
+   * 内部照常是 Markdown；外层多用一个冒号即可嵌套，`::::tabs` 里放 `:::tab`）。
+   * 模型只在桌面端自己注入的排版引导下才会写这些块——omp 在 rpc 模式下不提供。
+   * 未闭合的块不匹配：流式输出到一半时按普通段落显示原文，收尾行到了自然成块。
+   * 找收尾行时跳过围栏代码块，块里的日志片段若含 `:::` 行不会被误当成收尾。
+   */
+  md.block.ruler.before('fence', 'omp_directive_block', (state, startLine, endLine, silent) => {
+    const open = /^(:{3,})\s*([A-Za-z][A-Za-z0-9-]*)(?:[ \t]+(.*?))?[ \t]*$/.exec(
+      state.src.slice(state.bMarks[startLine]!, state.eMarks[startLine]!),
+    )
+    if (!open) return false
+    if (silent) return true
+    const markerLength = open[1]!.length
+    let closeLine = -1
+    let fence: { char: string; length: number } | null = null
+    for (let line = startLine + 1; line < endLine && closeLine < 0; line++) {
+      const text = state.src.slice(state.bMarks[line]!, state.eMarks[line]!)
+      if (fence) {
+        const closing = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(text)
+        if (closing && closing[1]![0] === fence.char && closing[1]!.length >= fence.length) fence = null
+        continue
+      }
+      const opening = /^\s{0,3}(`{3,}|~{3,})/.exec(text)
+      if (opening) {
+        fence = { char: opening[1]![0], length: opening[1]!.length }
+        continue
+      }
+      const close = /^(:{3,})[ \t]*$/.exec(text)
+      if (close && close[1]!.length === markerLength) closeLine = line
+    }
+    // 没有收尾行：交给段落规则按原文显示
+    if (closeLine < 0) return false
+
+    const kind = open[2]!.toLowerCase()
+    const tag = kind === 'details' ? 'details' : 'div'
+    const begin = state.push('directive_block_open', tag, 1)
+    begin.block = true
+    begin.markup = open[1]!
+    begin.info = kind
+    begin.map = [startLine, closeLine + 1]
+    // 标题按行内 Markdown 解析（粗体、路径链接照常生效）；parse 把结果推进第 4 个参数，不返回
+    const title = state.push('directive_block_title', '', 0)
+    const titleTokens: Token[] = []
+    title.content = open[3] ?? ''
+    if (open[3]) state.md.inline.parse(open[3], state.md, state.env, titleTokens)
+    title.children = titleTokens
+    state.md.block.tokenize(state, startLine + 1, closeLine)
+    state.line = closeLine + 1
+    state.push('directive_block_close', tag, -1).block = true
+    return true
+  }, { alt: ['paragraph', 'reference', 'blockquote', 'list'] })
+  // 标题已经并入开启标签的输出，这个 token 自己不产出 HTML
+  md.renderer.rules.directive_block_title = () => ''
+  md.renderer.rules.directive_block_open = (tokens, idx, options, env, self) => {
+    const kind = tokens[idx]!.info
+    const titleToken = tokens[idx + 1]
+    const title = titleToken?.type === 'directive_block_title' && titleToken.children?.length
+      ? self.renderInline(titleToken.children, options, env)
+      : ''
+    if (tokens[idx]!.tag === 'details') {
+      // 没写标题就没有可点的摘要，默认展开，否则内容根本看不到
+      return `<details class="md-block md-block--details"${title ? '' : ' open'}>${title ? `<summary>${title}</summary>` : ''}`
+    }
+    return `<div class="md-block md-block--${kind}">${title ? `<div class="md-block__title">${title}</div>` : ''}`
+  }
 
   const purify = domPurifyModule.default
   // 盘符绝对路径的本地图片（`F:/tmp/a.png`）必须原样通过净化：地址白名单只认协议与

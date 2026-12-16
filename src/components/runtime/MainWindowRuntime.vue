@@ -21,6 +21,7 @@ import { usePluginUpdates } from '@/composables/usePluginUpdates'
 import { useTelemetry } from '@/composables/useTelemetry'
 import { logError } from '@/services/logger'
 import UiRequestDialog from '@/views/workbench/components/UiRequestDialog.vue'
+import AppControlDialog from '@/components/AppControlDialog.vue'
 import OmpInstallGuideDialog from '@/components/OmpInstallGuideDialog/index.vue'
 import TelemetryConsentDialog from '@/components/TelemetryConsentDialog.vue'
 import { uiCarrierSession } from '@/services/omp/session-registry'
@@ -356,7 +357,14 @@ async function startRuntimeServices(): Promise<void> {
   runtimeDisposers.push(stopModelSyncEngine)
   const { startCrossSessionBridge } = await import('@/services/omp/cross-session')
   if (disposed) return
-  const stopCrossSession = await startCrossSessionBridge()
+  const stopCrossSession = await startCrossSessionBridge({
+    openSession: (taskId, cwd) => {
+      void router.push({
+        path: '/workbench',
+        query: { task: taskId, ...(cwd ? { cwd } : {}), t: String(Date.now()) },
+      })
+    },
+  })
   if (disposed) {
     stopCrossSession()
     return
@@ -458,6 +466,7 @@ onBeforeUnmount(() => {
     <OmpInstallNotice v-if="health.installing.value || (!health.installNoticeHandled.value && (health.installError.value || health.installSucceeded.value))" />
   </Teleport>
   <UiRequestDialog :session="uiCarrierSession" />
+  <AppControlDialog />
   <OmpInstallGuideDialog v-model="guideOpen" />
   <TelemetryConsentDialog />
   <!-- 迁移中全屏遮罩：阻塞交互，明确告诉用户别关应用 -->

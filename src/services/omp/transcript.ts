@@ -2154,7 +2154,10 @@ export function mergeHistoryPage(
     }
     message.timestamp = timestamp
     message.completedAt = completedAt
-    message.interrupted = bool(raw, 'interrupted') === true || str(raw, 'stopReason', 'stop_reason') === 'aborted'
+    // stopReason 必须随历史保留：计划待确认判定靠它区分「完整输出」与「失败/中断的半截消息」
+    const stopReason = str(raw, 'stopReason', 'stop_reason')
+    if (stopReason) message.stopReason = stopReason
+    message.interrupted = bool(raw, 'interrupted') === true || stopReason === 'aborted'
     // 起始锚点此刻才可补：applyContentParts 建条目时 message.timestamp 还是
     // undefined（上面才赋值），历史时刻拿不到。没有锚点的条目在 hasRunningTool
     // 里只能靠会话 lastFrameAt 兜底，两个都缺时直接判「不忙」（见那里的注释）。

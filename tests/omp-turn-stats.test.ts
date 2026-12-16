@@ -7,7 +7,7 @@
 import { describe, expect, it } from 'vitest'
 import { i18n } from '@/languages'
 import type { ChatMessage } from '@/services/omp/transcript'
-import { averageTokensPerSecond, computeTurnSummaries, findPendingPlanId, formatDurationLong, sumTurnDuration } from '@/services/omp/turn-stats'
+import { averageTokensPerSecond, computePlanCards, computeTurnSummaries, findPendingPlanId, formatDurationLong, sumTurnDuration } from '@/services/omp/turn-stats'
 
 const t = ((key: string, params?: Record<string, unknown>) => i18n.global.t(key, params ?? {})) as (
   key: string,
@@ -157,14 +157,25 @@ describe('长耗时格式化（天时分秒）', () => {
 })
 
 describe('待确认计划判定（消息流卡片与侧栏标记共用）', () => {
-  function plan(id: string, opts: { streaming?: boolean } = {}): ChatMessage {
+  function plan(
+    id: string,
+    opts: {
+      streaming?: boolean
+      stopReason?: string
+      interrupted?: boolean
+      tools?: ChatMessage['tools']
+      text?: string
+    } = {},
+  ): ChatMessage {
     return {
       id,
       role: 'assistant',
-      text: '分析完毕。\n\n## 实施计划\n\n1. 改 A\n2. 改 B',
+      text: opts.text ?? '分析完毕。\n\n## 实施计划\n\n1. 改 A\n2. 改 B',
       thinking: '',
-      tools: [],
+      tools: opts.tools ?? [],
       streaming: opts.streaming ?? false,
+      stopReason: opts.stopReason,
+      interrupted: opts.interrupted,
     }
   }
 
@@ -192,6 +203,53 @@ describe('待确认计划判定（消息流卡片与侧栏标记共用）', () =
   it('英文标题同样识别（双语标题清单）', () => {
     const english: ChatMessage = { ...plan('p1'), text: 'Here it is.\n\n## Implementation Plan\n\n1. step' }
     expect(findPendingPlanId([english])).toBe('p1')
+  })
+
+  it('流式中标题刚出现 → 不算待确认（等输出完整）', () => {
+    expect(findPendingPlanId([user('q1', 0), plan('p1', { streaming: true })])).toBeNull()
+  })
+
+  it('会话仍在生成（live）→ 最后一轮不给待确认，历史已确认轮仍保留挂点', () => {
+    const messages = [user('q1', 0), plan('p1'), user('q2', 10), plan('p2')]
+    expect(findPendingPlanId(messages, { live: true })).toBeNull()
+    expect(computePlanCards(messages, { live: true })).toEqual([{ id: 'p1', pending: false }])
+  })
+
+  it('失败收尾的半截计划 → 不算待确认', () => {
+    expect(findPendingPlanId([user('q1', 0), plan('p1', { stopReason: 'error' })])).toBeNull()
+  })
+
+  it('中断 / 截断 / 工具未收尾 → 不算待确认', () => {
+    expect(findPendingPlanId([user('q1', 0), plan('p1', { interrupted: true })])).toBeNull()
+    expect(findPendingPlanId([user('q1', 0), plan('p1', { stopReason: 'aborted' })])).toBeNull()
+    expect(findPendingPlanId([user('q1', 0), plan('p1', { stopReason: 'length' })])).toBeNull()
+    expect(findPendingPlanId([user('q1', 0), plan('p1', { stopReason: 'toolUse' })])).toBeNull()
+    const runningTool = [{ id: 't1', name: 'read', argsText: '', output: '', status: 'running' as const }]
+    expect(findPendingPlanId([user('q1', 0), plan('p1', { tools: runningTool })])).toBeNull()
+  })
+
+  it('失败后重试续写：标题在失败半截消息、正文在新消息 → 卡片挂到新消息', () => {
+    const failed = plan('m-fail', { stopReason: 'error', text: '分析。\n\n## 实施计划\n\n1. 第一步' })
+    const resumed = plan('m-ok', { text: '2. 第二步\n3. 第三步' })
+    const messages = [user('q1', 0), failed, resumed]
+    expect(findPendingPlanId(messages)).toBe('m-ok')
+    expect(computePlanCards(messages)).toEqual([{ id: 'm-ok', pending: true }])
+  })
+
+  it('重试后仍然失败 → 整轮不出计划卡片', () => {
+    const failed = plan('m-fail', { stopReason: 'error', text: '## 实施计划\n\n1. 第一步' })
+    const retryFailed = plan('m-fail-2', { stopReason: 'error', text: '2. 第二步' })
+    expect(findPendingPlanId([user('q1', 0), failed, retryFailed])).toBeNull()
+    expect(computePlanCards([user('q1', 0), failed, retryFailed])).toEqual([])
+  })
+
+  it('历史已确认轮保留徽标挂点（轮末消息），只有最后一轮为待确认', () => {
+    const messages = [user('q1', 0), plan('p1'), plan('p1-tail', { text: '补充说明' }), user('q2', 10), plan('p2')]
+    expect(computePlanCards(messages)).toEqual([
+      { id: 'p1-tail', pending: false },
+      { id: 'p2', pending: true },
+    ])
+    expect(findPendingPlanId(messages)).toBe('p2')
   })
 })
 

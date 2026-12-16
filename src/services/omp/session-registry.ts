@@ -717,13 +717,15 @@ export function isTaskAlive(taskId: string): boolean {
  * - 未在生成中：计划正文是流式吐出来的，标题一到就命中，而这时回合还没结束
  *   （消息流的卡片此刻按钮也是禁用的）。不加这道门，侧栏会在模型还在写计划时
  *   就催用户确认。
+ * - 失败 / 中断 / 重试中的半截计划：由 findPendingPlanId 按轮末消息终态排除；
+ *   这里再挡一道重试态，避免重试 saga 收尾前的空窗误标。
  * - 且该计划**还没被查看过**（见 viewedPlans）：侧栏的用途是「提醒你去看一眼」，
  *   看过了就不该继续催。
  */
 function isPlanAwaitingConfirm(session: OmpSession, taskId: string): boolean {
   const status = session.state.status
   if (session.isDisposed || status.exited || status.exitCode !== null) return false
-  if (status.streaming || status.awaitingResponse) return false
+  if (status.streaming || status.awaitingResponse || status.retrying || status.retryStartedAt > 0) return false
   const planId = findPendingPlanId(session.state.messages)
   if (planId === null) return false
   return !isPlanViewed(taskId, planId)

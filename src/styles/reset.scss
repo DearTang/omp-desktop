@@ -249,3 +249,28 @@ html.aux-window {
   }
 }
 
+// ── 透明窗口模式（主窗口 clear / acrylic）──
+// 光晕、网格、壁纸层都是应用内画出来的背景，会挡住窗口下方透出的内容，一律隐藏。
+// 透明 WebView2 上 backdrop-filter 会渲染成方形模糊块（与上方辅助小窗同源），
+// 模糊统一交给系统亚克力；clear 档没有模糊。
+html[data-window-material='clear'],
+html[data-window-material='acrylic'] {
+  body::before,
+  body::after,
+  #app::before,
+  #app::after,
+  .app-wallpaper {
+    display: none !important;
+  }
+
+  // 用 :not(#…) 抬到 ID 级特异性：element-theme.scss 的
+  // `html .el-select__popper { backdrop-filter: … !important }` 在本文件之后加载，
+  // 同特异性会被它反压；ID 级能稳定压过且不依赖入口样式顺序。
+  body:not(#omp-no-window-blur),
+  body:not(#omp-no-window-blur) *,
+  body:not(#omp-no-window-blur) *::before,
+  body:not(#omp-no-window-blur) *::after {
+    backdrop-filter: none !important;
+  }
+}
+

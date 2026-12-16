@@ -12,6 +12,7 @@ import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import FloatPanel from '@/views/float-panel/index.vue'
 import * as commands from '@/api/omp/commands'
+import { emitChannelRequest } from '@/api/omp/bridge'
 import type { QuotaBroadcast, QuotaSnapshot } from '@/api/omp/types'
 
 enableAutoUnmount(afterEach)
@@ -84,6 +85,7 @@ async function mountPanel(): Promise<VueWrapper> {
 beforeEach(() => {
   vi.mocked(commands.quotaRefreshAll).mockReset().mockResolvedValue(undefined as never)
   vi.mocked(commands.zcodeResetUse).mockReset()
+  vi.mocked(emitChannelRequest).mockClear()
 })
 
 describe('悬浮面板 · 重置后刷新配额', () => {
@@ -98,7 +100,8 @@ describe('悬浮面板 · 重置后刷新配额', () => {
     await flushPromises()
 
     expect(commands.zcodeResetUse).toHaveBeenCalledTimes(1)
-    expect(commands.quotaRefreshAll).toHaveBeenCalledTimes(1)
+    // 刷新走主窗口的配额 store（已删 / 禁用的供应商在那里过滤），不直连 Rust 全量查询
+    expect(emitChannelRequest).toHaveBeenCalledWith('quota://refresh-requested', {})
   })
 
   it('重置未生效（used=false）也重查：幂等重放可能回 false 但额度已生效', async () => {
@@ -109,7 +112,7 @@ describe('悬浮面板 · 重置后刷新配额', () => {
     await wrapper.findAll('.fp-reset-btn')[0]!.trigger('click')
     await flushPromises()
 
-    expect(commands.quotaRefreshAll).toHaveBeenCalledTimes(1)
+    expect(emitChannelRequest).toHaveBeenCalledWith('quota://refresh-requested', {})
   })
 })
 

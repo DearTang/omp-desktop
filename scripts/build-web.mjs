@@ -51,17 +51,37 @@ export function archiveSourcemaps({ root = ROOT, buildId }) {
   return archived
 }
 
+export function parseMode(args = process.argv.slice(2)) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--mode') {
+      const next = args[i + 1]
+      if (next !== 'test') throw new Error(`不支持的构建模式：${next ?? '(空)'}（仅允许 test）`)
+      return 'test'
+    }
+    if (arg === '--test') return 'test'
+  }
+  return undefined
+}
+
 /** 同一次发布的两端构建共享 BUILD_ID，Rust 与两个 Vite 配置都优先读取它。 */
-export function buildWeb({ root = ROOT, env = process.env, exec = spawnSync } = {}) {
+export function buildWeb({ root = ROOT, env = process.env, exec = spawnSync, mode } = {}) {
   const version = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).version
+  const fallbackBuildId = mode === 'test'
+    ? `${version}-test-${Math.floor(Date.now() / 1000)}`
+    : `${version}-${Math.floor(Date.now() / 1000)}`
   const buildId = assertValidBuildId(
-    env.BUILD_ID?.trim() || env.GITHUB_SHA?.trim() || `${version}-${Math.floor(Date.now() / 1000)}`,
+    env.BUILD_ID?.trim() || env.GITHUB_SHA?.trim() || fallbackBuildId,
   )
   const sharedEnv = { ...env, BUILD_ID: buildId, OMP_SOURCEMAP: '1' }
   const command = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
+  const modeArgs = mode === 'test' ? ['--mode', 'test'] : []
 
   try {
-    for (const args of [['exec', 'vite', 'build'], ['exec', 'vite', 'build', '--config', 'vite.mobile.config.ts']]) {
+    for (const args of [
+      ['exec', 'vite', 'build', ...modeArgs],
+      ['exec', 'vite', 'build', '--config', 'vite.mobile.config.ts', ...modeArgs],
+    ]) {
       const result = exec(command, args, {
         cwd: root,
         env: sharedEnv,
@@ -90,7 +110,7 @@ export function buildWeb({ root = ROOT, env = process.env, exec = spawnSync } = 
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    buildWeb()
+    buildWeb({ mode: parseMode(process.argv.slice(2)) })
   } catch (error) {
     console.error(error instanceof Error ? error.message : error)
     process.exitCode = 1

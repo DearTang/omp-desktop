@@ -303,9 +303,10 @@ function render(text: string) {
   void renderMarkdown(text)
     .then(async (rendered) => {
       if (generation !== renderGeneration) return
-      segments.value = rendered
+      // 先读本地图片再写入 DOM：原始 `F:/...` src 一旦进 DOM，webview 会按相对地址请求一次
+      // 并触发假的资源加载失败（同时闪一张破图）；读图失败直接以占位节点出场。
       const hydrated = await resolveSegmentImages(rendered, generation)
-      if (generation !== renderGeneration || hydrated === rendered) return
+      if (generation !== renderGeneration) return
       segments.value = hydrated
     })
     .catch(() => {
@@ -689,6 +690,59 @@ function onPlanBlockClick(event: MouseEvent) {
     padding: 0 0 0 $space-3;
     border-left: 2px solid var(--border-strong);
     color: var(--text-secondary);
+  }
+
+  /* `:::` 指令块（语法对齐 omp）：提示块 = 左侧色条 + 标题 + 正文；details = 可折叠容器 */
+  :deep(.md-block) {
+    margin: 0 0 $space-4;
+    padding: $space-2 $space-3;
+    border: 1px solid var(--border-subtle);
+    border-left: 3px solid var(--text-tertiary);
+    border-radius: $radius-md;
+    background: var(--bg-elevated);
+
+    /* 块内最后一个元素不再带底边距，免得容器下方空出一截 */
+    > :last-child {
+      margin-bottom: 0;
+    }
+  }
+
+  :deep(.md-block__title) {
+    margin-bottom: $space-1;
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  :deep(.md-block--tip),
+  :deep(.md-block--insight) {
+    border-left-color: var(--success);
+  }
+
+  :deep(.md-block--warning),
+  :deep(.md-block--caution) {
+    border-left-color: var(--warning);
+  }
+
+  :deep(.md-block--important) {
+    border-left-color: var(--accent);
+  }
+
+  :deep(.md-block--details) {
+    padding: 0;
+    border-left-width: 2px;
+    background: transparent;
+
+    > summary {
+      padding: $space-2 $space-3;
+      color: var(--text-primary);
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    > :not(summary) {
+      margin-left: $space-3;
+      margin-right: $space-3;
+    }
   }
 
   :deep(table) {

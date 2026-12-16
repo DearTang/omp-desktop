@@ -66,6 +66,32 @@ describe('MessageMarkdown 助手正文 Markdown 本地图片加载与预览', ()
     expect(readImageFileMock).toHaveBeenCalledWith('F:/tmp/otc-settings-top.png')
   })
 
+  it('本地图片解析完成前不把原始路径写入 DOM，避免误触发一次资源加载失败', async () => {
+    const { promise, resolve } = Promise.withResolvers<{ data: string; mimeType: string }>()
+    readImageFileMock.mockImplementationOnce(() => promise)
+    const wrapper = mount(MessageMarkdown, {
+      props: { text: '![加载中](F:/tmp/pending.png)', debounceMs: 0, cwd: 'F:/demo-project' },
+      global: { plugins: [i18n, ElementPlus] },
+      attachTo: document.body,
+    })
+
+    await vi.waitFor(() => {
+      expect(readImageFileMock).toHaveBeenCalledWith('F:/tmp/pending.png')
+    })
+    await flushPromises()
+    expect(wrapper.find('img[src*="F:/tmp/pending.png"]').exists()).toBe(false)
+
+    resolve({
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==',
+      mimeType: 'image/png',
+    })
+    await vi.waitFor(() => {
+      const img = wrapper.find('.message-prose img')
+      expect(img.exists()).toBe(true)
+      expect(img.attributes('src')).toMatch(/^data:image\/png;base64,/)
+    })
+  })
+
   it('盘符绝对路径（反斜杠，被 markdown-it 转成 %5C）解码后同样读图', async () => {
     const wrapper = mount(MessageMarkdown, {
       props: { text: '![截图](F:\\tmp\\shot.png)', debounceMs: 0, cwd: 'F:/demo-project' },

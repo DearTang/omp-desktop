@@ -65,6 +65,22 @@ function sessionModelSelector(ctx) {
   return `${provider}/${id}`
 }
 
+/**
+ * 当前会话思考等级：omp 的 ExtensionContext 不提供 thinkingLevel，
+ * 实时值在 ExtensionAPI.getThinkingLevel()（空值交给 omp 默认）。
+ */
+function sessionThinkingLevel(pi, ctx) {
+  try {
+    if (typeof pi?.getThinkingLevel === 'function') {
+      const level = pi.getThinkingLevel()
+      if (typeof level === 'string' && level.trim()) return level.trim()
+    }
+  } catch {
+    // 读取失败按未指定处理
+  }
+  return typeof ctx?.thinkingLevel === 'string' ? ctx.thinkingLevel.trim() : ''
+}
+
 function formatTurnSummary(data) {
   const lines = []
   lines.push(`sessionId: ${data.sessionId ?? ''}`)
@@ -153,7 +169,7 @@ export default function crossSessionExtension(pi) {
           message: params.message ?? '',
           title: params.title ?? '',
           model: sessionModelSelector(ctx),
-          thinkingLevel: typeof ctx?.thinkingLevel === 'string' ? ctx.thinkingLevel.trim() : '',
+          thinkingLevel: sessionThinkingLevel(pi, ctx),
           timeoutSec: params.timeoutSec,
           sourceTabId,
           depth,

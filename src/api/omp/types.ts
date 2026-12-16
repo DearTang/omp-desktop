@@ -548,6 +548,13 @@ export type TelemetryResourceKind =
   | 'img' | 'script' | 'link' | 'font' | 'style' | 'media' | 'other' | 'unknown'
 export type TelemetryResourceScheme =
   | 'bundled' | 'http' | 'https' | 'file' | 'data' | 'blob' | 'tauri' | 'other' | 'unknown'
+export type TelemetryErrorDetail =
+  | 'quota_auth' | 'quota_config' | 'quota_network' | 'quota_subscription' | 'quota_response' | 'quota_timeout'
+  | 'git_invalid_path' | 'git_not_repository' | 'git_worktree_missing' | 'git_timeout'
+  | 'git_locked' | 'git_hook_failed' | 'git_command_failed'
+  | 'file_probe_docs' | 'file_missing_directory' | 'file_missing_file' | 'file_outside_root'
+  | 'resource_markdown_local' | 'resource_markdown_remote' | 'resource_attachment'
+  | 'resource_wallpaper' | 'resource_ui' | 'resource_other' | 'other'
 
 /** 只传封闭分类与脱敏静态坐标，不传 message、stack、路径或 URL。 */
 export interface TelemetryErrorInput {
@@ -565,6 +572,7 @@ export interface TelemetryErrorInput {
   windowLabel?: TelemetryWindowLabel
   resourceKind?: TelemetryResourceKind
   resourceScheme?: TelemetryResourceScheme
+  detail?: TelemetryErrorDetail
 }
 
 /** 代理连通性测试结果（Rust proxy_test_connection） */
@@ -2444,6 +2452,11 @@ export interface SidebarSnapshot {
    * 与桌面「点进去看过就不提醒」同一口径。
    */
   handledFailures: Record<string, number>
+  /**
+   * 会话级 worktree 目录 → 源仓库根（桌面 worktree-owners 账本）：远程端据此
+   * 把 worktree 会话归到源项目，而不是按隔离目录多出一组。旧桌面端可能缺失。
+   */
+  worktreeOwners?: Record<string, string>
 }
 
 export interface RemoteSnapshot {

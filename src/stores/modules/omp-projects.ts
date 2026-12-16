@@ -11,6 +11,7 @@
  */
 import { defineStore } from 'pinia'
 import piniaPersistConfig from '@/stores/helper/persist'
+import { isTauriRuntime } from '@/api/omp/bridge'
 import { pruneSessionMemories, pruneSessionMemoriesForProject } from '@/services/omp/session-memories'
 import { deleteSessions, listSessions } from '@/api/omp/commands'
 import { projectNameOf as folderNameOf } from '@/stores/modules/omp-tasks'
@@ -846,7 +847,6 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       return archived
     },
   },
-  persist: {
-    ...piniaPersistConfig('ompdesktop-projects'),
-  },
+  // 桌面端真相在 Rust 状态文件（app-state.ts 同步）；浏览器预览/测试仍用 localStorage
+  persist: isTauriRuntime() ? false : { ...piniaPersistConfig('ompdesktop-projects') },
 })

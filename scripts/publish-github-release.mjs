@@ -28,6 +28,7 @@ import {
   validateBuildMetadata,
 } from './publish-gitee-release.mjs'
 import { parseManifest, verifyManifestSignature } from '../deploy/remote-relay/web-signature.mjs'
+import { uploadSourcemaps } from './upload-sourcemaps.mjs'
 
 const ROOT = resolve(import.meta.dirname, '..')
 const SCRIPT_PATH = resolve(import.meta.filename)
@@ -320,6 +321,8 @@ async function main(argv = process.argv.slice(2)) {
   })
   const metadata = await validateBuildMetadata({ root: ROOT, version, installerPath: asset })
   const webBundle = await buildWebBundle(version, { desktopOnly })
+  // 发布闸门：没有把该 buildId 的 SourceMap 归档送到 OmniDo 之前，不创建 release。
+  await uploadSourcemaps({ root: ROOT, buildId: metadata.buildId, includeMobile: Boolean(webBundle) })
   console.log(`本地发布预检通过：${version}，buildId=${metadata.buildId}`)
 
   const token = readGithubToken()

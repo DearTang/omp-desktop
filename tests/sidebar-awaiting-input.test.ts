@@ -39,7 +39,7 @@ function makeRequest(requestedAt: number | undefined): OmpUiRequest {
 function register(
   uiRequests: OmpUiRequest[],
   streaming = false,
-  opts: { messages?: unknown[]; exited?: boolean } = {},
+  opts: { messages?: unknown[]; exited?: boolean; retrying?: boolean; retryStartedAt?: number } = {},
 ): void {
   const session = {
     tabId: TAB,
@@ -50,6 +50,8 @@ function register(
       status: {
         streaming,
         awaitingResponse: false,
+        retrying: opts.retrying ?? false,
+        retryStartedAt: opts.retryStartedAt ?? 0,
         exitCode: opts.exited ? 1 : null,
         exited: opts.exited ?? false,
         queuedMessageCount: 0,
@@ -141,6 +143,32 @@ describe('isTaskAwaitingInput 认智能计划待确认', () => {
 
   it('普通回答（无计划标题）不标记', () => {
     register([], false, { messages: [userMessage, { ...planMessage('a1'), text: '做完了。' }] })
+    expect(isTaskAwaitingInput('task-1')).toBe(false)
+  })
+
+  it('计划以失败收尾（半截消息）→ 不标记', () => {
+    register([], false, {
+      messages: [userMessage, { ...planMessage('p1'), stopReason: 'error' }],
+    })
+    expect(isTaskAwaitingInput('task-1')).toBe(false)
+  })
+
+  it('失败后重试续写成功（新消息不含标题）→ 按轮末成功消息标记', () => {
+    register([], false, {
+      messages: [
+        userMessage,
+        { ...planMessage('m-fail'), stopReason: 'error' },
+        { ...planMessage('m-ok'), text: '续写正文', stopReason: 'stop' },
+      ],
+    })
+    expect(isTaskAwaitingInput('task-1')).toBe(true)
+    // 记账也挂在新锚点上，而不是失败半截消息
+    expect(markSessionPlansViewed('task-1')).toBe(true)
+    expect(isTaskAwaitingInput('task-1')).toBe(false)
+  })
+
+  it('自动重试退避/在途期间 → 不标记', () => {
+    register([], false, { messages: [userMessage, planMessage('p1')], retrying: true, retryStartedAt: Date.now() })
     expect(isTaskAwaitingInput('task-1')).toBe(false)
   })
 })

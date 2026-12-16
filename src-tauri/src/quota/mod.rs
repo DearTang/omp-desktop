@@ -1662,6 +1662,8 @@ pub async fn quota_sources_set(
         .map_err(|error| format!("写入配额配置任务异常：{error}"))?
 }
 
+use crate::command_error::CommandError;
+
 /// 设置页「试查询」：拿草稿直接查一次，不落盘。
 ///
 /// `include_trace` 为真时连原始响应与脚本日志一起返回（设置页要展示它们）；
@@ -1671,11 +1673,11 @@ pub async fn quota_query_test(
     app: tauri::AppHandle,
     source: QuotaSource,
     include_trace: Option<bool>,
-) -> Result<QuotaQueryTrace, String> {
+) -> Result<QuotaQueryTrace, CommandError> {
     if source.provider_id.trim().is_empty() {
-        return Err("缺少供应商".into());
+        return Err(CommandError::new("QUOTA_CONFIG_MISSING", "缺少供应商"));
     }
-    let mut trace = query_traced(&source, Some(&app)).await?;
+    let mut trace = query_traced(&source, Some(&app)).await.map_err(CommandError::quota)?;
     if include_trace != Some(true) {
         // 原始响应与请求头里有凭据与账号标识：不需要时一律不送出进程
         trace.response = Value::Null;
@@ -1843,12 +1845,12 @@ pub struct QuotaLoginProfile {
 /// 不依赖主窗口 webview：Rust 直接查询并走与前端广播同一条链
 /// （托盘 + `quota://updated`），面板 / 悬浮球 / 托盘即时更新。
 #[tauri::command]
-pub async fn quota_refresh_all(app: tauri::AppHandle) -> Result<(), String> {
+pub async fn quota_refresh_all(app: tauri::AppHandle) -> Result<(), CommandError> {
     let load_app = app.clone();
     let sources = tauri::async_runtime::spawn_blocking(move || load_sources(&load_app))
         .await
-        .map_err(|error| format!("读取配额配置任务异常：{error}"))?
-        .map_err(|error| format!("读取配额配置失败：{error}"))?;
+        .map_err(|error| CommandError::quota(format!("读取配额配置任务异常：{error}")))?
+        .map_err(|error| CommandError::quota(format!("读取配额配置失败：{error}")))?;
     let enabled: Vec<QuotaSource> = sources
         .into_iter()
         .filter(|source| source.enabled)

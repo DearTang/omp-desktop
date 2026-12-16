@@ -23,6 +23,7 @@ import {
 } from '@/components/MyUI'
 import type { MyCollapseItem, SelectOption } from '@/components/MyUI'
 import { listOmpConfigEntries, saveOmpConfigEntries } from '@/api/omp/commands'
+import { requestConfigRefresh } from '@/services/omp/config-refresh'
 import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
 import type { OmpConfigEntry, OmpConfigEntryPatch } from '@/api/omp/types'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
@@ -198,6 +199,7 @@ async function save(): Promise<void> {
     toast(t('omp.configEntriesSaved', { n: patches.length }), { type: 'success' })
     await load()
     emit('saved')
+    requestConfigRefresh()
   } catch (error) {
     errorText.value = error instanceof Error ? error.message : String(error)
     toast(t('omp.configSaveFailed', { error: errorText.value }), { type: 'error' })

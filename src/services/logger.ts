@@ -476,6 +476,22 @@ function resourceSchemeOf(url: string): string {
   return 'other'
 }
 
+/** 资源失败来源只落封闭枚举，不读取 URL 或文件路径。 */
+function resourceDetailOf(element: Element | null, tag: string, scheme: string): string {
+  if (tag.toLowerCase() !== 'img') return 'resource_ui'
+  if (element?.closest('.message-prose')) {
+    return scheme === 'http' || scheme === 'https' ? 'resource_markdown_remote' : 'resource_markdown_local'
+  }
+  if (
+    element?.closest(
+      '.user-images, .tool-images, .image-chip, .welcome-image-thumb, .image-viewer-overlay, .app-image-viewer, .file-view-image',
+    )
+  ) {
+    return 'resource_attachment'
+  }
+  return 'resource_ui'
+}
+
 /** 接管全局错误通道（幂等）；console.log/info 保持原生，避免接管正常输出。 */
 export function installLogger(): void {
   if (installed) return
@@ -511,10 +527,12 @@ export function installLogger(): void {
       const url = event.target instanceof Element
         ? (event.target.getAttribute('src') ?? event.target.getAttribute('href') ?? '')
         : ''
+      const resourceScheme = resourceSchemeOf(url)
       emit('error', 'resource', `资源加载失败：${resource}`, {
         resourceTag,
         resourceKind: resourceKindOf(resourceTag),
-        resourceScheme: resourceSchemeOf(url),
+        resourceScheme,
+        detail: resourceDetailOf(event.target instanceof Element ? event.target : null, resourceTag, resourceScheme),
       })
       return
     }

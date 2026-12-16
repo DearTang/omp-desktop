@@ -192,6 +192,8 @@ pub struct AgentStartOptions {
     pub remote_force: Option<bool>,
     /// 跨项目协作派生深度（普通桌面会话为 0；由 A 会话拉起的 B 会话为 1，不再挂载跨项目工具防循环）。
     pub cross_session_depth: u32,
+    /// 远程控制（手机/浏览器 relay）发起的会话不挂应用控制工具。
+    pub disable_app_control: bool,
     /// 仅用于低敏退出遥测，不进入日志或 RPC。
     pub telemetry_resumed: bool,
 }
@@ -916,6 +918,16 @@ pub(crate) fn start_agent_process(
                 args.push(crate::path_guard::extension_flag(&ext_path));
                 extra_env_owned.extend(env_pairs);
             }
+            if options.cross_session_depth == 0
+                && !options.disable_app_control
+                && !tab_id.starts_with("sched-")
+            {
+                if let Some((ext_path, env_pairs)) = crate::app_bridge::spawn_attachment(app, &tab_id)
+                {
+                    args.push(crate::path_guard::extension_flag(&ext_path));
+                    extra_env_owned.extend(env_pairs);
+                }
+            }
         }
     }
     // 本机路径护栏未挂载；远端沿用服务器自己的规则，静默降级会误导用户。
@@ -1162,6 +1174,7 @@ pub(crate) fn start_agent_process(
             // 先放锁再清理：remove 内部会取同一把按 tab 的锁，持锁重入 std Mutex
             // 是自死锁（还会连坐 START_LOCK，堵死之后所有会话启动）。
             drop(_overlay_guard);
+            crate::app_bridge::detach_tab(&tab_id);
             // 进程没起来，写下去的 overlay 就是垃圾：不清会在数据目录里越积越多
             if has_overlay {
                 crate::approval_overlay::remove(app, &tab_id);
@@ -1319,6 +1332,7 @@ pub(crate) fn start_agent_process(
                 crate::approval_overlay::remove(&watch_app, &watch_tab);
                 // 注入文件同上（omp 启动时已读完，此刻起再无读者）
                 crate::session_inject::remove(&watch_app, &watch_tab);
+                crate::app_bridge::detach_tab(&watch_tab);
             }
             if !watch_notified.swap(true, Ordering::SeqCst) {
                 if let Some(observer) = &watch_exit_observer {
@@ -1459,6 +1473,9 @@ pub(crate) fn stop_agent_process_graceful(registry: &AgentRegistry, tab_id: &str
 fn stop_agent_process_inner(registry: &AgentRegistry, tab_id: &str, graceful: bool) -> bool {
     let process = lock(&registry.0).remove(tab_id);
     let found = process.is_some();
+    if found {
+        crate::app_bridge::detach_tab(tab_id);
+    }
     if let Some(process) = process {
         process.notify_exit(None);
         if graceful && close_stdin(&process) {
@@ -1552,6 +1569,7 @@ pub async fn agent_start(
     remote_host_id: Option<String>,
     remote_workspace: Option<String>,
     remote_force: Option<bool>,
+    disable_app_control: Option<bool>,
 ) -> Result<(), String> {
     // 若启动期受管工作流插件仍在异步落位，最多短暂等待后再起 omp 会话。
     crate::managed_workflow_plugin::wait_startup_ready(std::time::Duration::from_secs(5)).await;
@@ -1608,6 +1626,7 @@ pub async fn agent_start(
                 remote_workspace,
                 remote_force,
                 cross_session_depth: 0,
+                disable_app_control: disable_app_control.unwrap_or(false),
             },
             observers,
         )

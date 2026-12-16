@@ -2,6 +2,10 @@ use tauri::{Emitter, Manager};
 
 mod account_tokens;
 mod agent;
+mod app_actions;
+mod app_bridge;
+mod app_domain;
+mod app_state;
 mod app_update;
 mod approval_overlay;
 mod apps;
@@ -14,6 +18,7 @@ mod builtin_skills;
 mod capabilities;
 mod cc_safety_net;
 mod clipboard_files;
+mod command_error;
 mod context_files;
 mod crash_marker;
 mod cross_session;
@@ -81,6 +86,7 @@ mod usage;
 mod visibility;
 mod wallpaper;
 mod window_guard;
+mod window_material;
 mod windows_terminal;
 mod workflow;
 mod zcode_proxy;
@@ -238,6 +244,9 @@ pub fn run() {
             path_guard::initialize(app.handle());
             // 跨项目会话协作桥接：落盘扩展并起 127.0.0.1 随机端口本地服务
             cross_session::initialize(app.handle().clone());
+            // 应用控制：状态文件写锁 + 本地动作桥与扩展落盘
+            app_state::initialize();
+            app_bridge::initialize(app.handle().clone());
             // 内置技能：缺失才写入用户技能目录，已存在不覆盖（用户可能改过）
             builtin_skills::initialize();
             // 动态工作流是桌面端功能的执行后端：后台异步注册随包版本，避免阻塞窗口拉起；
@@ -354,6 +363,17 @@ pub fn run() {
                 approval_overlay::set_session_mcp_allowed,
                 approval_overlay::set_session_agent_model_overrides,
                 cross_session::cross_session_sync_config,
+                app_state::app_state_status,
+                app_state::app_state_load,
+                app_state::app_state_save,
+                app_state::app_state_migrate_legacy,
+                app_state::app_state_release_lock,
+                app_actions::app_control_settings_get,
+                app_actions::app_control_settings_set,
+                app_actions::app_control_ui_resolve,
+                app_actions::app_control_ui_cancel,
+                app_actions::app_control_audit_tail,
+                app_actions::app_control_audit_clear,
                 session_plan::save_session_plan,
                 session_plan::load_session_plan,
                 session_plan::remove_session_plan,
@@ -402,6 +422,8 @@ pub fn run() {
                 apps::save_export_file,
                 // 本地图片设为背景：复制进应用自管目录，让 asset 协议 scope 覆盖它
                 wallpaper::import_wallpaper,
+                // 主窗口背景材质（不透明 / 透明 / Windows 亚克力）
+                window_material::set_window_material,
                 // 拖入的图片在 Tauri 下只有路径（HTML5 drop 被拦截），读成 base64 才能走多模态
                 image_files::read_image_file,
                 // 粘贴的文件只有剪贴板 CF_HDROP 里有路径（WebView2 的 File.path 恒为 null）
@@ -687,6 +709,7 @@ pub fn run() {
             // 被强杀 / 崩溃时这里根本不会执行 —— 标记残留，下次启动据此报异常退出。
             // 用引用匹配：RunEvent 只 derive 了 Debug，匹配会把它移走。
             if matches!(&event, tauri::RunEvent::Exit) {
+                app_state::release_writer();
                 manual_qa_runtime::remove(app);
                 telemetry::shutdown();
                 if let Ok(log_dir) = app.path().app_log_dir() {

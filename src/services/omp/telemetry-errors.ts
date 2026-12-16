@@ -2,6 +2,7 @@ import { telemetryHealthNote, telemetryRecordError } from '@/api/omp/commands'
 import { getTauriWindowLabel, isTauriRuntime } from '@/api/omp/bridge'
 import type {
   TelemetryErrorCode,
+  TelemetryErrorDetail,
   TelemetryErrorInput,
   TelemetryErrorReason,
   TelemetryErrorScope,
@@ -96,6 +97,35 @@ const RESOURCE_SCHEMES: Record<TelemetryResourceScheme, true> = {
   bundled: true, http: true, https: true, file: true, data: true, blob: true, tauri: true, other: true, unknown: true,
 }
 const ERROR_CODE_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,31}$/
+const DETAILS: Record<TelemetryErrorDetail, true> = {
+  quota_auth: true, quota_config: true, quota_network: true, quota_subscription: true, quota_response: true, quota_timeout: true,
+  git_invalid_path: true, git_not_repository: true, git_worktree_missing: true, git_timeout: true,
+  git_locked: true, git_hook_failed: true, git_command_failed: true,
+  file_probe_docs: true, file_missing_directory: true, file_missing_file: true, file_outside_root: true,
+  resource_markdown_local: true, resource_markdown_remote: true, resource_attachment: true,
+  resource_wallpaper: true, resource_ui: true, resource_other: true, other: true,
+}
+const DETAIL_BY_ERROR_CODE: Record<string, TelemetryErrorDetail> = {
+  QUOTA_AUTH_FAILED: 'quota_auth',
+  QUOTA_CONFIG_MISSING: 'quota_config',
+  QUOTA_NETWORK: 'quota_network',
+  QUOTA_SUBSCRIPTION_MISSING: 'quota_subscription',
+  QUOTA_RESPONSE_INVALID: 'quota_response',
+  QUOTA_TIMEOUT: 'quota_timeout',
+  QUOTA_RATE_LIMITED: 'quota_response',
+  QUOTA_FAILED: 'quota_response',
+  GIT_INVALID_PATH: 'git_invalid_path',
+  GIT_NOT_REPOSITORY: 'git_not_repository',
+  GIT_WORKTREE_MISSING: 'git_worktree_missing',
+  GIT_TIMEOUT: 'git_timeout',
+  GIT_LOCKED: 'git_locked',
+  GIT_HOOK_FAILED: 'git_hook_failed',
+  GIT_COMMAND_FAILED: 'git_command_failed',
+  FILE_MISSING_DIRECTORY: 'file_missing_directory',
+  FILE_MISSING_FILE: 'file_missing_file',
+  FILE_OUTSIDE_ROOT: 'file_outside_root',
+  FILE_OPERATION_FAILED: 'other',
+}
 
 const ERROR_NAME_REASONS: Record<string, TelemetryErrorReason> = {
   TypeError: 'type_error',
@@ -112,7 +142,7 @@ const MESSAGE_REASON_RULES: Array<[RegExp, TelemetryErrorReason]> = [
   [/\b(?:etimedout|timed?\s*out)\b|超时/i, 'timeout'],
   [/\b(?:tls|ssl|x509|certificate|handshake)\b|证书/i, 'tls'],
   [/\b(?:(?:http|status)\s*[:=]?\s*429|too many requests|rate\s*limit)\b|限流|过于频繁/i, 'rate_limited'],
-  [/\b(?:(?:http|status)\s*[:=]?\s*(?:401|403)|unauthorized|forbidden|invalid[_\s-]?token|site_key)\b|未登录|未授权|鉴权失败/i, 'auth'],
+  [/\b(?:(?:http|status)\s*[:=]?\s*(?:401|403)|unauthorized|forbidden|invalid[_\s-]?token|site_key)\b|未登录|未授权|鉴权失败|身份验证失败|认证失败/i, 'auth'],
   [/\b(?:eacces|eperm|permission denied|access is denied|os error 5)\b|拒绝访问|权限不足|权限拒绝|权限受限/i, 'permission'],
   [/\b(?:not configured|missing config)\b|未配置|缺少配置/i, 'missing_config'],
   [/\b(?:unexpected token|parse error|syntax error|invalid\s+(?:json|yaml|toml)|(?:json|yaml|toml)\s+(?:parse|syntax|decode|error))\b|解析失败|反序列化失败/i, 'parse'],
@@ -121,7 +151,7 @@ const MESSAGE_REASON_RULES: Array<[RegExp, TelemetryErrorReason]> = [
   [/\b(?:HTTP\s+5\d{2}|bad gateway|service unavailable|internal server error)\b/i, 'server_error'],
   [/\b(?:enospc|ebusy|disk full|i\/o error)\b|读写失败|写入失败|读取失败|磁盘/i, 'io'],
   [/\b(?:spawn|exit code|terminated)\b|子进程|进程异常|退出码/i, 'process'],
-  [/\b(?:invalid argument|invalid input)\b|参数非法|格式错误/i, 'invalid_input'],
+  [/\b(?:invalid argument|invalid input|invalid\s+path)\b|参数非法|格式错误/i, 'invalid_input'],
 ]
 
 const ACTION_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
@@ -223,6 +253,14 @@ function extractTelemetryErrorType(extra: unknown): TelemetryErrorType | undefin
 function extractTelemetryErrorCode(extra: unknown): string | undefined {
   if (!extra || typeof extra !== 'object') return undefined
   return sanitizeTelemetryErrorCode((extra as Record<string, unknown>).code)
+}
+
+function extractTelemetryDetail(extra: unknown, errorCode: string | undefined): TelemetryErrorDetail | undefined {
+  if (extra && typeof extra === 'object') {
+    const raw = (extra as Record<string, unknown>).detail
+    if (typeof raw === 'string' && Object.hasOwn(DETAILS, raw)) return raw as TelemetryErrorDetail
+  }
+  return errorCode ? DETAIL_BY_ERROR_CODE[errorCode] : undefined
 }
 
 function extractTelemetryOperation(extra: unknown): string | undefined {
@@ -343,6 +381,7 @@ export function createTelemetryErrorLimiter(
     const operation = extractTelemetryOperation(extra)
     const errorType = extractTelemetryErrorType(extra)
     const errorCode = extractTelemetryErrorCode(extra)
+    const detail = extractTelemetryDetail(extra, errorCode)
     const windowLabel = extractTelemetryWindowLabel(extra)
     const resourceKind = extractTelemetryResourceKind(extra)
     const resourceScheme = extractTelemetryResourceScheme(extra)
@@ -356,7 +395,8 @@ export function createTelemetryErrorLimiter(
     if (windowLabel !== undefined) input.windowLabel = windowLabel
     if (resourceKind !== undefined) input.resourceKind = resourceKind
     if (resourceScheme !== undefined) input.resourceScheme = resourceScheme
-    const key = `${input.code}:${input.scope}:${input.stage}:${input.action ?? ''}:${input.reason ?? ''}:${input.location ?? ''}:${input.httpStatus ?? ''}:${input.operation ?? ''}:${input.windowLabel ?? ''}:${input.resourceKind ?? ''}:${input.resourceScheme ?? ''}`
+    if (detail !== undefined) input.detail = detail
+    const key = `${input.code}:${input.scope}:${input.stage}:${input.action ?? ''}:${input.reason ?? ''}:${input.location ?? ''}:${input.httpStatus ?? ''}:${input.operation ?? ''}:${input.windowLabel ?? ''}:${input.resourceKind ?? ''}:${input.resourceScheme ?? ''}:${input.errorCode ?? ''}:${input.detail ?? ''}`
     const previous = lastSent.get(key)
     if (previous !== undefined && at >= previous && at - previous < COALESCE_WINDOW_MS) {
       noteDrop(at)

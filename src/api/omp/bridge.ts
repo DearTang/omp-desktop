@@ -4,7 +4,7 @@
  * - Tauri 桌面运行时：懒加载 @tauri-apps/api，每个通道一个原生监听器、多路分发；
  * - 浏览器开发预览（pnpm dev）：回落到 mock 调度器，界面可完整浏览。
  */
-import type { RawFrame } from './types'
+import type { RawFrame, TelemetryErrorDetail } from './types'
 import { webBridgeDispatch, webEventSource } from './web-bridge'
 import { logError, logWarn } from '@/services/logger'
 
@@ -63,7 +63,19 @@ export function isAuxWindow(): boolean {
 function toError(cause: unknown): Error {
   if (cause instanceof Error) return cause
   if (typeof cause === 'string') return new Error(cause)
+  if (cause && typeof cause === 'object') {
+    const record = cause as Record<string, unknown>
+    const message = typeof record.message === 'string' ? record.message : String(cause)
+    const error = new Error(message)
+    if (typeof record.code === 'string') (error as Error & { code?: string }).code = record.code
+    return error
+  }
   return new Error(cause == null ? '未知错误' : String(cause))
+}
+
+interface CommandTelemetryContext {
+  /** 调用点显式声明的受控细分上下文（如 manual-qa 探测 docs 目录）。 */
+  detail?: TelemetryErrorDetail
 }
 
 /**
@@ -72,7 +84,7 @@ function toError(cause: unknown): Error {
  * 2. 否则是 `pnpm dev` 浏览器预览 → mock 调度器（编译期常量把守，见 loadMock）。
  * 顺序不能反：Web 产物是生产构建，DEV 恒为 false，mock 那条路在它里面根本不存在。
  */
-export async function invokeCommand<T>(cmd: string, args?: EventPayload): Promise<T> {
+export async function invokeCommand<T>(cmd: string, args?: EventPayload, telemetry?: CommandTelemetryContext): Promise<T> {
   if (!isTauriRuntime()) {
     const bridged = webBridgeDispatch()?.(cmd, args ?? {})
     if (bridged !== undefined) return (await bridged) as T
@@ -103,6 +115,8 @@ export async function invokeCommand<T>(cmd: string, args?: EventPayload): Promis
         command: cmd,
         name: err.name,
         message: err.message,
+        code: (err as Error & { code?: string }).code,
+        detail: telemetry?.detail,
         stack: new Error().stack,
       })
     }
@@ -136,6 +150,8 @@ export const EXPECTED_FAILURE_COMMANDS: Record<string, true> = {
   git_worktree_list: true,
   // daemon 探针是可选增强：daemon 没运行或正忙时读不到，性能面板自行降级
   omp_daemon_units: true,
+  // 文件树探测不存在的子目录（如真机测试探测 docs）：缺失目录是项目状态，不是故障
+  list_project_dir: true,
 }
 
 /** 预期性失败的文案特征（Rust 侧同源文案，见 quota/mod.rs、minimax_reset.rs、zcode_reset.rs）。
@@ -170,6 +186,7 @@ export const SCOPED_EXPECTED_FAILURE_PATTERNS: Record<string, readonly RegExp[]>
   git_status: [GIT_MISSING_WORKSPACE],
   git_branches: [GIT_MISSING_WORKSPACE],
   git_worktree_list: [GIT_MISSING_WORKSPACE],
+  list_project_dir: [/目录不存在或不可访问/],
 }
 
 /** 预期性失败的限流窗：同一命令 + 同一文案在此窗口内只落一条 */

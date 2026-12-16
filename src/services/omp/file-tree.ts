@@ -9,6 +9,7 @@
  * 不弹错误打断浏览。
  */
 import { canInvokeCommands, invokeCommand } from '@/api/omp/bridge'
+import type { TelemetryErrorDetail } from '@/api/omp/types'
 
 /**
  * 侧栏项目组头「文件树」按钮 → 工作台展开副窗口「项目文件」tab 的事件名。
@@ -96,10 +97,14 @@ export interface ProjectFilePreview {
  * 与空数组语义不同：空数组是「这层真的没有条目」，节点应收起；
  * null 是「不知道」，节点保持展开态并显示为空，不假装成功。
  */
-export async function listProjectDir(cwd: string, dir: string): Promise<ProjectDirEntry[] | null> {
+export async function listProjectDir(
+  cwd: string,
+  dir: string,
+  detail?: TelemetryErrorDetail,
+): Promise<ProjectDirEntry[] | null> {
   if (!cwd) return null
   try {
-    return await invokeCommand<ProjectDirEntry[]>('list_project_dir', { cwd, dir })
+    return await invokeCommand<ProjectDirEntry[]>('list_project_dir', { cwd, dir }, detail ? { detail } : undefined)
   } catch {
     return null
   }

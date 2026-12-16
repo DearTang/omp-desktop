@@ -8,7 +8,7 @@
 - `app_start` / `app_exit`：启动与正常退出；`app_start` 附带低基数系统环境标签 `osVersion`（如 `win-10.0.26100`、`linux-ubuntu-24.04-wayland`）。
 - `app_crash`：上次异常退出次数或 Rust panic 事件，仅含次数、封闭原因（`panic` / `unclean_exit`）、可选脱敏静态坐标（`src/...:行号`）、16 位聚类指纹与 `osVersion`。Linux 下通过 `/proc/<pid>/stat` 与 `/proc/stat` 判定进程存活与开机时刻，消除正常关机误报。
 - `update_check` / `update_result`：更新检查与固定分类结果，不含下载地址或原始错误。
-- `app_error`：仅含白名单错误分类、阶段、可选静态动作名/操作名（如 Tauri 命令名、Vue 组件名、CSP 指令、资源标签或 `session_failed`）、封闭原因枚举（21 项，含 `resource_load`）、脱敏应用内静态相对坐标（`assets/...:行:列` / `src/...:行号`，资源文件名的构建 hash 段会被剥离以保持跨版本稳定；IPC 命令失败从调用栈提取业务帧，原始堆栈不上报）、低基数 `osVersion`、可选 HTTP 状态/可重试标记、受控定位维度 `component`、`operation`、`errorType`、`errorCode`、`windowLabel`、`resourceKind`、`resourceScheme`（枚举/短 ASCII 白名单）与聚合次数。事件为 `schemaVersion=2`，聚类指纹使用 `sha256("v2|app_error|component|operation|reason")[:16]`，不包含 `buildId`/`location`/时间，跨版本合并同一类异常；客户端内部按「指纹 + 窗口 + 资源类别/协议」拆分聚合行，各维度分别累计次数，合并时保留首条定位并补写缺失字段。
+- `app_error`：仅含白名单错误分类、阶段、可选静态动作名/操作名（如 Tauri 命令名、Vue 组件名、CSP 指令、资源标签或 `session_failed`）、封闭原因枚举（21 项，含 `resource_load`）、脱敏应用内静态相对坐标（`assets/...:行:列` / `src/...:行号`，资源文件名的构建 hash 段会被剥离以保持跨版本稳定；IPC 命令失败从调用栈提取业务帧，原始堆栈不上报）、低基数 `osVersion`、可选 HTTP 状态/可重试标记、受控定位维度 `component`、`operation`、`errorType`、`errorCode`、`windowLabel`、`resourceKind`、`resourceScheme`（枚举/短 ASCII 白名单）与聚合次数；可选受控细分上下文 `detail`（封闭枚举，如 `quota_auth`、`git_invalid_path`、`resource_markdown_local`，不接受自由文本）。核心命令失败由 Rust 返回 `{ code, message }` 结构化错误，`message` 保持原 UI 文案，`code` 进入遥测 `errorCode`。事件为 `schemaVersion=2`，聚类指纹使用 `sha256("v2|app_error|component|operation|reason")[:16]`，不包含 `buildId`/`location`/时间，跨版本合并同一类异常；客户端内部按「指纹 + 窗口 + 资源类别/协议」拆分聚合行，各维度分别累计次数，合并时保留首条定位并补写缺失字段。
 - `omp_session_exit`（v2）：除 `exitCode`（0..255 或 null）外，新增 `exitStatus`（`normal`/`nonzero`/`out_of_range`/`unknown`）与 `exitCodeHex`（原始退出码小写十六进制，≤8 位），越界退出码仍可定位。`startupPhase=ready` 后的非零退出判 `unclean_exit`（启动阶段仍 `startup_failed`，明确错误文案优先）；`ompVersion` 从探测输出中提取点分版本，退出路径复用 60 秒缓存。
 - 辅助窗口（悬浮球/悬浮面板/桌宠/桌面活动窗）允许调用 `telemetry_record_error` 与 `telemetry_health_note`，其错误同样进入封闭白名单；前端限流/丢弃计数经 `telemetry_health` 小时窗口上报，不再静默丢失；健康桶在每小时、启动首次 flush 前与退出 flush 前结算。
 - 服务端接收端要求 v2 封闭白名单先于客户端上线：新增字段由服务端 `app_error`/`omp_session_exit` 校验白名单与客户端契约同步维护，禁止 `message`、`stack`、URL、路径与原始错误串进入遥测。
@@ -86,7 +86,8 @@ OMP_TELEMETRY_ALLOW_TEST=1
 聚类可读性。
 
 - OmniDo `analytics` 服务端提供「异常诊断」面板与对应查询接口：`/actions/errors`（按平台、架构、版本、发布渠道、事件类型与错误码交叉筛选的指纹聚类排行）、`/actions/error-detail`（单指纹按平台/版本/`buildId`/`osVersion` 下钻及脱敏样本）、`/actions/session-timeline`（单会话事件序列回溯）、`/actions/version-health`（跨版本崩溃率与错误率回归对比）、`/actions/error-digest`（供平台定时任务与脚本消费的结构化异常摘要）。
-- 前端正式构建（`pnpm build:web`）会以 `sourcemap: 'hidden'` 生成映射文件，并在构建结束前自动移出 `dist/` 与 `dist-mobile/` 私有归档至仓库根 `.sourcemaps/<buildId>/{desktop,mobile}/`（已被 `.gitignore` 忽略，绝不进入安装包或公网产物）。
+- 前端正式构建（`pnpm build:web`）与测试包构建（`node scripts/build-web.mjs --mode test`）都会以 `sourcemap: 'hidden'` 生成映射文件，并在构建结束前自动移出 `dist/` 与 `dist-mobile/` 私有归档至仓库根 `.sourcemaps/<buildId>/{desktop,mobile}/`（已被 `.gitignore` 忽略，绝不进入安装包或公网产物）。
+- 发布与测试包流程会把该归档上传到 OmniDo analytics 的私有归档（`POST /collect/sourcemaps`，请求体携带插件自动生成并加密保存的 `sourcemap_token`；在插件「应用管理 → SourceMap 上传令牌」查看或一键重新生成，无需手填）；正式发布在上传 Gitee/GitHub Release 前执行该步骤，上传失败直接阻断发布。服务端在 `/actions/error-detail` 查询时按样本 `buildId + location` 反解并返回 `resolvedLocation`（无 map 时 `null`）；查询仍要求操作员登录，归档内容不挂公网静态目录。
 - 定位线上前端报错坐标时，使用本地脚本反解原始源码行：
 
 ```bash

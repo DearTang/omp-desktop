@@ -73,7 +73,7 @@ pub fn validate(event: &str, properties: &Value) -> Result<Value, String> {
         return Err("fingerprint 不匹配".into());
     }
     let allowed: &[&str] = match event {
-        EVENT_APP_ERROR => &["component", "operation", "reason", "fingerprint", "enqueuedAt", "count", "osVersion", "location", "code", "scope", "stage", "action", "httpStatus", "retryable", "errorType", "errorCode", "windowLabel", "resourceKind", "resourceScheme"],
+        EVENT_APP_ERROR => &["component", "operation", "reason", "fingerprint", "enqueuedAt", "count", "osVersion", "location", "code", "scope", "stage", "action", "httpStatus", "retryable", "errorType", "errorCode", "windowLabel", "resourceKind", "resourceScheme", "detail"],
         EVENT_SESSION_EXIT => &["component", "operation", "reason", "fingerprint", "enqueuedAt", "count", "osVersion", "location", "exitCode", "exitSource", "durationBucket", "startupPhase", "ompVersion", "resumed", "exitCodeHex", "exitStatus"],
         EVENT_RPC_TRANSPORT => &["component", "operation", "reason", "fingerprint", "enqueuedAt", "count", "osVersion", "location", "kind", "frameBucket", "depthBucket", "backpressured", "chunks", "dropped", "bytesBucket"],
         EVENT_UPDATE_RESULT => &["component", "operation", "reason", "fingerprint", "enqueuedAt", "count", "osVersion", "location", "stage", "result", "currentVersion", "retryable", "httpStatus"],
@@ -98,6 +98,7 @@ pub fn validate(event: &str, properties: &Value) -> Result<Value, String> {
                 && properties.get("windowLabel").is_none_or(|value| value.as_str().is_some_and(|value| crate::telemetry::APP_ERROR_WINDOW_LABELS.contains(&value)))
                 && properties.get("resourceKind").is_none_or(|value| value.as_str().is_some_and(|value| crate::telemetry::APP_ERROR_RESOURCE_KINDS.contains(&value)))
                 && properties.get("resourceScheme").is_none_or(|value| value.as_str().is_some_and(|value| crate::telemetry::APP_ERROR_RESOURCE_SCHEMES.contains(&value)))
+                && properties.get("detail").is_none_or(|value| value.as_str().is_some_and(|value| crate::telemetry::APP_ERROR_DETAILS.contains(&value)))
                 && number("count").is_some_and(|value| (1..=1000).contains(&value))
                 && number("httpStatus").is_none_or(|value| (100..=599).contains(&value))
                 && properties.get("retryable").is_none_or(Value::is_boolean)
@@ -354,7 +355,7 @@ mod tests {
     fn delayed_health_metrics_are_bucketed_without_queue_contents() {
         let now = crate::telemetry::now_millis_public();
         let mut sent = Vec::new();
-        for (index, delay_ms) in [59_999i64, 60_000, 120_000, 3_600_000].into_iter().enumerate() {
+        for (index, delay_ms) in [119_999i64, 120_000, 3_600_000].into_iter().enumerate() {
             let mut event = json!({
                 "eventId": format!("{:032x}", index + 1), "schemaVersion": 2,
                 "name": "app_start", "properties": { "feature": "start" },
@@ -362,8 +363,15 @@ mod tests {
             event["properties"]["enqueuedAt"] = json!(now - delay_ms);
             sent.push(event);
         }
+        // 健康事件自身不参与延迟统计，否则「延迟」指标会被自己再次触发形成自循环
+        let health_id = format!("{:032x}", sent.len() + 1);
+        sent.push(json!({
+            "eventId": health_id, "schemaVersion": 2,
+            "name": "telemetry_health",
+            "properties": { "enqueuedAt": now - 3_600_000 },
+        }));
         let health = crate::telemetry::test_delayed_health_counts(&sent, now);
-        assert_eq!(health, vec![("1_10m", 2), ("gt_10m", 1)]);
+        assert_eq!(health, vec![("1_10m", 1), ("gt_10m", 1)]);
     }
 
     #[test]

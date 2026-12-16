@@ -3149,8 +3149,8 @@ const SKILL_BACKUP_KEEP: usize = 10;
 const SKILL_ATTACHMENT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 /// 正文预览上限：再大请用文件管理器打开
 const CAPABILITY_READ_LIMIT_BYTES: u64 = 256 * 1024;
-const CAPABILITY_READ_EXTENSIONS: [&str; 10] = [
-    "md", "txt", "json", "yaml", "yml", "sh", "ps1", "mjs", "js", "py",
+const CAPABILITY_READ_EXTENSIONS: [&str; 11] = [
+    "md", "txt", "json", "yaml", "yml", "sh", "ps1", "mjs", "js", "py", "ts",
 ];
 
 #[derive(Serialize)]
@@ -3470,13 +3470,13 @@ pub async fn read_capability_file(path: String, cwd: Option<String>) -> Result<S
                 allowed.push(canonical);
             }
         }
-        for (root, _) in resource_config_dirs(cwd.as_deref()) {
-            if let Ok(canonical) = fs::canonicalize(root.join("commands")) {
+        for root in resource_allowed_roots(cwd.as_deref()) {
+            if let Ok(canonical) = fs::canonicalize(&root) {
                 allowed.push(canonical);
             }
         }
         if !allowed.iter().any(|root| target.starts_with(root)) {
-            return Err("只允许读取技能或命令目录内的文件".to_string());
+            return Err("只允许读取技能、命令、钩子或工具目录内的文件".to_string());
         }
         let extension = target
             .extension()

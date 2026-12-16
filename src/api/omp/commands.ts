@@ -7,6 +7,7 @@ import { promptDialog } from '@/components/MyUI'
 import { resolveWorkspacePath } from '@/services/omp/workspace-aliases'
 import type { OmpInstallChannel } from '@/config/ompInstall'
 import type { OmpOpenTarget } from '@/config/ompOpen'
+import type { WindowMaterial } from '@/utils/appearance'
 import type { ZcodeProxyInfo } from '@/config/ompProviders'
 import type { ProjectStackSnapshot, SkillCatalogUserPatch } from '@/config/skillCatalog'
 import type {
@@ -178,6 +179,8 @@ export interface AgentStartOptions {
   remoteWorkspace?: string
   /** 已确认接管残留工作区锁 */
   remoteForce?: boolean
+  /** 远程控制（relay）发起的会话不挂应用控制工具 */
+  disableAppControl?: boolean
 }
 
 export interface SavedTranscriptOutput {
@@ -635,6 +638,14 @@ export function readImageFile(path: string): Promise<{ data: string; mimeType: s
  */
 export function importWallpaper(path: string): Promise<string> {
   return invokeCommand<string>('import_wallpaper', { path })
+}
+
+/**
+ * 切换主窗口背景材质（不透明 / 纯透明 / Windows 亚克力）。
+ * 仅桌面主窗口有效：辅助小窗调用会被 Rust 侧拒绝，远程端该命令为 deny。
+ */
+export function setWindowMaterial(mode: WindowMaterial, dark: boolean): Promise<void> {
+  return invokeCommand('set_window_material', { mode, dark })
 }
 
 /**

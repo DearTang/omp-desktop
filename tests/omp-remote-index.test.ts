@@ -161,6 +161,7 @@ describe('侧栏账本快照', () => {
     archivedProjectPaths: ['F:/work/old'],
     sessionNames: { 'sess-1': 'MySQL 连接频繁失效' },
     handledFailures: { 'sess-3': 1_700_000_000_000 },
+    worktreeOwners: { 'C:/Users/x/.omp/wt/main-abc': 'F:/work/omp' },
   }
 
   it('整份透传：远程端侧栏的排序/归档/置顶/改名全靠它', () => {
@@ -180,5 +181,6 @@ describe('侧栏账本快照', () => {
     expect(snapshot.projectOrder).toEqual([])
     expect(snapshot.sessionNames).toEqual({})
     expect(snapshot.handledFailures).toEqual({})
+    expect(snapshot.worktreeOwners).toEqual({})
   })
 })

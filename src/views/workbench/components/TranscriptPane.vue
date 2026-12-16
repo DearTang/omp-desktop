@@ -28,7 +28,7 @@ import { useNow } from '@/composables/useNow'
 import { useMcpDefaultSet } from '@/composables/useMcpDefaultSet'
 import { useSticky } from '@/composables/useSticky'
 import { useViewActive } from '@/composables/useViewActive'
-import { averageTokensPerSecond, computeTurnSummaries, findPendingPlanId, formatDurationLong, sumTurnDuration, type TurnSummary } from '@/services/omp/turn-stats'
+import { averageTokensPerSecond, computePlanCards, computeTurnSummaries, formatDurationLong, sumTurnDuration, type TurnSummary } from '@/services/omp/turn-stats'
 import { sessionUsage, type SessionUsage } from '@/api/omp/commands'
 import { logInfo, logWarn } from '@/services/logger'
 import { updateViewDiagnostics } from '@/services/omp/view-diagnostics'
@@ -154,9 +154,6 @@ const LIVE_TURN_HOLD_MS = 5_000
 
 /* ---------- 智能计划：待确认判定（纯函数在 turn-stats，与侧栏「待确认」标记共用） ---------- */
 
-/** 待确认的计划消息 id：最后一条计划消息之后还没有新的用户消息（未确认 / 未调整） */
-const pendingPlanId = computed(() => props.remoteSession ? null : findPendingPlanId(messages.value))
-
 /** 提问已发出、omp 尚无任何回应：消息流末尾展示「思考中」占位（见 pending-row） */
 const awaitingResponse = computed(() => (status.value.awaitingResponse === true || status.value.recoveryPhase === 'recovering') && !status.value.exited)
 
@@ -184,6 +181,25 @@ const retryActive = computed(() => {
   // 那段空窗正是用户以为卡死的地方，而 streaming 是否已翻转不足以判定。
   return s.retryProduced !== true
 })
+
+/** 会话仍在生成（流式 / 等首个回应 / 重试退避或在途）：计划判定此时不认最后一轮 */
+const planLive = computed(() =>
+  status.value.streaming === true ||
+  awaitingResponse.value ||
+  retryActive.value ||
+  status.value.retrying === true,
+)
+
+/** 计划卡片挂点（按轮计算，轮末成功消息挂卡片；重试续写不再挂回半截消息） */
+const planCards = computed(() => computePlanCards(messages.value, { live: planLive.value }))
+
+/** 是计划卡片挂点的消息 id 集合 */
+const planCardIds = computed(() => new Set(planCards.value.map((card) => card.id)))
+
+/** 待确认的计划消息 id：最后一轮完整收尾且未被新用户消息打断 */
+const pendingPlanId = computed(() =>
+  props.remoteSession ? null : (planCards.value.find((card) => card.pending)?.id ?? null),
+)
 
 /** 退避结束、重试请求已发出但尚无可见产出：这段时间由「已等待 N 秒」接管 */
 const retryInFlight = computed(() => retryActive.value && status.value.retryDeadline === 0)
@@ -1852,6 +1868,7 @@ watch(
         :summary="row.summary"
         :busy="status.streaming === true || awaitingResponse"
         :pending-plan-id="pendingPlanId"
+        :plan-card="planCardIds.has(row.message.id)"
         :register-question="setQuestionRef"
         :force-expanded="forceExpanded"
         :collapsed-by-default="row.collapsedByDefault"

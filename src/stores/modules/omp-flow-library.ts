@@ -10,6 +10,7 @@
  */
 import { defineStore } from 'pinia'
 import piniaPersistConfig from '@/stores/helper/persist'
+import { isTauriRuntime } from '@/api/omp/bridge'
 import { listCapabilities, listSavedWorkflows } from '@/api/omp/commands'
 import type { WorkflowDefinition } from '@/api/omp/types'
 import { useOmpSchedulesStore } from './omp-schedules'
@@ -273,8 +274,11 @@ export const useOmpFlowLibraryStore = defineStore('ompdesktop-flow-library', {
     },
   },
 
-  persist: {
-    ...piniaPersistConfig('ompdesktop-flow-library'),
-    pick: ['entries', 'dismissed', 'pendingDrafts'],
-  },
+  // 桌面端真相在 Rust 状态文件（app-state.ts 同步）；浏览器预览/测试仍用 localStorage
+  persist: isTauriRuntime()
+    ? false
+    : {
+        ...piniaPersistConfig('ompdesktop-flow-library'),
+        pick: ['entries', 'dismissed', 'pendingDrafts'],
+      },
 })

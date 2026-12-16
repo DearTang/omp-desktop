@@ -55,19 +55,95 @@ export function isPlanMessage(message: { role: string; text: string }): boolean 
   return message.role === 'assistant' && PLAN_HEADINGS.some((heading) => message.text.includes(heading))
 }
 
+/** 计划判定只需要消息的这几个字段（ChatMessage 与测试夹具都能传入） */
+export interface PlanMessageLike {
+  id: string
+  role: string
+  text: string
+  streaming?: boolean
+  interrupted?: boolean
+  stopReason?: string
+  tools?: readonly { status?: string }[]
+}
+
+/** 计划卡片挂点：轮末最后一条成功助手消息 */
+export interface PlanCardAnchor {
+  /** 该轮最后一条助手消息 id（卡片/批注挂在这里） */
+  id: string
+  /** 是否仍在等用户确认（只有最后一轮、且会话不在生成中） */
+  pending: boolean
+}
+
 /**
- * 待确认的计划消息 id：最后一条计划消息之后还没有新的用户消息（未确认 / 未调整）。
+ * 助手消息是否以「未完整收尾」结束：流式中、失败、中断、截断、或停在工具调用上。
+ *
+ * 重试续写时一轮里会同时有失败半截消息和成功续写消息，所以不能看轮内任意一条，
+ * 只看轮末最后一条——它成功收尾，整轮才算输出完整。
+ */
+function isIncompleteAssistant(message: PlanMessageLike): boolean {
+  if (message.streaming === true || message.interrupted === true) return true
+  const stop = (message.stopReason ?? '').toLowerCase()
+  if (/error|fail/.test(stop) || stop === 'aborted') return true
+  if (stop === 'tooluse' || stop === 'tool_use') return true
+  if (stop === 'length' || stop === 'maxtokens' || stop === 'max_tokens') return true
+  return (message.tools ?? []).some((tool) => tool.status === 'running')
+}
+
+/**
+ * 每一轮（自 user 消息起）完整产出计划的卡片挂点。
+ *
+ * 计划正文可能跨多条助手消息：流中断重试时旧失败消息带标题、续写的新消息不再
+ * 重复标题。因此按轮合并助手文本判定标题，卡片挂到轮末最后一条成功消息——
+ * 挂在含标题的半截消息上会把按钮插进正文中间（用户截图故障）。
+ * 轮末未完整收尾（流式 / 失败 / 中断 / 工具未收尾 / 截断）的轮不产生挂点。
+ *
+ * `live` 表示会话当前仍在生成（streaming / 等回应 / 重试中）：最后一轮此时尚未
+ * 定稿，先不给挂点，避免标题刚出现就展示待确认卡片；历史轮不受影响。
+ */
+export function computePlanCards(
+  messages: readonly PlanMessageLike[],
+  options: { live?: boolean } = {},
+): PlanCardAnchor[] {
+  // 每个 user 开启新的一轮（末尾只有 user 时也保留空轮，用来把前一轮降为已确认）
+  const turns: PlanMessageLike[][] = []
+  let current: PlanMessageLike[] = []
+  for (const message of messages) {
+    if (message.role === 'user') {
+      turns.push(current)
+      current = []
+      continue
+    }
+    if (message.role === 'assistant') current.push(message)
+  }
+  turns.push(current)
+
+  const anchors: PlanCardAnchor[] = []
+  turns.forEach((assistants, index) => {
+    const last = assistants[assistants.length - 1]
+    if (!last || isIncompleteAssistant(last)) return
+    if (!assistants.some((message) => isPlanMessage(message))) return
+    const isLastTurn = index === turns.length - 1
+    if (isLastTurn && options.live === true) return
+    anchors.push({ id: last.id, pending: isLastTurn })
+  })
+  return anchors
+}
+
+/**
+ * 待确认的计划消息 id：最后一条计划之后还没有新的用户消息（未确认 / 未调整），
+ * 且该轮已完整成功收尾。
  *
  * 消息流的计划卡片与侧栏「待确认」标记共用这一个判定，两处不能再各写一份——
  * 现场故障正是两侧判定不一致：会话停在等用户点「按计划执行」，侧栏却毫无提示。
- * 判据读的是消息内容而非状态位，所以不需要存活上界：用户确认/调整后追加 user
- * 消息，它自然转假。
+ * 判据读的是消息内容与消息终态；用户确认/调整后追加 user 消息，它自然转假。
  */
-export function findPendingPlanId(messages: readonly { id: string; role: string; text: string }[]): string | null {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i]
-    if (message.role === 'user') return null
-    if (isPlanMessage(message)) return message.id
+export function findPendingPlanId(
+  messages: readonly PlanMessageLike[],
+  options: { live?: boolean } = {},
+): string | null {
+  const anchors = computePlanCards(messages, options)
+  for (let i = anchors.length - 1; i >= 0; i -= 1) {
+    if (anchors[i].pending) return anchors[i].id
   }
   return null
 }

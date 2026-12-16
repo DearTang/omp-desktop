@@ -26,6 +26,7 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { handledFailuresOf } from './session-run-log'
 import { desktopBaselineAt, ensureDesktopBaseline } from './desktop-sessions'
 import { logWarn } from '@/services/logger'
+import { worktreeOwnerEntries } from './worktree-owners'
 
 const POLL_INTERVAL = 2000
 /**
@@ -178,6 +179,7 @@ export function buildSidebarSnapshot(source: {
   archivedProjectPaths: string[]
   sessionNames: Record<string, string>
   handledFailures: Record<string, number>
+  worktreeOwners?: Record<string, string>
 }): SidebarSnapshot {
   return {
     activeWorkspace: source.activeWorkspace ?? '',
@@ -187,6 +189,7 @@ export function buildSidebarSnapshot(source: {
     archivedProjectPaths: source.archivedProjectPaths ?? [],
     sessionNames: source.sessionNames ?? {},
     handledFailures: source.handledFailures ?? {},
+    worktreeOwners: source.worktreeOwners ?? {},
   }
 }
 
@@ -205,7 +208,8 @@ function sameSidebar(a: SidebarSnapshot, b: SidebarSnapshot): boolean {
     vec(a.archivedSessionIds, b.archivedSessionIds) &&
     vec(a.archivedProjectPaths, b.archivedProjectPaths) &&
     map(a.sessionNames, b.sessionNames) &&
-    map(a.handledFailures, b.handledFailures)
+    map(a.handledFailures, b.handledFailures) &&
+    map(a.worktreeOwners ?? {}, b.worktreeOwners ?? {})
   )
 }
 
@@ -295,6 +299,7 @@ function sidebarSnapshot(): SidebarSnapshot | undefined {
         .map((meta) => meta.path),
       sessionNames: projects.sessionNames ?? {},
       handledFailures: handledFailuresOf(),
+      worktreeOwners: worktreeOwnerEntries(),
     })
   } catch {
     // 预览模式 / pinia 未安装：没有账本可推，远程端退回本地默认

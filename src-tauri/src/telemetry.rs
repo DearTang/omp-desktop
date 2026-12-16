@@ -155,6 +155,8 @@ pub struct TelemetryErrorInput {
     resource_kind: Option<String>,
     #[serde(default)]
     resource_scheme: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 pub(crate) const APP_ERROR_REASONS: [&str; 21] = [
@@ -229,6 +231,33 @@ pub(crate) const APP_ERROR_RESOURCE_KINDS: [&str; 8] = [
 pub(crate) const APP_ERROR_RESOURCE_SCHEMES: [&str; 9] = [
     "bundled", "http", "https", "file", "data", "blob", "tauri", "other", "unknown",
 ];
+/// app_error 受控细分上下文：只允许封闭枚举，绝不接受自由文本。
+pub(crate) const APP_ERROR_DETAILS: [&str; 24] = [
+    "quota_auth",
+    "quota_config",
+    "quota_network",
+    "quota_subscription",
+    "quota_response",
+    "quota_timeout",
+    "git_invalid_path",
+    "git_not_repository",
+    "git_worktree_missing",
+    "git_timeout",
+    "git_locked",
+    "git_hook_failed",
+    "git_command_failed",
+    "file_probe_docs",
+    "file_missing_directory",
+    "file_missing_file",
+    "file_outside_root",
+    "resource_markdown_local",
+    "resource_markdown_remote",
+    "resource_attachment",
+    "resource_wallpaper",
+    "resource_ui",
+    "resource_other",
+    "other",
+];
 
 pub(crate) fn sanitize_action(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
@@ -258,6 +287,12 @@ pub(crate) fn sanitize_reason(raw: Option<&str>) -> Option<String> {
     } else {
         None
     }
+}
+
+/// 受控细分上下文：只允许登记表内的枚举值。
+pub(crate) fn sanitize_detail(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    APP_ERROR_DETAILS.contains(&s).then(|| s.to_string())
 }
 
 /// 短 ASCII 错误码：字母开头，[A-Za-z0-9_.-]，1..=32 字节。
@@ -819,6 +854,7 @@ impl State {
             .map(str::trim)
             .filter(|value| APP_ERROR_RESOURCE_SCHEMES.contains(value))
             .map(str::to_string);
+        let detail = sanitize_detail(input.detail.as_deref());
         // v2 稳定指纹：不含 location/action/buildId，跨版本合并同一 component+operation+reason 的异常。
         let fingerprint = crate::telemetry_v2::fingerprint(
             crate::telemetry_v2::EVENT_APP_ERROR,
@@ -833,6 +869,8 @@ impl State {
             window_label.as_deref(),
             resource_kind.as_deref(),
             resource_scheme.as_deref(),
+            error_code.as_deref(),
+            detail.as_deref(),
         );
         if self.error_windows.len() >= MAX_ERROR_KEYS && !self.error_windows.contains_key(&key) {
             self.health_drop("quota_exhausted");
@@ -906,10 +944,13 @@ impl State {
         if let Some(value) = resource_scheme {
             properties["resourceScheme"] = json!(value);
         }
+        if let Some(value) = detail {
+            properties["detail"] = json!(value);
+        }
         attach_os_version(&mut properties);
         if let Some(previous) = &previous_properties {
             // 同 key 合并保留首条定位与可选字段，仅补写缺失项（首条无 location 时采用新坐标）。
-            for field in ["action", "location", "httpStatus", "retryable", "errorType", "errorCode"] {
+            for field in ["action", "location", "httpStatus", "retryable", "errorType", "errorCode", "detail"] {
                 if let Some(value) = previous.get(field).filter(|value| !value.is_null()) {
                     properties[field] = value.clone();
                 }
@@ -1404,12 +1445,16 @@ fn error_key_from_parts(
     window_label: Option<&str>,
     resource_kind: Option<&str>,
     resource_scheme: Option<&str>,
+    error_code: Option<&str>,
+    detail: Option<&str>,
 ) -> String {
     format!(
-        "{fingerprint}|{}|{}|{}",
+        "{fingerprint}|{}|{}|{}|{}|{}",
         window_label.unwrap_or(""),
         resource_kind.unwrap_or(""),
-        resource_scheme.unwrap_or("")
+        resource_scheme.unwrap_or(""),
+        error_code.unwrap_or(""),
+        detail.unwrap_or("")
     )
 }
 
@@ -1423,6 +1468,8 @@ fn error_key(event: &Value) -> String {
             event["properties"]["windowLabel"].as_str(),
             event["properties"]["resourceKind"].as_str(),
             event["properties"]["resourceScheme"].as_str(),
+            event["properties"]["errorCode"].as_str(),
+            event["properties"]["detail"].as_str(),
         );
     }
     let status = event["properties"]["httpStatus"]
@@ -1761,7 +1808,8 @@ pub(crate) fn record_internal_error(
         retryable,
         operation: None,
         error_type: None,
-        error_code: None,
+                error_code: None,
+                detail: None,
         window_label: None,
         resource_kind: None,
         resource_scheme: None,
@@ -1876,7 +1924,8 @@ fn classify_flush_failure(result: &Result<(), String>) -> Option<TelemetryErrorI
         retryable: Some(retryable),
         operation: None,
         error_type: None,
-        error_code: None,
+                error_code: None,
+                detail: None,
         window_label: None,
         resource_kind: None,
         resource_scheme: None,
@@ -1906,20 +1955,33 @@ pub fn update_result(result: &str, reason: &str) {
     record("update_result", update_payload(result, reason));
 }
 
+/// 周期 flush 每 60s 一次：普通事件最多等一个周期，超过两个周期才算真正延迟。
+/// 阈值不能等于 flush 周期，否则每次正常排队都会被记成 send_delayed。
+const DELAYED_SEND_THRESHOLD_MS: i64 = 120_000;
+
 /// v2 发送延迟按分桶汇总；v1 没有入队时间，不参与统计。
+/// 健康事件自身不计数：延迟指标若把自己算进来，会每轮生成新指标形成自循环。
 fn delayed_health_counts(events: &[Value], now: i64) -> Vec<(&'static str, u64)> {
-    let delayed = events.iter().filter(|event| event["schemaVersion"] == 2).filter_map(|event| {
-        let properties = &event["properties"];
-        let enqueued = properties["enqueuedAt"].as_i64()?;
-        (now - enqueued >= 60_000).then_some(crate::telemetry_v2::delay_bucket(now - enqueued))
-    }).fold(std::collections::BTreeMap::<&str, u64>::new(), |mut counts, bucket| {
-        *counts.entry(bucket).or_default() += 1;
-        counts
-    });
+    let delayed = events.iter()
+        .filter(|event| {
+            event["schemaVersion"] == 2
+                && event["name"] != crate::telemetry_v2::EVENT_TELEMETRY_HEALTH
+        })
+        .filter_map(|event| {
+            let properties = &event["properties"];
+            let enqueued = properties["enqueuedAt"].as_i64()?;
+            let age = now.saturating_sub(enqueued);
+            (age >= DELAYED_SEND_THRESHOLD_MS).then_some(crate::telemetry_v2::delay_bucket(age))
+        })
+        .fold(std::collections::BTreeMap::<&str, u64>::new(), |mut counts, bucket| {
+            *counts.entry(bucket).or_default() += 1;
+            counts
+        });
     delayed.into_iter().collect()
 }
 
 fn enqueue_delayed_health(state: &mut State, events: &[Value], now: i64) {
+    let mut enqueued = false;
     for (bucket, count) in delayed_health_counts(events, now) {
         let metric = "send_delayed";
         let mut properties = json!({
@@ -1933,7 +1995,11 @@ fn enqueue_delayed_health(state: &mut State, events: &[Value], now: i64) {
             let mut event = state.event(crate::telemetry_v2::EVENT_TELEMETRY_HEALTH, properties);
             event["schemaVersion"] = json!(2);
             state.enqueue_urgent(event);
+            enqueued = true;
         }
+    }
+    if enqueued {
+        schedule_urgent_flush();
     }
 }
 
@@ -2061,6 +2127,7 @@ mod tests {
             operation: None,
             error_type: None,
             error_code: None,
+            detail: None,
             window_label: None,
             resource_kind: None,
             resource_scheme: None,
@@ -2239,6 +2306,7 @@ mod tests {
                 operation: None,
                 error_type: None,
                 error_code: None,
+            detail: None,
                 window_label: None,
                 resource_kind: None,
                 resource_scheme: None,
@@ -2253,6 +2321,104 @@ mod tests {
         assert_ne!(
             state.queue[0]["properties"]["fingerprint"],
             state.queue[1]["properties"]["fingerprint"]
+        );
+    }
+
+    #[test]
+    fn detail_and_error_code_split_rows_without_changing_fingerprint() {
+        let mut state = State::new(random_id());
+        state.notice_shown = true;
+        state.error_day = today();
+        state.record_error_at(
+            TelemetryErrorInput {
+                code: ErrorCode::Ipc,
+                scope: ErrorScope::Ipc,
+                stage: ErrorStage::Ipc,
+                action: Some("quota_query_test".into()),
+                reason: Some("auth".into()),
+                location: None,
+                http_status: None,
+                retryable: None,
+                operation: Some("quota_query_test".into()),
+                error_type: Some("Error".into()),
+                error_code: Some("QUOTA_AUTH_FAILED".into()),
+                detail: Some("quota_auth".into()),
+                window_label: None,
+                resource_kind: None,
+                resource_scheme: None,
+            },
+            1_000,
+        );
+        state.record_error_at(
+            TelemetryErrorInput {
+                code: ErrorCode::Ipc,
+                scope: ErrorScope::Ipc,
+                stage: ErrorStage::Ipc,
+                action: Some("quota_query_test".into()),
+                reason: Some("auth".into()),
+                location: None,
+                http_status: None,
+                retryable: None,
+                operation: Some("quota_query_test".into()),
+                error_type: Some("Error".into()),
+                error_code: Some("QUOTA_AUTH_FAILED".into()),
+                detail: Some("quota_config".into()),
+                window_label: None,
+                resource_kind: None,
+                resource_scheme: None,
+            },
+            1_100,
+        );
+        state.record_error_at(
+            TelemetryErrorInput {
+                code: ErrorCode::Ipc,
+                scope: ErrorScope::Ipc,
+                stage: ErrorStage::Ipc,
+                action: Some("quota_query_test".into()),
+                reason: Some("auth".into()),
+                location: None,
+                http_status: None,
+                retryable: None,
+                operation: Some("quota_query_test".into()),
+                error_type: Some("Error".into()),
+                error_code: Some("QUOTA_AUTH_FAILED".into()),
+                detail: Some("raw/path/leak".into()),
+                window_label: None,
+                resource_kind: None,
+                resource_scheme: None,
+            },
+            1_200,
+        );
+        // 前两条不同 detail 独立成行；第三条非法 detail 被 sanitize 丢弃，落到同一指纹无 detail 的新行
+        state.record_error_at(
+            TelemetryErrorInput {
+                code: ErrorCode::Ipc,
+                scope: ErrorScope::Ipc,
+                stage: ErrorStage::Ipc,
+                action: Some("quota_query_test".into()),
+                reason: Some("auth".into()),
+                location: None,
+                http_status: None,
+                retryable: None,
+                operation: Some("quota_query_test".into()),
+                error_type: Some("Error".into()),
+                error_code: Some("QUOTA_AUTH_FAILED".into()),
+                detail: None,
+                window_label: None,
+                resource_kind: None,
+                resource_scheme: None,
+            },
+            1_300,
+        );
+        assert_eq!(state.queue.len(), 3);
+        assert_eq!(state.queue[0]["properties"]["detail"], "quota_auth");
+        assert_eq!(state.queue[1]["properties"]["detail"], "quota_config");
+        assert!(state.queue[2]["properties"].get("detail").is_none());
+        assert_eq!(state.queue[2]["properties"]["count"], 2, "无 detail 的第四条与第三条同 key 合并");
+        assert_eq!(
+            state.queue[0]["properties"]["fingerprint"],
+            state.queue[1]["properties"]["fingerprint"],
+            "指纹不因 detail 改变"
         );
     }
 
@@ -2274,6 +2440,7 @@ mod tests {
                 operation: None,
                 error_type: None,
                 error_code: None,
+            detail: None,
                 window_label: None,
                 resource_kind: None,
                 resource_scheme: None,
@@ -2407,6 +2574,7 @@ mod tests {
             operation: Some("window_error".into()),
             error_type: error_type.map(str::to_string),
             error_code: None,
+            detail: None,
             window_label: window.map(str::to_string),
             resource_kind: None,
             resource_scheme: None,
@@ -2854,6 +3022,7 @@ mod tests {
                 operation: None,
                 error_type: None,
                 error_code: None,
+            detail: None,
                 window_label: None,
                 resource_kind: None,
                 resource_scheme: None,
@@ -2904,6 +3073,7 @@ mod tests {
                     operation: None,
                     error_type: None,
                     error_code: None,
+            detail: None,
                     window_label: None,
                     resource_kind: None,
                     resource_scheme: None,
@@ -2927,6 +3097,7 @@ mod tests {
             operation: None,
             error_type: None,
             error_code: None,
+            detail: None,
             window_label: None,
             resource_kind: None,
             resource_scheme: None,
@@ -3024,6 +3195,7 @@ mod tests {
             operation: None,
             error_type: Some("TypeError".into()),
             error_code: Some("ECONNREFUSED".into()),
+            detail: None,
             window_label: Some("float-panel".into()),
             resource_kind: None,
             resource_scheme: None,
@@ -3041,6 +3213,7 @@ mod tests {
             operation: None,
             error_type: Some("TypeError".into()),
             error_code: Some("ECONNREFUSED".into()),
+            detail: None,
             window_label: Some("float-panel".into()),
             resource_kind: None,
             resource_scheme: None,

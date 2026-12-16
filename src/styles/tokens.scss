@@ -133,6 +133,9 @@ html.dark {
   // 默认比常驻界面更实才读得清。
   --ui-solidity: 0;
   --ui-popup-solidity: 0.5;
+  // 透明窗口模式的磨砂强度 0-1（设置页滑杆写内联覆盖）：只影响页面表面的遮盖浓度，
+  // 系统 Acrylic 模糊半径固定不可调。
+  --window-frost: 0.45;
 
   // 界面字号缩放：设置页「界面字号」滑杆写入（App.vue 的内联样式，1 = 设计基线）。
   //
@@ -347,6 +350,62 @@ html[data-translucent='1'].light {
      又压住亮度。 */
   --glass-bg-float: oklch(1 0.006 var(--accent-hue) / calc(0.60 + 0.40 * var(--ui-solidity, 0)));
   --welcome-text-halo: oklch(1 0 0 / 0.75);
+}
+
+// -----------------------------------------------------------------------------
+// 透明窗口模式（html[data-window-material='clear' | 'acrylic']）：
+// 主窗口 transparent + 页面表面半透明；acrylic 档另由 Rust 调 Windows DWM
+// 系统亚克力提供窗口后方内容的模糊（clear 档无模糊）。
+// 各表面 alpha 由 --window-frost（磨砂强度）与 --ui-solidity / --ui-popup-solidity
+// 共同驱动，公式上限恰为 1（frost=1 且实心度=1 时回到完全不透明）。
+// 透明模式与壁纸透出档互斥（App.vue 会把 data-translucent 置 0 并隐藏壁纸层）。
+// -----------------------------------------------------------------------------
+html[data-window-material='clear'],
+html[data-window-material='acrylic'] {
+  --window-alpha-base: calc(0.1 + 0.55 * var(--window-frost) + 0.35 * var(--ui-solidity, 0));
+  --window-alpha-surface: calc(0.16 + 0.62 * var(--window-frost) + 0.22 * var(--ui-solidity, 0));
+  --window-alpha-elevated: calc(0.22 + 0.65 * var(--window-frost) + 0.13 * var(--ui-solidity, 0));
+  --window-alpha-overlay: calc(0.35 + 0.55 * var(--window-frost) + 0.1 * var(--ui-popup-solidity, 0.5));
+  --window-alpha-glass: calc(0.14 + 0.6 * var(--window-frost) + 0.26 * var(--ui-solidity, 0));
+  --window-alpha-glass-strong: calc(0.24 + 0.58 * var(--window-frost) + 0.18 * var(--ui-solidity, 0));
+  --window-alpha-glass-float: calc(0.2 + 0.58 * var(--window-frost) + 0.22 * var(--ui-solidity, 0));
+  --window-alpha-popup: calc(0.4 + 0.45 * var(--window-frost) + 0.15 * var(--ui-popup-solidity, 0.5));
+
+  --bg-base: oklch(0.15 0.012 250 / var(--window-alpha-base));
+  --bg-surface: oklch(0.19 0.014 250 / var(--window-alpha-surface));
+  --bg-elevated: oklch(0.22 0.016 250 / var(--window-alpha-elevated));
+  --bg-overlay: oklch(0.26 0.018 250 / var(--window-alpha-overlay));
+  --surface-translucent: var(--bg-surface);
+  --surface-translucent-hover: var(--bg-elevated);
+  --glass-bg: oklch(0.17 0.014 var(--accent-hue) / var(--window-alpha-glass));
+  --glass-bg-strong: oklch(0.17 0.014 var(--accent-hue) / var(--window-alpha-glass-strong));
+  --glass-bg-float: oklch(0.17 0.014 var(--accent-hue) / var(--window-alpha-glass-float));
+  --glass-bg-popup: oklch(0.17 0.014 var(--accent-hue) / var(--window-alpha-popup));
+  --table-fixed-header-bg: var(--bg-elevated);
+  --table-fixed-row-bg: var(--bg-surface);
+  --welcome-text-halo: oklch(0.1 0.01 250 / calc(0.45 + 0.25 * var(--window-frost)));
+}
+
+html[data-window-material='clear'].light,
+html[data-window-material='acrylic'].light {
+  --window-alpha-base: calc(0.28 + 0.52 * var(--window-frost) + 0.2 * var(--ui-solidity, 0));
+  --window-alpha-surface: calc(0.36 + 0.5 * var(--window-frost) + 0.14 * var(--ui-solidity, 0));
+  --window-alpha-elevated: calc(0.42 + 0.48 * var(--window-frost) + 0.1 * var(--ui-solidity, 0));
+  --window-alpha-overlay: calc(0.55 + 0.38 * var(--window-frost) + 0.07 * var(--ui-popup-solidity, 0.5));
+  --window-alpha-glass: calc(0.3 + 0.55 * var(--window-frost) + 0.15 * var(--ui-solidity, 0));
+  --window-alpha-glass-strong: calc(0.4 + 0.48 * var(--window-frost) + 0.12 * var(--ui-solidity, 0));
+  --window-alpha-glass-float: calc(0.36 + 0.5 * var(--window-frost) + 0.14 * var(--ui-solidity, 0));
+  --window-alpha-popup: calc(0.55 + 0.35 * var(--window-frost) + 0.1 * var(--ui-popup-solidity, 0.5));
+
+  --bg-base: oklch(0.985 0.002 250 / var(--window-alpha-base));
+  --bg-surface: oklch(1 0 0 / var(--window-alpha-surface));
+  --bg-elevated: oklch(0.97 0.003 250 / var(--window-alpha-elevated));
+  --bg-overlay: oklch(1 0 0 / var(--window-alpha-overlay));
+  --glass-bg: oklch(0.985 0.012 var(--accent-hue) / var(--window-alpha-glass));
+  --glass-bg-strong: oklch(0.985 0.006 var(--accent-hue) / var(--window-alpha-glass-strong));
+  --glass-bg-float: oklch(1 0.006 var(--accent-hue) / var(--window-alpha-glass-float));
+  --glass-bg-popup: oklch(0.985 0.006 var(--accent-hue) / var(--window-alpha-popup));
+  --welcome-text-halo: oklch(1 0 0 / calc(0.55 + 0.3 * var(--window-frost)));
 }
 
 // 美股惯例：绿涨红跌。运行时由 global store 映射到根 data 属性。

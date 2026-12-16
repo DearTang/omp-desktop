@@ -45,8 +45,12 @@ const sidebarVisible = computed(
   () => !immersive.value && !sidebarCollapsed.value && (!narrowViewport.value || drawerOpen.value),
 )
 
-/** 窄视口下抽屉正打开：此时侧栏按模态对话框对待（焦点陷阱、Esc、主区不可交互）。 */
-const drawerModal = computed(() => narrowViewport.value && drawerOpen.value)
+/**
+ * 窄视口下抽屉正打开：此时侧栏按模态对话框对待（焦点陷阱、Esc、主区不可交互）。
+ * 侧栏内「收起侧栏」会把 sidebarCollapsed 置 true 并隐藏抽屉，但 drawerOpen 仍短暂为 true；
+ * 必须并入 !sidebarCollapsed，否则主区会一直残留 inert / 遮罩挡住点击。
+ */
+const drawerModal = computed(() => narrowViewport.value && drawerOpen.value && !sidebarCollapsed.value)
 
 /**
  * 哪些路由自带顶排（侧栏工具行 / 项目栏 / 设置顶栏）。
@@ -157,7 +161,7 @@ function focusWhenMounted(target: Ref<HTMLElement | undefined>, preferred: HTMLE
   })
 }
 
-watch([narrowViewport, drawerOpen], async ([, open], [, previousOpen]) => {
+watch(drawerModal, async (open, previousOpen) => {
   if (open) {
     // 页面主体不算触发元素：点击没让按钮成为活动元素时（触屏、窗口未聚焦），
     // 记下 body 会在关闭后把焦点「还」给 body，等于没还。
@@ -261,7 +265,7 @@ onBeforeUnmount(() => {
     </aside>
 
     <button
-      v-if="narrowViewport && drawerOpen && !immersive && !sidebarCollapsed"
+      v-if="drawerModal"
       type="button"
       class="workbench-sidebar-scrim"
       :aria-label="t('common.close')"

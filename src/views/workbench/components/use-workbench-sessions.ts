@@ -17,6 +17,7 @@ import {
   communicationAppendPrompt,
   outputLanguageAppendPrompt,
   resolveSubagentModelOverrides,
+  richBlocksAppendPrompt,
   sessionInjectSoftLimit,
   verificationLoopAppendPrompt,
 } from '@/config/ompSettings'
@@ -36,7 +37,8 @@ import { stdinDisconnectNotice } from '@/services/omp/omp-compat'
 import type { useOmpHealth } from '@/composables/useOmpHealth'
 import { fetchLiveMcpReloadMinVersion, isLiveMcpReloadSupported } from '@/services/omp/recommended-version'
 import { compareVersions } from '@/services/omp/omp-version'
-import { OMP_CLEAR_CONTEXT_MIN_VERSION } from '@/config/ompInstall'
+import { OMP_CLEAR_CONTEXT_MIN_VERSION, OMP_REFRESH_MIN_VERSION } from '@/config/ompInstall'
+import { onConfigRefreshRequested } from '@/services/omp/config-refresh'
 import { acknowledgeTaskFailure, allSessions, bindTaskSession, claimSessionStart, dropTaskBinding, finishSessionStart, getRenderSession, getSession, getTaskSession, isSessionBusy, isSessionFileLive, killTaskSession, markSessionPlansViewed, registerSession, rekeySessionKeepAlive, removeSession, setUiCarrierPreferred, takeStashedTodos } from '@/services/omp/session-registry'
 import { formatDateTime, formatNumber } from '@/utils/format'
 import { composerStateKey, discardComposerState } from './composer-extras'
@@ -240,7 +242,53 @@ onDeactivated(() => {
 let unlistenMirror: (() => void) | null = null
 let disposed = false
 
+/** 设置保存后的自动应用：只有 omp 19.7.0+ 认 `/refresh`，旧版本保持「下次会话生效」 */
+const refreshSupported = computed(() => compareVersions(health.current.value, OMP_REFRESH_MIN_VERSION) >= 0)
+let unsubscribeConfigRefresh: (() => void) | null = null
+
+/**
+ * 设置页刚保存了 omp 配置：让空闲的本地 omp 会话立即应用挂起的变更。
+ *
+ * omp 19.7.0 起会话中途改提示词 / 工具 / MCP / 技能 / 指令文件会挂起到下一次上下文刷新
+ * （保住热的 prompt 缓存），`/refresh` 让它立即生效；没有挂起变更时是空操作，不会白破缓存。
+ * 忙碌会话跳过——命令会排到本轮结束后才执行，用户会以为没生效；远端与镜像会话的
+ * 命令归属在发起端，这里不下发。
+ */
+async function applyHeldConfig(): Promise<void> {
+  if (!refreshSupported.value) return
+  let applied = 0
+  let busy = 0
+  let failed = 0
+  for (const task of openTasks.value) {
+    const session = getSession(task.tabId)
+    if (!session || session.isDisposed || session.mirrored || session.remoteHostId || session.backend !== 'omp') continue
+    // 上一轮失败、正等自动重试的会话也跳过：发命令等于「用户接管」，会撤销等待中的重试
+    if (isSessionBusy(session) || session.state.status.lastRunFailed) {
+      busy += 1
+      continue
+    }
+    try {
+      await session.prompt('/refresh', 'followUp', undefined, true)
+      applied += 1
+    } catch (error) {
+      failed += 1
+      logWarn('session', '应用新设置失败', {
+        tabId: session.tabId,
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+  const parts: string[] = []
+  if (applied) parts.push(t('omp.configRefreshApplied', { applied }))
+  if (busy) parts.push(t('omp.configRefreshDeferred', { busy }))
+  if (failed) parts.push(t('omp.configRefreshFailed', { failed }))
+  if (parts.length) toast(parts.join(' '), { type: failed ? 'warning' : 'success' })
+}
+
 onMounted(() => {
+  unsubscribeConfigRefresh = onConfigRefreshRequested(() => {
+    void applyHeldConfig()
+  })
   startAutoCompact()
   void (async () => {
     try {
@@ -270,6 +318,8 @@ onBeforeUnmount(() => {
   disposed = true
   unlistenMirror?.()
   unlistenMirror = null
+  unsubscribeConfigRefresh?.()
+  unsubscribeConfigRefresh = null
   stopAutoCompact()
   stopMcpPendingTimer()
   stopTasksRefreshTimers()
@@ -766,6 +816,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
           ['challengeGate', challengeGateAppendPrompt(settings.outputLanguage)],
           ['verificationLoop', verificationLoopAppendPrompt(settings.outputLanguage)],
           ['communication', communicationAppendPrompt(settings.outputLanguage)],
+          ['richBlocks', richBlocksAppendPrompt(settings.outputLanguage)],
         ]
       : [
           ['outputLanguage', outputLanguageAppendPrompt(settings.outputLanguage)],
@@ -773,6 +824,7 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
           ['challengeGate', challengeGateAppendPrompt(settings.outputLanguage)],
           ['verificationLoop', verificationLoopAppendPrompt(settings.outputLanguage)],
           ['communication', communicationAppendPrompt(settings.outputLanguage)],
+          ['richBlocks', richBlocksAppendPrompt(settings.outputLanguage)],
           ['sessionMemory', sessionMemoryPromptFor(options.taskId, options.workspace, memoryLabel.value)],
           ['sessionGuard', sessionGuardPromptFor(options.taskId, options.workspace)],
           // 人格（角色覆盖）：人格整段进系统提示词，只对新会话生效

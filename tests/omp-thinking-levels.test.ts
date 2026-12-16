@@ -164,6 +164,10 @@ describe('normalizeThinkingLevel：切换模型时就近迁移等级', () => {
     expect(normalizeThinkingLevel(minimax, 'max')).toBe('xhigh')
   })
 
+  it('persistent → glm-5.3（无 persistent）时下调到不高于它的最接近档 max', () => {
+    expect(normalizeThinkingLevel(glm53, 'persistent')).toBe('max')
+  })
+
   it('模型信息缺失或清单未知时返回 null（调用方保持原值，不擅自改动）', () => {
     expect(normalizeThinkingLevel(null, 'high')).toBeNull()
     expect(normalizeThinkingLevel(undefined, 'high')).toBeNull()

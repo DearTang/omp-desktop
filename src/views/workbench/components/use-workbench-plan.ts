@@ -60,7 +60,7 @@ export function useWorkbenchPlan(options: PlanOptions) {
     const session = activeSession.value
     if (!session || session.isDisposed || session.remoteHostId) return null
     const status = session.state.status
-    if (status.streaming || status.awaitingResponse || status.exited) return null
+    if (status.streaming || status.awaitingResponse || status.retrying || status.retryStartedAt > 0 || status.exited) return null
     if (status.exitCode !== null) return null
     return findPendingPlanId(session.state.messages)
   })
@@ -143,8 +143,9 @@ export function useWorkbenchPlan(options: PlanOptions) {
     const session = activeSession.value
     if (!session || session.remoteHostId) return
     const status = session.state.status
-    if (!status || status.streaming || status.awaitingResponse || status.exited || sessionCommandPending.value) return
+    if (!status || status.streaming || status.awaitingResponse || status.retrying || status.retryStartedAt > 0 || status.exited || sessionCommandPending.value) return
     if (status.exitCode !== null) return
+    if (findPendingPlanId(session.state.messages) === null) return
     sessionCommandPending.value = true
     try {
       await restorePlanMode(session)
@@ -172,7 +173,7 @@ export function useWorkbenchPlan(options: PlanOptions) {
     const session = activeSession.value
     if (!session || session.remoteHostId) return
     const status = session.state.status
-    if (!status || status.streaming || status.awaitingResponse || status.exited || sessionCommandPending.value) return
+    if (!status || status.streaming || status.awaitingResponse || status.retrying || status.retryStartedAt > 0 || status.exited || sessionCommandPending.value) return
     if (status.exitCode !== null) return
     const draft = sessionUi.value.planNotes[planId]
     if (!draft) return
@@ -197,7 +198,9 @@ export function useWorkbenchPlan(options: PlanOptions) {
   async function approvePlanByTyping(text: string): Promise<boolean> {
     const session = activeSession.value
     if (!session || session.isDisposed || session.remoteHostId) return false
-    if (session.state.status.exitCode !== null) return false
+    const status = session.state.status
+    if (status.exitCode !== null) return false
+    if (status.streaming || status.awaitingResponse || status.retrying || status.retryStartedAt > 0) return false
     if (findPendingPlanId(session.state.messages) === null) return false
     if (!isPlanApprovalText(text)) return false
     if (sessionCommandPending.value) return false

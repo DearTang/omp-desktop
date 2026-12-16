@@ -56,6 +56,8 @@ export interface SidebarSnapshot {
   archivedProjectPaths: string[]
   sessionNames: Record<string, string>
   handledFailures: Record<string, number>
+  /** 会话级 worktree 目录 → 源仓库根（桌面归属账本；旧桌面端缺失 = 不做归组） */
+  worktreeOwners?: Record<string, string>
 }
 
 export type PhoneOutbound =

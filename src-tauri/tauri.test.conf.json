@@ -4,7 +4,7 @@
   "mainBinaryName": "ompdesktop-test",
   "identifier": "com.argustang.ompdesktop.test",
   "build": {
-    "beforeBuildCommand": "pnpm build --mode test"
+    "beforeBuildCommand": "node scripts/build-web.mjs --mode test"
   },
   "bundle": {
     "active": true,
@@ -18,5 +18,5 @@
       }
     }
   },
-  "version": "2.10.0-test"
+  "version": "2.11.1-test"
 }

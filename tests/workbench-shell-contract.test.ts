@@ -26,6 +26,16 @@ describe('WorkbenchShell 单一壳层契约', () => {
     expect(shell).toContain('sidebar-overlay')
   })
 
+  it('窄视口收起侧栏会结束抽屉模态，主区不残留 inert', () => {
+    const shell = read('src/layouts/index.vue')
+
+    expect(shell).toContain(
+      'const drawerModal = computed(() => narrowViewport.value && drawerOpen.value && !sidebarCollapsed.value)',
+    )
+    expect(shell).toContain('v-if="drawerModal"')
+    expect(shell).toContain('watch(drawerModal, async (open, previousOpen) => {')
+  })
+
   it('全局市场涨跌色偏好不再依赖 legacy AppShell', () => {
     const app = read('src/App.vue')
 

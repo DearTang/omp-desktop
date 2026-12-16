@@ -288,6 +288,8 @@ fn ensure_inside_real_root(root: &Path, target: &Path) -> Result<(), String> {
 /// 懒加载文件树的数据源：前端只在展开一个目录时才问它的子项，避免整仓遍历。
 /// 重目录整体丢弃（同 search 的 SKIPPED_DIRS 口径），符号链接目录不展开
 /// （file_type 不 follow，天然防循环）。
+use crate::command_error::CommandError;
+
 fn list_dir_impl(cwd: &str, dir: String) -> Result<Vec<DirEntryHit>, String> {
     let root = project_root(cwd)?;
     let target = resolve_inside(&root, &dir)?;
@@ -476,17 +478,19 @@ pub(crate) fn verify_file_revision(target: &Path, expected: Option<&str>) -> Res
 }
 
 #[tauri::command]
-pub async fn list_project_dir(cwd: String, dir: String) -> Result<Vec<DirEntryHit>, String> {
+pub async fn list_project_dir(cwd: String, dir: String) -> Result<Vec<DirEntryHit>, CommandError> {
     tauri::async_runtime::spawn_blocking(move || list_dir_impl(&cwd, dir))
         .await
-        .map_err(|e| format!("读取项目目录任务异常：{e}"))?
+        .map_err(|e| CommandError::file(format!("读取项目目录任务异常：{e}")))?
+        .map_err(CommandError::file)
 }
 
 #[tauri::command]
-pub async fn read_project_file(cwd: String, path: String) -> Result<FilePreview, String> {
+pub async fn read_project_file(cwd: String, path: String) -> Result<FilePreview, CommandError> {
     tauri::async_runtime::spawn_blocking(move || read_file_impl(&cwd, path))
         .await
-        .map_err(|e| format!("读取项目文件任务异常：{e}"))?
+        .map_err(|e| CommandError::file(format!("读取项目文件任务异常：{e}")))?
+        .map_err(CommandError::file)
 }
 
 /// 写回项目内文件（预览面板的文本编辑保存）。
@@ -508,10 +512,11 @@ pub async fn write_project_file(
 pub async fn search_project_files(
     cwd: String,
     query: String,
-) -> Result<Vec<FileSearchHit>, String> {
+) -> Result<Vec<FileSearchHit>, CommandError> {
     tauri::async_runtime::spawn_blocking(move || search_impl(&cwd, &query))
         .await
-        .map_err(|e| format!("搜索项目文件任务异常：{e}"))?
+        .map_err(|e| CommandError::file(format!("搜索项目文件任务异常：{e}")))?
+        .map_err(CommandError::file)
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { archiveSourcemaps, buildWeb } from './build-web.mjs'
+import { archiveSourcemaps, buildWeb, parseMode } from './build-web.mjs'
 import {
   lookupSourceMap,
   parseCliArgs,
@@ -36,6 +36,32 @@ test('两端构建共享显式 BUILD_ID，并先桌面后移动端', async () =>
     ])
     assert.ok(calls.every((call) => call.buildId === 'release-sha'))
     assert.equal(JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version, '2.2.1')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('测试包统一走 buildWeb --mode test，双端带 --mode test 且 buildId 带 test 标记', async () => {
+  const root = await fixture()
+  const calls = []
+  try {
+    assert.equal(parseMode(['--mode', 'test']), 'test')
+    assert.equal(parseMode([]), undefined)
+    assert.throws(() => parseMode(['--mode', 'production']), /不支持的构建模式/)
+    const id = buildWeb({
+      root,
+      env: {},
+      mode: 'test',
+      exec: (_command, args) => {
+        calls.push(args)
+        return { status: 0 }
+      },
+    })
+    assert.match(id, /^2\.2\.1-test-\d+$/)
+    assert.deepEqual(calls, [
+      ['exec', 'vite', 'build', '--mode', 'test'],
+      ['exec', 'vite', 'build', '--config', 'vite.mobile.config.ts', '--mode', 'test'],
+    ])
   } finally {
     await rm(root, { recursive: true, force: true })
   }

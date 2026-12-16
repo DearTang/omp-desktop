@@ -21,6 +21,7 @@ import { selectorDisplayName } from '@/utils/provider-name'
 import { useOmpAutoUpdate } from '@/composables/useOmpAutoUpdate'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import OmpConfigBrowser from './OmpConfigBrowser.vue'
+import { requestConfigRefresh } from '@/services/omp/config-refresh'
 import {
   OMP_APPROVAL_LABEL_KEYS,
   OMP_APPROVAL_MODES,
@@ -266,6 +267,7 @@ async function save() {
     // 表单保存同样改了 config.yml：同步刷新下方全量浏览器，避免显示陈旧值
     await browserRef.value?.reload()
     toast(t('omp.configSaved'), { type: 'success' })
+    requestConfigRefresh()
   } catch (error) {
     errorText.value = error instanceof Error ? error.message : String(error)
     toast(t('omp.configSaveFailed', { error: errorText.value }), { type: 'error' })
@@ -285,6 +287,7 @@ async function saveRaw() {
     )
     await browserRef.value?.reload()
     toast(t('omp.configSaved'), { type: 'success' })
+    requestConfigRefresh()
   } catch (error) {
     // 整份覆盖被拒 = 文件在打开之后被外部改过。绝不能自动重读并覆盖：
     // 用户框里可能正改着别的内容，自动刷新会把这些编辑一起冲掉。

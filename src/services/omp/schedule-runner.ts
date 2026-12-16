@@ -11,13 +11,14 @@
 import { i18n } from '@/languages'
 import { notify } from '@/components/MyUI'
 import { CHAT_MODE_APPROVAL_TIER, CHAT_MODE_META, normalizeChatMode, pendingModeDirectiveKeys } from '@/config/ompPrompts'
-import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, sessionInjectSoftLimit, verificationLoopAppendPrompt } from '@/config/ompSettings'
+import { askToolAppendPrompt, challengeGateAppendPrompt, communicationAppendPrompt, outputLanguageAppendPrompt, richBlocksAppendPrompt, sessionInjectSoftLimit, verificationLoopAppendPrompt } from '@/config/ompSettings'
 import { composePersonaPrompt } from '@/stores/modules/omp-personas'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { isScheduleDue, useOmpSchedulesStore, type ScheduleTask } from '@/stores/modules/omp-schedules'
 import { parseCron, nextCronRun } from './cron'
 import { logError, logInfo } from '@/services/logger'
+import { listenChannel } from '@/api/omp/bridge'
 import { OmpSession } from './rpc-client'
 import { bindTaskSession, registerSession } from './session-registry'
 import { isSelectorProviderDisabled } from '@/config/ompProviders'
@@ -118,6 +119,7 @@ async function executeSchedule(task: ScheduleTask, trigger: 'cron' | 'manual'): 
       ['challengeGate', challengeGateAppendPrompt(settings.outputLanguage)],
       ['verificationLoop', verificationLoopAppendPrompt(settings.outputLanguage)],
       ['communication', communicationAppendPrompt(settings.outputLanguage)],
+      ['richBlocks', richBlocksAppendPrompt(settings.outputLanguage)],
       // 人格（角色覆盖）：与工作台新会话共用同一份合成逻辑
       ['persona', composePersonaPrompt(settings.outputLanguage)],
     ]
@@ -207,9 +209,28 @@ export function runScheduleNow(task: ScheduleTask): void {
   )
 }
 /** 启动引擎（幂等）：收尾上次中断的记录 + 立即扫描 + 周期扫描 */
+let runRequestUnsubscribe: (() => void) | null = null
+let runRequestPending = false
+
 export function startScheduleEngine(): void {
   if (engine.started) return
   engine.started = true
+  if (!runRequestUnsubscribe && !runRequestPending) {
+    runRequestPending = true
+    void listenChannel('app-control-schedule-run', (payload) => {
+      const id = typeof payload.scheduleId === 'string' ? payload.scheduleId : ''
+      const task = useOmpSchedulesStore().tasks.find((item) => item.id === id)
+      if (task) runScheduleNow(task)
+    })
+      .then((off) => {
+        runRequestPending = false
+        if (engine.started) runRequestUnsubscribe = off
+        else off()
+      })
+      .catch(() => {
+        runRequestPending = false
+      })
+  }
   const store = useOmpSchedulesStore()
   store.settleInterruptedRuns(i18n.global.t('omp.schedInterrupted'))
   fireDueSchedules()
@@ -221,5 +242,7 @@ export function stopScheduleEngine(): void {
     clearInterval(engine.timer)
     engine.timer = null
   }
+  runRequestUnsubscribe?.()
+  runRequestUnsubscribe = null
   engine.started = false
 }

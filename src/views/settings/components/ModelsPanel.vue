@@ -869,6 +869,8 @@ async function toggleProvider(entry: ProviderEntry): Promise<void> {
       if (!(await confirmProviderDisable(conflicts))) return
     }
     settings.setProviderEnabled(entry.id, enabled)
+    // 禁用 / 启用改变的是配额展示名单：立刻重播快照，球 / 面板 / 托盘不用等下一轮轮询
+    quotaStore.broadcast()
     const name = entry.alias
     toast(enabled ? t('omp.providerEnabled', { name }) : t('omp.providerDisabled', { name }), { type: 'info' })
     // 刚刚清理过的引用不该还挂在提示条上
@@ -1629,6 +1631,17 @@ async function removeProvider(id: string) {
   try {
     await deleteModelsProvider(id)
     settings.removeProvider(id)
+    // 配额源配置独立于模型配置存在：不一起清掉的话，下一次刷新配额仍会查它并广播，
+    // 已删的供应商就在悬浮面板 / 悬浮球上重新冒出来
+    if (quotaStore.sources.some((item) => item.providerId === id)) {
+      try {
+        await quotaStore.saveSources(quotaStore.sources.filter((item) => item.providerId !== id))
+      } catch (error) {
+        console.warn('[models] 清理已删供应商的配额源失败', error)
+      }
+    }
+    // 立刻重播过滤后的快照（同时刷新托盘 last_quota 缓存），不等下一轮轮询才摘掉这家
+    quotaStore.broadcast()
     selection.value = { kind: 'custom', id: '' }
     resetDraft()
     void refreshAllSessionModels()

@@ -43,9 +43,9 @@
 `fingerprint` = `sha256("v2|{event}|{component}|{operation}|{reason}")` 前 8 字节的小写十六进制（16 字符）。
 **不含** `buildId` / `location` / `action` / 时间，因此同一问题跨版本可合并。
 
-客户端本地聚合 key 在 `fingerprint` 之外追加 `windowLabel` / `resourceKind` / `resourceScheme`：
-同一问题跨版本/跨窗口仍按 `fingerprint` 聚类，但各窗口/资源协议分别成行并各自累加 `count`。
-同 key 合并时保留首条定位与可选字段，首条缺 `location`（或 `errorType`/`errorCode`/`httpStatus`/`retryable`/`action`）时由后到事件补写。
+客户端本地聚合 key 在 `fingerprint` 之外追加 `windowLabel` / `resourceKind` / `resourceScheme` / `errorCode` / `detail`：
+同一问题跨版本/跨窗口仍按 `fingerprint` 聚类，但各窗口/资源协议/受控细分维度分别成行并各自累加 `count`。
+同 key 合并时保留首条定位与可选字段，首条缺 `location`（或 `errorType`/`errorCode`/`detail`/`httpStatus`/`retryable`/`action`）时由后到事件补写。
 
 ## app_error 白名单
 
@@ -64,7 +64,8 @@
 - `resourceScheme`（9 项）：`bundled`、`http`、`https`、`file`、`data`、`blob`、`tauri`、
   `other`、`unknown`
 - 可选数值：`count` ∈ 1..=1000，`httpStatus` ∈ 100..=599，`retryable` 为布尔
-- 可选字符串：`action`、`errorCode`（短 ASCII 白名单）、`location`（脱敏静态相对坐标）
+- `detail`（24 项，受控细分上下文）：`quota_auth`、`quota_config`、`quota_network`、`quota_subscription`、`quota_response`、`quota_timeout`、`git_invalid_path`、`git_not_repository`、`git_worktree_missing`、`git_timeout`、`git_locked`、`git_hook_failed`、`git_command_failed`、`file_probe_docs`、`file_missing_directory`、`file_missing_file`、`file_outside_root`、`resource_markdown_local`、`resource_markdown_remote`、`resource_attachment`、`resource_wallpaper`、`resource_ui`、`resource_other`、`other`
+- 可选字符串：`action`、`errorCode`（短 ASCII 白名单；核心命令使用受控命令错误码如 `QUOTA_AUTH_FAILED`、`GIT_INVALID_PATH`、`FILE_MISSING_DIRECTORY`）、`location`（脱敏静态相对坐标）
 
 ## omp_session_exit 白名单
 
@@ -129,9 +130,11 @@ scope 时必须同步补 `SCOPE_MAP`。当前已覆盖：`window`、`promise`、
   的所有错误会塌缩成一个指纹**，因此每个 `logError` 调用点都应带静态 `operation`。
 - `reason` 判定优先级：显式 `reason` → `Error.name`（如 `TypeError` → `type_error`）→
   错误文案正则。正则兜底可能把带特定措辞的类型错误判成 `io` 等，故结构化字段应尽量给全。
-- `location` 为脱敏静态坐标（剥离构建 hash），用于反查源码行；`buildId` 单独入信封，
-  可配合本地 `.sourcemaps/<buildId>/` 反解。反解脚本先找同名 `.map`，不存在时在归档目录
-  匹配 `<name>-<8位hash>.<ext>.map`（唯一匹配；多个候选报歧义）。
+- `location` 为脱敏静态坐标（剥离构建 hash），用于反查源码行；`buildId` 单独入信封。
+  正式包与测试包都产出 SourceMap 并上传到 OmniDo 私有归档，服务端 `/actions/error-detail`
+  会在每个样本上补 `resolvedLocation`（查询时懒反解；无 map 时返回 `null`）。本地离线也可用
+  `scripts/resolve-telemetry-location.mjs` 配合 `.sourcemaps/<buildId>/` 反解。反解脚本先找同名
+  `.map`，不存在时在归档目录匹配 `<name>-<8位hash>.<ext>.map`（唯一匹配；多个候选报歧义）。
 - IPC 命令失败（`invoke`）会从调用栈提取业务帧作为 `location`（通常落到 `commands` 包装行），
   原始堆栈不进入遥测。
 - 不采集：用户名、机器名、IP、项目路径、会话内容、URL、日志正文、原始错误消息、原始堆栈。

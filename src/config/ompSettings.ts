@@ -297,6 +297,26 @@ export function communicationAppendPrompt(language: unknown): string {
 }
 
 /**
+ * 回复排版引导：`:::` 指令块 + diff 围栏。
+ *
+ * 块语法对齐 omp（`:::name Title` … `:::`，内部照常 Markdown），渲染在
+ * `services/omp/markdown.ts`。omp 自己只在 TUI 下把这套语法写进系统提示词
+ * （`renderBlocks` 跟随 `tuiTranscript`，rpc 宿主为 false），所以要由桌面端自己教；
+ * 与 ```svg 引导同一条注入通道。只教用得上的三种：要点提示块、折叠证据块、diff——
+ * tabs / columns / cards 等桌面端没做专门样式，不引导就不会出现。
+ *
+ * 单行：与 communicationAppendPrompt 同一通道。
+ */
+const RICH_BLOCKS_APPEND_PROMPTS: Record<OmpOutputLanguage, string> = {
+  zh: '回复排版：当前界面把 `:::名称 标题` 到 `:::` 之间的内容渲染为一个块，块内照常写 Markdown。说明、提示、重要、警告这类读者不能漏掉的要点，用 `:::note` / `:::tip` / `:::important` / `:::warning` 加标题来写，每条回复最多两三块，不要用来包普通正文；日志、完整清单这类会淹没结论的长证据放进 `:::details 标题` 折叠块；改动内容用 ```diff 围栏代码块展示。',
+  en: 'Reply layout: this client renders the content between `:::name Title` and `:::` as one block, with Markdown inside as usual. Use `:::note` / `:::tip` / `:::important` / `:::warning` (each with a title) for points the reader must not miss — at most two or three per reply, never for routine prose. Put long evidence that would bury the answer (logs, full listings) in a folded `:::details Title` block, and show changes as a ```diff fenced block.',
+}
+
+export function richBlocksAppendPrompt(language: unknown): string {
+  return RICH_BLOCKS_APPEND_PROMPTS[normalizeOutputLanguage(language)]
+}
+
+/**
  * 人格覆盖头 → 会话启动时追加的系统提示（与选中人格的正文拼成一段注入）。
  *
  * 覆盖头对齐 WorkBuddy 专家模板的 Role Override 语义（专家定义优先于一切已建立

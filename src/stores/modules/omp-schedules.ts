@@ -7,6 +7,7 @@
  */
 import { defineStore } from 'pinia'
 import piniaPersistConfig from '@/stores/helper/persist'
+import { isTauriRuntime } from '@/api/omp/bridge'
 import { nextCronRun, parseCron } from '@/services/omp/cron'
 import type { OmpChatMode } from '@/config/ompPrompts'
 
@@ -128,9 +129,8 @@ export const useOmpSchedulesStore = defineStore('ompdesktop-schedules', {
       }
     },
   },
-  persist: {
-    ...piniaPersistConfig('ompdesktop-schedules'),
-  },
+  // 桌面端真相在 Rust 状态文件（app-state.ts 同步）；浏览器预览/测试仍用 localStorage
+  persist: isTauriRuntime() ? false : { ...piniaPersistConfig('ompdesktop-schedules') },
 })
 
 /** 到期判定的迟到窗口：超过它的到期触发点不再算数（引擎 tick 为 30s，只兜抖动不补跑） */

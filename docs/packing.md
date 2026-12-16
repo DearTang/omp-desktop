@@ -141,7 +141,12 @@ release 已存在则复用，附件同名同体积跳过、同名不同体积先
    打 tag `vX.Y.Z` 一并推送。推送前脚本会再 fetch 一次，远端领先则停下。
    宿主分类器可能拦截默认分支推送 → 请用户授权或让用户自己 push。
    有 `github` 远端与令牌时，同一步顺带同步镜像（见上文「前置条件」）。
-6. **发布 Release** — `node scripts/publish-gitee-release.mjs <version> <notes文件>`
+6. **发布 Release** — 前置要求发布机配置
+   `OMNIDO_SOURCEMAP_URL`（如 `https://<域名>/api/gateway/analytics/collect/sourcemaps`）与
+  `OMNIDO_SOURCEMAP_TOKEN`（在 OmniDo「analytics → 应用管理 → SourceMap 上传令牌」自动生成并展示，可点「重新生成上传令牌」轮换；Windows 下脚本优先读进程环境，缺失时回退读取 `HKCU\Environment` 用户级变量，`setx` 写入后旧终端无需重开）；发布脚本会
+   先上传该 `buildId` 的 desktop/mobile SourceMap 并在上传失败时阻断 Release。测试包
+   `pnpm tauri:build:test` 同样通过统一构建入口产出并上传 SourceMap。
+   随后执行 `node scripts/publish-gitee-release.mjs <version> <notes文件>`
    （自动附上本机构建的发布产物，内置网络重试）。报告 release URL；失败如实报告。
    随后按令牌门禁跑 `node scripts/publish-github-release.mjs <version> <notes文件>`
    发同名 GitHub Release（同一批附件与签名清单）；失败不阻断，重跑 `publish` 补齐。

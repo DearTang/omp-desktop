@@ -62,6 +62,18 @@ const DENY: Record<string, true> = {
   'cc_safety_net_state': true,
   'cc_safety_net_open_gui': true,
   'cc_safety_net_create_proposal': true,
+  // 应用控制内部命令：只服务桌面进程内的动作桥、确认弹窗与状态文件同步，远程端无权驱动
+  'app_state_status': true,
+  'app_state_load': true,
+  'app_state_save': true,
+  'app_state_migrate_legacy': true,
+  'app_state_release_lock': true,
+  'app_control_settings_get': true,
+  'app_control_settings_set': true,
+  'app_control_ui_resolve': true,
+  'app_control_ui_cancel': true,
+  'app_control_audit_tail': true,
+  'app_control_audit_clear': true,
   // 遥测开关与状态仅桌面本地可用，远程端不能读取安装标识或修改隐私设置
   'telemetry_get': true,
   'telemetry_set': true,
@@ -129,6 +141,8 @@ const DENY: Record<string, true> = {
   'desktop_activity_show': true,
   'desktop_activity_latest': true,
   'desktop_activity_hide': true,
+  // 主窗口背景材质：远程端没有本地窗口可设置
+  'set_window_material': true,
   // 远程子系统自身：改桌面端的远程配置、或经代理再发代理帧（回环）
   'remote_snapshot': true,
   'remote_update_config': true,

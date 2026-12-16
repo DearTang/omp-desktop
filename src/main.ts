@@ -100,6 +100,13 @@ logInfo('app', '前端已挂载', { href: window.location.href })
 // 更新提示是左下角常驻卡片，在这些小窗里既看不见也不该看见
 const isAuxiliaryWindow = windowLabel !== '' && windowLabel !== 'main'
 
+// 应用状态文件同步（定时任务 / 项目 / 流程库）：主窗启动时迁移旧 localStorage 并订阅文件变更
+if (!isAuxiliaryWindow) {
+  void import('@/services/omp/app-state')
+    .then(({ bootstrapAppState }) => bootstrapAppState())
+    .catch((error: unknown) => logWarn('appState', '应用状态同步启动失败', { message: String(error) }))
+}
+
 // 更新检测只进入生产包，并延迟到应用挂载后异步加载通知相关代码
 if (import.meta.env.PROD && !isAuxiliaryWindow) {
   void import('@/utils/version').then(({ startVersionCheck }) => startVersionCheck())

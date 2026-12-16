@@ -2,6 +2,7 @@
 import type { ShortcutId } from '@/config/shortcuts'
 import type { CustomProseTheme } from '@/config/proseThemes'
 import type { AppearanceTheme } from '@/config/appearanceThemes'
+import type { WindowMaterial } from '@/utils/appearance'
 
 export interface GlobalState {
   /** 当前实际明暗（由 themeMode / 系统偏好解析而来，见 global store 的 setThemeMode） */
@@ -31,6 +32,10 @@ export interface GlobalState {
   uiSolidity: number
   /** 弹窗实心度 0-1（浮层：下拉/对话框/通知）；独立于界面，避免弹层文字被背后内容糊住 */
   popupSolidity: number
+  /** 主窗口背景材质：不透明（默认）/ 纯透明 / Windows 亚克力；仅桌面主窗口生效 */
+  windowMaterial: WindowMaterial
+  /** 透明模式下的磨砂强度 0-1（页面表面的遮盖浓度；系统模糊半径固定不可调） */
+  windowFrost: number
   /** 界面字号缩放倍数（12-18px 正文 → 0.857-1.286 倍）：整套 --fs-* 阶梯乘它，1 = 设计基线 */
   uiFontScale: number
   /** 界面动效（呼吸点 / 转圈 / 明灭）：false 时由 html.motion-off 掐断全部动效与过渡 */

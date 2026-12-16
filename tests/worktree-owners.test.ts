@@ -13,12 +13,14 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
 })
 
 import {
+  hydrateWorktreeOwners,
   isWorktreeWorkspace,
   rememberWorktreeOwner,
   rekeyWorktreeOwners,
   resetWorktreeOwnersForTest,
   resolveWorktreeOwners,
   sameWorkspacePath,
+  worktreeOwnerEntries,
   worktreeOwnerOf,
   worktreePathsOwnedBy,
 } from '@/services/omp/worktree-owners'
@@ -84,6 +86,16 @@ describe('worktree 归属账本', () => {
     expect(worktreeOwnerOf(WORKTREE)).toBe('F:/new')
     expect(worktreePathsOwnedBy('F:/new')).toEqual([WORKTREE])
   })
+
+  it('账本快照/整体注入：远端可复现桌面归属，删除的映射同步移除', () => {
+    rememberWorktreeOwner(WORKTREE, 'F:/proj')
+    expect(worktreeOwnerEntries()).toEqual({ [WORKTREE]: 'F:/proj' })
+    hydrateWorktreeOwners({ [WORKTREE]: 'F:/proj' })
+    expect(worktreeOwnerOf(WORKTREE)).toBe('F:/proj')
+    hydrateWorktreeOwners({})
+    expect(worktreeOwnerOf(WORKTREE)).toBe('')
+    expect(worktreeOwnerEntries()).toEqual({})
+  })
 })
 
 describe('侧栏分组归并', () => {
@@ -107,5 +119,13 @@ describe('侧栏分组归并', () => {
 
     expect(store.groupedTasks.map((group) => group.cwd)).toEqual(['F:\\proj'])
     expect(store.groupedTasks[0]!.project).toBe('proj')
+  })
+
+  it('远程注入归属表后，分组 computed 重算并归到源项目', () => {
+    const store = useOmpTasksStore()
+    store.setTasks([session('wt', WORKTREE, 1)])
+    expect(store.groupedTasks.map((group) => group.cwd)).toEqual([WORKTREE])
+    hydrateWorktreeOwners({ [WORKTREE]: 'F:/proj' })
+    expect(store.groupedTasks.map((group) => group.cwd)).toEqual(['F:/proj'])
   })
 })

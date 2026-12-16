@@ -24,11 +24,13 @@ import {
 } from '@/services/omp/session-run-log'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { hydrateWorktreeOwners, resetWorktreeOwnersForTest, worktreeOwnerOf } from '@/services/omp/worktree-owners'
 
 beforeEach(() => {
   setActivePinia(createPinia())
   disposeAllSessions()
   resetRunLogForTest()
+  resetWorktreeOwnersForTest()
   // 回落源是模块级单例：上一轮注入的值必须清掉，否则用例互相污染
   injectRemoteRunStates({})
 })
@@ -90,9 +92,11 @@ describe('桌面侧栏账本注入', () => {
     archivedSessionIds: string[]
     archivedProjectPaths: string[]
     sessionNames: Record<string, string>
+    worktreeOwners?: Record<string, string>
   }): void {
     const projects = useOmpProjectsStore()
     const settings = useOmpSettingsStore()
+    if (snapshot.worktreeOwners) hydrateWorktreeOwners(snapshot.worktreeOwners)
     settings.activeWorkspace = snapshot.activeWorkspace
     projects.setProjectOrder(snapshot.projectOrder)
     projects.setPinnedSessions(snapshot.pinnedSessionIds)
@@ -160,5 +164,22 @@ describe('桌面侧栏账本注入', () => {
     applySidebar(snapshot)
     expect(projects.sidebarView).toBe('time')
     expect(projects.isGroupCollapsed('F:/work/omp')).toBe(true)
+  })
+
+  it('worktree 归属随账本下发：远程端按源项目归组', () => {
+    applySidebar({
+      ...snapshot,
+      worktreeOwners: { 'C:/Users/x/.omp/wt/main-abc': 'F:/work/omp' },
+    })
+    expect(worktreeOwnerOf('C:/Users/x/.omp/wt/main-abc')).toBe('F:/work/omp')
+  })
+
+  it('旧桌面端不带 worktreeOwners：保留已有归属，不清空', () => {
+    applySidebar({
+      ...snapshot,
+      worktreeOwners: { 'C:/Users/x/.omp/wt/main-abc': 'F:/work/omp' },
+    })
+    applySidebar(snapshot)
+    expect(worktreeOwnerOf('C:/Users/x/.omp/wt/main-abc')).toBe('F:/work/omp')
   })
 })

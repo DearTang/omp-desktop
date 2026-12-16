@@ -102,6 +102,9 @@ describe('前端错误结构化分类与限流', () => {
     expect(classifyTelemetryReason({ message: '端口 429 连接失败' })).toBe('network')
     expect(classifyTelemetryReason({ message: '上游返回 status 429' })).toBe('rate_limited')
     expect(classifyTelemetryReason({ message: 'Bearer sk-secret 鉴权失败 HTTP 401' })).toBe('auth')
+    expect(classifyTelemetryReason({ message: '配额响应缺少 data（code=Some(1000) msg=Some("身份验证失败。")）' })).toBe('auth')
+    expect(classifyTelemetryReason({ message: '上游认证失败：token 已失效' })).toBe('auth')
+    expect(classifyTelemetryReason({ message: "error: invalid path 'nul'" })).toBe('invalid_input')
     expect(classifyTelemetryReason('连接 https://secret.example 失败 (ECONNREFUSED)')).toBe('network')
     expect(classifyTelemetryReason(undefined, '推送失败：上游返回 HTTP 502 Bad Gateway')).toBe('server_error')
     expect(telemetryErrorHttpStatus(undefined, '推送失败：上游返回 HTTP 502 Bad Gateway')).toBe(502)
@@ -181,6 +184,33 @@ describe('前端错误结构化分类与限流', () => {
     now += 1_000
     report('window', extra)
     expect(send).toHaveBeenCalledTimes(3)
+  })
+
+  it('结构化错误码映射为受控 detail，未知 detail 被丢弃', () => {
+    const send = vi.fn()
+    let now = 3_000_000
+    const report = createTelemetryErrorLimiter(send, () => now)
+    report('invoke', {
+      command: 'quota_query_test',
+      code: 'QUOTA_AUTH_FAILED',
+      message: '配额响应缺少 data（code=Some(1000) msg=Some("身份验证失败。")）',
+    })
+    now += 2_000
+    report('invoke', {
+      command: 'git_checkpoint_snapshot',
+      code: 'GIT_INVALID_PATH',
+      detail: 'git_invalid_path',
+      message: "error: invalid path 'nul'",
+    })
+    now += 2_000
+    report('invoke', { command: 'list_project_dir', detail: 'file_probe_docs', message: '目录不存在或不可访问：docs' })
+    now += 2_000
+    report('invoke', { command: 'list_project_dir', code: 'FILE_MISSING_DIRECTORY', detail: 'raw/path/leak', message: '目录不存在或不可访问：docs' })
+    expect(send.mock.calls[0][0]).toMatchObject({ errorCode: 'QUOTA_AUTH_FAILED', detail: 'quota_auth', reason: 'auth' })
+    expect(send.mock.calls[1][0]).toMatchObject({ errorCode: 'GIT_INVALID_PATH', detail: 'git_invalid_path', reason: 'invalid_input' })
+    expect(send.mock.calls[2][0]).toMatchObject({ detail: 'file_probe_docs', reason: 'not_found' })
+    // 非法 detail 不落库，但可回退到 errorCode 推导出的受控值
+    expect(send.mock.calls[3][0]).toMatchObject({ detail: 'file_missing_directory' })
   })
 
   it('提取受控定位维度：errorType/errorCode/windowLabel/资源类别与 scheme', () => {

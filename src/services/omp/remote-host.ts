@@ -284,7 +284,8 @@ async function handleCmdRequest(frame: CmdRequestFrame): Promise<void> {
     }
     let result: unknown
     if (cmd === 'agent_start') {
-      const args = frame.args ?? {}
+      const rawArgs = (frame.args ?? {}) as Record<string, unknown>
+      const args: Record<string, unknown> = { ...rawArgs, disableAppControl: true }
       const tabId = typeof args.tabId === 'string' ? args.tabId.trim() : ''
       const cwd = typeof args.cwd === 'string' ? args.cwd : ''
       const resume = typeof args.resume === 'string' ? args.resume.trim() : ''

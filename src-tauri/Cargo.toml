@@ -138,6 +138,10 @@ windows-sys = { version = "0.61.2", features = [
     # perf.rs：进程命令行（NtQueryInformationProcess / ProcessCommandLineInformation），
     # 用来区分「应用自己」与「引擎替用户项目拉起的工具」
     "Wdk_System_Threading",
+    # window_material.rs：主窗口亚克力背景材质（DwmSetWindowAttribute）
+    "Win32_Graphics_Dwm",
+    # window_material.rs：Win10 降级按名解析 SetWindowCompositionAttribute
+    "Win32_System_LibraryLoader",
 ] }
 
 [profile.dev]

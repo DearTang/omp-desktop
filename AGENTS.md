@@ -71,6 +71,18 @@
 （✨新增 / 🛠️优化 / 🐛修复 / 🔒安全）。纯讨论 / 无代码变更不追加。
 打包流程见 `docs/packing.md`；`/omp-pack` 可触发。
 
+## 应用控制接口（模型直接操作应用）
+
+- 模型通过 `app_capabilities` / `app_call` 与 12 个高频 `app_*` 工具操作桌面应用，
+  实现位于 `src-tauri/src/app_actions.rs` / `app_domain.rs` / `app_state.rs` / `app_bridge.rs`，
+  规范与覆盖矩阵见 `docs/app-control.md` 与 `docs/app-control-matrix.md`。
+- **新增界面可操作功能必须同批提供对应动作**，或在 `docs/app-control.md` 的
+  「不开放清单」登记理由；界面与动作层调用同一实现，不允许界面成为唯一实现。
+- 动作是唯一授权点：参数校验、风险/敏感分级、桌面确认、密钥原生输入、脱敏审计都在
+  `app_actions`；应用控制内部命令在远程策略里一律 deny，且只挂桌面普通会话。
+- 定时任务 / 项目元数据 / 流程库编目的文件真相在
+  `~/.omp/agent/.ompdesktop/state/`，前端 store 不再持久化 localStorage（浏览器预览除外）。
+
 ## 真机测试清单
 
 - 自动化覆盖不到的真实桌面链路，完成改动时必须登记到 `docs/manual-qa.json`，再运行

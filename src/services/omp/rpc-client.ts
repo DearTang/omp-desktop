@@ -12,6 +12,7 @@ import { logError, logInfo, logWarn } from '@/services/logger'
 import { listenChannel, parseFrame } from '@/api/omp/bridge'
 import { sendAgentInput, setApprovalOverlay, setSessionAgentModelOverrides, startAgent, stopAgent } from '@/api/omp/commands'
 import type { OmpGoalState, OmpImageContent, OmpLoginProvider, OmpLogoutAccount, RawFrame } from '@/api/omp/types'
+import { isDictationFrame } from './dictation'
 import {
   applyCommands,
   applyFrame,
@@ -124,6 +125,8 @@ const SLOW_RPC_MS = 5_000
  * 所以给足余量；它已不在会话启动的关键路径上，超时只影响 `/` 补全清单。
  */
 const COMMANDS_TIMEOUT_MS = 30_000
+/** 听写启动超时：要等麦克风就绪，比普通命令短，比设备唤起长 */
+const DICTATION_START_TIMEOUT_MS = 15_000
 /**
  * 启动期模型/命令/统计刷新的兜底下发延时：首条用户输入写入管道后立即下发，
  * 没有用户输入的会话（打开历史会话）等这么久再发。
@@ -573,6 +576,12 @@ export class OmpSession {
    * 在输入框里做了别的打算。
    */
   onModelSwitched?: () => void
+
+  /**
+   * 语音听写帧回调（`dictation_state` / `dictation_transcript` / `dictation_end`）：
+   * omp 侧这三类帧绕过事件过滤直达宿主，不进转录，只喂给输入栏的听写状态。
+   */
+  onDictation?: (frame: RawFrame) => void
   /** 动态计算本会话子代理模型覆写（用于「同主模型」在启动后与切模型后热同步 overlay） */
   resolveAgentModelOverrides?: (activeModel: string) => Record<string, string>
   private lastAgentModelOverridesKey = ''
@@ -1115,6 +1124,11 @@ export class OmpSession {
     }
     if (frame.type === 'response' && typeof frame.id === 'string') {
       this.resolvePending(frame.id, frame)
+      return
+    }
+    // 听写帧是草稿通道：不进转录归并（applyFrame 会把它当未知帧丢掉），直接交给输入栏
+    if (isDictationFrame(frame)) {
+      this.onDictation?.(frame)
       return
     }
     // applyFrame 会把 agent_start 的 streaming 置 true，先取「是否从空闲进入新回合」
@@ -1740,6 +1754,23 @@ export class OmpSession {
   async exportHtml(outputPath: string): Promise<string> {
     const payload = await this.send('export_html', { outputPath })
     return typeof payload.path === 'string' ? payload.path : ''
+  }
+
+  /**
+   * 开始语音听写：omp 进程自己采本机麦克风，识别文本经 `dictation_*` 帧流回（见 onDictation），
+   * 只填草稿不发送。`dictation_start` 要等麦克风真正开始录才回响应，所以给短超时——
+   * 设备被占用或权限被拒时不能让按钮一直转。
+   */
+  async startDictation(captureId: string): Promise<void> {
+    await this.send('dictation_start', { captureId }, DICTATION_START_TIMEOUT_MS)
+  }
+
+  /** 停止听写；响应里的 `text` 是本次采集的完整文本 */
+  async stopDictation(): Promise<{ text: string; error?: string }> {
+    const payload = await this.send('dictation_stop')
+    const text = typeof payload.text === 'string' ? payload.text : ''
+    const error = typeof payload.error === 'string' && payload.error ? payload.error : undefined
+    return error ? { text, error } : { text }
   }
 
   /** 生成交接文档并就地压缩（omp RPC handoff；omp 侧拒绝流式中调用） */

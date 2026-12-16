@@ -93,3 +93,22 @@ export function systemPrefersDark(): boolean {
 export function normalizeThemeMode(value: unknown): ThemeMode {
   return value === 'light' || value === 'system' ? value : 'dark'
 }
+
+/* ---------- 窗口材质与磨砂强度 ---------- */
+
+/** 主窗口背景材质：不透明（默认）/ 纯透明 / Windows 亚克力（系统模糊）。 */
+export type WindowMaterial = 'opaque' | 'clear' | 'acrylic'
+
+/** 磨砂强度默认值（0-1）：透明模式下面板的基线遮盖浓度。 */
+export const WINDOW_FROST_DEFAULT = 0.45
+
+/** 持久化数据不可信：只认三个合法档位，其余回落不透明（存量观感不变）。 */
+export function normalizeWindowMaterial(value: unknown): WindowMaterial {
+  return value === 'clear' || value === 'acrylic' ? value : 'opaque'
+}
+
+/** 磨砂强度夹取到 0-1；非有限值回落默认值。 */
+export function clampWindowFrost(value: number): number {
+  if (!Number.isFinite(value)) return WINDOW_FROST_DEFAULT
+  return Math.min(1, Math.max(0, value))
+}

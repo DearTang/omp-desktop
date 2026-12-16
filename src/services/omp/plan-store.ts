@@ -26,12 +26,23 @@ import type { ChatMessage } from './transcript'
  * 但正文仍是「恢复后该继续执行什么」的唯一凭据。
  */
 export function latestPlanText(messages: readonly ChatMessage[]): string {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i]
-    if (message.role !== 'assistant' || !message.text) continue
-    const heading = PLAN_HEADINGS.map((item) => message.text.indexOf(item)).find((index) => index >= 0)
-    if (heading === undefined) continue
-    return message.text.slice(heading).trim()
+  // 按 user 切轮、轮内助手消息按顺序拼接：流中断重试续写时同一份计划跨多条消息，
+  // 只看标题所在的那条会丢掉续写部分。
+  const turns: string[][] = []
+  let current: string[] = []
+  for (const message of messages) {
+    if (message.role === 'user') {
+      turns.push(current)
+      current = []
+      continue
+    }
+    if (message.role === 'assistant' && message.text) current.push(message.text)
+  }
+  turns.push(current)
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const text = turns[i].join('\n')
+    const heading = PLAN_HEADINGS.map((item) => text.indexOf(item)).find((index) => index >= 0)
+    if (heading !== undefined) return text.slice(heading).trim()
   }
   return ''
 }

@@ -3,8 +3,8 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, watch } fro
 import { useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 import { useGlobalStore } from '@/stores/modules/global'
-import { isAuxWindow } from '@/api/omp/bridge'
-import { clampFontScale, clampSolidity } from '@/utils/appearance'
+import { isAuxWindow, isTauriRuntime } from '@/api/omp/bridge'
+import { clampFontScale, clampSolidity, clampWindowFrost, normalizeWindowMaterial } from '@/utils/appearance'
 import { useLocale } from '@/composables/useLocale'
 import { installWindowVisibility } from '@/composables/useWindowVisible'
 import { installPointerFocusGuard } from '@/composables/usePointerFocusGuard'
@@ -37,6 +37,8 @@ const {
   accentHue,
   uiSolidity,
   popupSolidity,
+  windowMaterial,
+  windowFrost,
   uiFontScale,
   cnMarketColor,
   motionEnabled,
@@ -55,6 +57,16 @@ const safeWallpaperUrl = computed(() =>
 )
 /** 壁纸固定铺在最底层；可见度交给内容框的界面实心度，避免两套透明度互相竞争。 */
 const wallpaperOpacity = computed(() => 1)
+
+/**
+ * 实际生效的窗口材质：辅助小窗、远程端和浏览器预览一律按不透明处理。
+ * 透明类材质只属于 Windows 桌面主窗口，不能让共享前端在远程端挂上透明样式。
+ */
+const activeWindowMaterial = computed(() => {
+  if (auxWindow || !isTauriRuntime()) return 'opaque' as const
+  return normalizeWindowMaterial(windowMaterial.value)
+})
+const transparentWindow = computed(() => activeWindowMaterial.value !== 'opaque')
 
 /**
  * 辅助小窗（悬浮球 / 悬浮面板 / 桌宠）固定暗色，不受主界面明暗影响。
@@ -108,7 +120,8 @@ function applyBackground(): void {
   // 辅助小窗没有壁纸层，但这个属性会把 --glass-bg-strong 换成透出档
   // （亮色 0.66 起、暗色 0.42 起）。透明 webview 上又禁了 backdrop-filter，
   // 结果只是让桌面内容原样透上来把卡片压薄——固定不透出。
-  html.dataset.translucent = !auxWindow && safeUrl ? '1' : '0'
+  // 窗口透明/亚克力档同样不进透出档：页面已经透到桌面，壁纸层会和它打架。
+  html.dataset.translucent = !auxWindow && !transparentWindow.value && safeUrl ? '1' : '0'
 }
 
 function applyAppearance(): void {
@@ -118,6 +131,10 @@ function applyAppearance(): void {
   // 小窗后面是任意桌面，越透越读不清。主题色相与字号仍跟随（不影响可读性）。
   html.style.setProperty('--ui-solidity', auxWindow ? '1' : String(clampSolidity(uiSolidity.value)))
   html.style.setProperty('--ui-popup-solidity', auxWindow ? '1' : String(clampSolidity(popupSolidity.value)))
+  // 窗口材质与磨砂强度：data 属性决定透明模式 token 覆盖（CSS），
+  // --window-frost 驱动透明模式下的表面遮盖浓度（不是系统模糊半径）。
+  html.dataset.windowMaterial = activeWindowMaterial.value
+  html.style.setProperty('--window-frost', String(clampWindowFrost(windowFrost.value)))
   // 字号缩放：旋钮是 myui 的 --fs-scale（v1.2.0 起七级阶梯都乘它，见 tokens.scss）。
   // 写在 html 内联样式上：内联优先级高于任何选择器，能压过 myui 在
   // `:root, html.dark` 的声明——若只写在 tokens.scss 的 :root 里，深色模式下会被
@@ -280,6 +297,28 @@ function migrateLegacyProseTheme(): void {
 
 const unregisterFontShortcuts: Array<() => void> = []
 
+let windowMaterialRequest = 0
+
+/**
+ * 把窗口材质同步给 Rust（仅桌面主窗口）。
+ * 失败（非 Windows / 系统不支持）时回退不透明并提示，避免界面停在声明透明却实际不透明的状态。
+ */
+async function syncWindowMaterial(): Promise<void> {
+  if (auxWindow || !isTauriRuntime()) return
+  const mode = activeWindowMaterial.value
+  const request = ++windowMaterialRequest
+  try {
+    const { setWindowMaterial } = await import('@/api/omp/commands')
+    await setWindowMaterial(mode, isDark.value)
+  } catch {
+    if (request !== windowMaterialRequest) return
+    if (mode !== 'opaque') {
+      globalStore.windowMaterial = 'opaque'
+      toast(t('settings.windowMaterialUnsupported'), { type: 'warning' })
+    }
+  }
+}
+
 /**
  * 启动自愈：旧版本把用户原图的 asset URL 直接存进 store，而 scope 不覆盖那些路径，
  * 每次启动都被 Rust 侧 403（用户看到「生效了、重启就失效」）。这里把 URL 解回
@@ -314,6 +353,7 @@ onMounted(() => {
   applyAppearance()
   applyMarketColorPreference(cnMarketColor.value)
   applyMotionPreference(motionEnabled.value)
+  void syncWindowMaterial()
   // 旧单值配置归位到明暗两侧，然后才按当前明暗应用
   migrateLegacyProseTheme()
   void applyProseTheme(currentProseTheme.value)
@@ -339,8 +379,9 @@ onBeforeUnmount(() => {
 watch(isDark, applyTheme)
 // 直接改 followSystemTheme（不经 setThemeMode）也要立刻对齐当前系统偏好
 watch(() => globalStore.followSystemTheme, syncSystemTheme)
-watch([backgroundMode, backgroundImage, backgroundOpacity], applyBackground)
-watch([accentHue, uiSolidity, popupSolidity, uiFontScale], applyAppearance)
+watch([backgroundMode, backgroundImage, backgroundOpacity, windowMaterial], applyBackground)
+watch([accentHue, uiSolidity, popupSolidity, uiFontScale, windowMaterial, windowFrost], applyAppearance)
+watch([windowMaterial, isDark], () => void syncWindowMaterial())
 watch(cnMarketColor, applyMarketColorPreference)
 watch(motionEnabled, applyMotionPreference)
 watch(currentProseTheme, (id) => void applyProseTheme(id))
@@ -378,7 +419,7 @@ watch(
   </el-config-provider>
   <Teleport to="body">
     <div
-      v-if="!auxWindow && backgroundMode === 'image' && safeWallpaperUrl"
+      v-if="!auxWindow && !transparentWindow && backgroundMode === 'image' && safeWallpaperUrl"
       class="app-wallpaper"
       :style="{ backgroundImage: `url(${JSON.stringify(safeWallpaperUrl)})`, opacity: String(wallpaperOpacity) }"
       aria-hidden="true"

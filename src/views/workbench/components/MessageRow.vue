@@ -26,7 +26,7 @@ import type { BrowserDetailsView, ToolCallView } from '@/services/omp/transcript
 import type { MessageCollapseState } from '@/services/omp/transcript-collapse'
 
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   message: ChatMessage
   /** 该消息结尾的轮小结（null = 不是挂点） */
   summary: TurnSummary | null
@@ -34,6 +34,11 @@ const props = defineProps<{
   busy: boolean
   /** 待确认的计划消息 id（本行命中时展示「执行/调整」按钮） */
   pendingPlanId: string | null
+  /**
+   * 本行是否是计划卡片挂点（消息流按轮计算后下发：轮末成功消息）。
+   * null（独立复用 / 单测未传）回落为本行自身含计划标题即挂。
+   */
+  planCard?: boolean | null
   /** 用户问题块挂载回调：父级用它登记锚点，供「历史问题」跳转 */
   registerQuestion?: (id: string, el: unknown) => void
   /**
@@ -79,7 +84,7 @@ const props = defineProps<{
   /** 虚拟滚动行卸载后保留的手动折叠选择 */
   collapseState?: MessageCollapseState
 
-}>()
+}>(), { planCard: null })
 
 const emit = defineEmits<{
   'plan-run': []
@@ -202,6 +207,9 @@ const {
  * 不在这里持有副本——消息行会被复用到别的会话（history id 重名），本地副本会串稿。
  */
 
+/** 是否渲染计划卡片：优先用消息流按轮下发的挂点判定，缺省回落本行自身 */
+const showPlanCard = computed(() => props.planCard ?? isPlanMessage(props.message))
+
 /**
  * 是否进入计划批注态（块可点 + 批注区可见）。
  *
@@ -214,7 +222,7 @@ const planPending = computed(
     props.planAnnotatable === true &&
     !props.hidePlanCard &&
     !props.busy &&
-    isPlanMessage(props.message) &&
+    showPlanCard.value &&
     props.pendingPlanId === props.message.id,
 )
 
@@ -367,7 +375,7 @@ async function clearNotes(): Promise<void> {
       :streaming="props.message.streaming"
       :annotatable="planPending"
       :noted-blocks="notedBlocks"
-      :fold-long-text="!isPlanMessage(props.message)"
+      :fold-long-text="!isPlanMessage(props.message) && !showPlanCard"
       :cwd="props.cwd"
       :remote-session="props.remoteSession"
       :controlled-collapsed="props.collapseState?.markdown"
@@ -410,7 +418,7 @@ async function clearNotes(): Promise<void> {
     <!-- 智能计划：模型主动出的实施计划 → 待确认卡片（确认/回复后按钮消失、徽标保留）。
          挂在正文**末尾**：计划动辄上百行，按钮顶在开头时正文要滚到底才看得见，
          确认与否都得先把计划读完才顺手。 -->
-    <div v-if="!props.hidePlanCard && isPlanMessage(props.message)" class="plan-card" :class="{ 'is-pending': props.pendingPlanId === props.message.id }">
+    <div v-if="!props.hidePlanCard && showPlanCard" class="plan-card" :class="{ 'is-pending': props.pendingPlanId === props.message.id }">
       <span class="plan-badge">
         <MyIcon name="Tickets" class="plan-badge-icon" />
         {{ t('omp.planBadge') }}

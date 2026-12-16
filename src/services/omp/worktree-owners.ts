@@ -11,7 +11,7 @@
  * - 别处创建的（omp CLI 的 `/wt`、旧版本历史会话）在扫盘后用
  *   `git worktree list` 反查补上——路径里的 hash 不可逆，只有 git 知道主检出。
  */
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
 import { gitWorktreeList } from '@/api/omp/commands'
 
 const STORAGE_KEY = 'omp-worktree-owners'
@@ -39,6 +39,8 @@ function looksLikeWorktree(path: string): boolean {
 
 /** 原始 worktree 路径 → 源仓库根 */
 const owners = reactive<Record<string, string>>(readOwners())
+/** 归属表变更代数：worktreeOwnerOf 读取它，新增/移除映射才能触发依赖它的 computed 重算 */
+const revision = ref(1)
 /** 归一化路径 → owners 的原始键：查找 O(1)，原始形态保留给记忆/显示用 */
 const index = new Map<string, string>()
 /** 反查过的路径：worktree 已删除 / 不是仓库时不重复跑 git */
@@ -93,14 +95,51 @@ function setOwner(worktreePath: string, sourceCwd: string): boolean {
   if (existing) delete owners[existing]
   owners[raw] = source
   index.set(norm, raw)
+  revision.value += 1
   return true
 }
 
 /** 会话 cwd 的归属项目路径；不是已知 worktree 时返回空串 */
 export function worktreeOwnerOf(path: string): string {
-  if (!path.trim()) return ''
+  if (!revision.value || !path.trim()) return ''
   const raw = index.get(normalizeOwnerPath(path))
   return raw ? owners[raw] ?? '' : ''
+}
+
+/** 账本快照：随远程侧栏账本下发，远端据此把 worktree 会话归到源项目 */
+export function worktreeOwnerEntries(): Record<string, string> {
+  return { ...owners }
+}
+
+/**
+ * 用桌面下发的归属表整体替换本地账本（远程端 applySidebar 调用）。
+ * 缺失的映射同步删除；内容没变则不触发响应式更新与 localStorage 写入。
+ */
+export function hydrateWorktreeOwners(entries: Record<string, string> | undefined | null): void {
+  if (!entries || typeof entries !== 'object') return
+  const next: Record<string, string> = {}
+  for (const [key, value] of Object.entries(entries)) {
+    const worktree = key.trim()
+    const source = typeof value === 'string' ? value.trim() : ''
+    if (!worktree || !source || sameWorkspacePath(worktree, source)) continue
+    next[worktree] = source
+  }
+  let changed = false
+  for (const key of Object.keys(owners)) {
+    if (next[key] !== undefined) continue
+    delete owners[key]
+    changed = true
+  }
+  for (const [key, value] of Object.entries(next)) {
+    if (owners[key] === value) continue
+    owners[key] = value
+    changed = true
+  }
+  if (!changed) return
+  trimToLimit()
+  rebuildIndex()
+  revision.value += 1
+  persist()
 }
 
 /** 该路径是否属于某个工作树（已知归属，或形态上就是 omp 的 worktree 目录） */
@@ -161,7 +200,10 @@ export function rekeyWorktreeOwners(oldPath: string, newPath: string): void {
     owners[key] = to
     changed = true
   }
-  if (changed) persist()
+  if (changed) {
+    revision.value += 1
+    persist()
+  }
 }
 
 /** 仅测试使用：清空内存与持久化状态 */
@@ -169,6 +211,7 @@ export function resetWorktreeOwnersForTest(): void {
   for (const key of Object.keys(owners)) delete owners[key]
   index.clear()
   attempted.clear()
+  revision.value += 1
   try {
     localStorage.removeItem(STORAGE_KEY)
   } catch {

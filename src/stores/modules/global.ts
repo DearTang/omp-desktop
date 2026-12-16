@@ -3,12 +3,13 @@ import piniaPersistConfig from '@/stores/helper/persist'
 import type { GlobalState } from '@/stores/interface'
 import { PROSE_THEME_SYSTEM } from '@/config/proseThemes'
 import type { AppearanceTheme } from '@/config/appearanceThemes'
-import { systemPrefersDark } from '@/utils/appearance'
+import { systemPrefersDark, WINDOW_FROST_DEFAULT } from '@/utils/appearance'
 import type { ThemeMode } from '@/utils/appearance'
 
 const PERSISTED_GLOBAL_KEYS = [
   'isDark', 'followSystemTheme', 'isCollapse', 'sidebarWidth', 'accordion', 'breadcrumb', 'tabs', 'footer', 'cnMarketColor',
   'backgroundMode', 'backgroundImage', 'backgroundOpacity', 'accentHue', 'uiSolidity', 'popupSolidity',
+  'windowMaterial', 'windowFrost',
   'uiFontScale', 'motionEnabled', 'shortcutBindings', 'proseThemeDark', 'proseThemeLight',
   'customProseThemes', 'appearanceThemes',
 ] as const
@@ -60,6 +61,10 @@ export const useGlobalStore = defineStore('myui-global', {
     uiSolidity: 0,
     /** 弹窗实心度 0-1（浮层：下拉/对话框/通知）；默认比界面更实，避免弹层文字被背后内容糊住 */
     popupSolidity: 0.5,
+    /** 主窗口背景材质：默认不透明，存量用户观感不变（透明档需显式开启） */
+    windowMaterial: 'opaque' as GlobalState['windowMaterial'],
+    /** 透明模式的磨砂强度（页面遮盖浓度 0-1） */
+    windowFrost: WINDOW_FROST_DEFAULT,
     /**
      * 界面字号缩放倍数（设置页「界面字号」滑杆，12-18px → 0.857-1.286 倍）。
      *

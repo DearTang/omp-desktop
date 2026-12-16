@@ -180,6 +180,11 @@ pub struct SidebarSnapshot {
     /// 与桌面「点进去看过就不提醒」同一口径
     #[serde(default)]
     pub handled_failures: std::collections::HashMap<String, i64>,
+    /// 会话级 worktree 目录 → 源仓库根（桌面 worktree-owners 账本）：远程端据此
+    /// 把 worktree 会话归到源项目。新桌面端恒发（含空表），远程端据此清掉旧映射；
+    /// 旧桌面端缺省时 serde default 为空表且远程端保留本地账本。
+    #[serde(default)]
+    pub worktree_owners: std::collections::HashMap<String, String>,
 }
 
 // ---------------------------------------------------------------- 桌面端 → relay
@@ -671,6 +676,10 @@ mod tests {
                 archived_project_paths: vec!["F:/work/old".into()],
                 session_names: names,
                 handled_failures: handled,
+                worktree_owners: std::collections::HashMap::from([(
+                    "C:/Users/x/.omp/wt/main-abc".to_string(),
+                    "F:/work/omp".to_string(),
+                )]),
             }),
         };
         let json = serde_json::to_string(&frame).unwrap();
@@ -692,6 +701,10 @@ mod tests {
             json.contains(r#""handledFailures":{"s2":1700000000000}"#),
             "{json}"
         );
+        assert!(
+            json.contains(r#""worktreeOwners":{"C:/Users/x/.omp/wt/main-abc":"F:/work/omp"}"#),
+            "{json}"
+        );
 
         let back: DesktopToRelay = serde_json::from_str(&json).unwrap();
         match back {
@@ -702,6 +715,7 @@ mod tests {
                 assert_eq!(sidebar.project_order.len(), 2);
                 assert_eq!(sidebar.pinned_session_ids, vec!["s1".to_string()]);
                 assert_eq!(sidebar.session_names["s1"], "MySQL 连接频繁失效");
+                assert_eq!(sidebar.worktree_owners["C:/Users/x/.omp/wt/main-abc"], "F:/work/omp");
             }
             other => panic!("不应变成 {other:?}"),
         }

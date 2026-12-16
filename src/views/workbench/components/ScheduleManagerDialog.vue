@@ -21,7 +21,9 @@ import {
 } from '@/components/MyUI'
 import { listOmpModels, pickFiles, pickFolder } from '@/api/omp/commands'
 import type { OmpModelInfo } from '@/api/omp/types'
-import { THINKING_LEVELS, useOmpSettingsStore } from '@/stores/modules/omp-settings'
+import { THINKING_LEVELS, useOmpSettingsStore, type ThinkingLevel } from '@/stores/modules/omp-settings'
+import { thinkingLevelsFor } from '@/services/omp/thinking-levels'
+import { parseThinkingSpec } from '@/services/omp/transcript'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { useOmpSchedulesStore, type ScheduleRunRecord, type ScheduleTask } from '@/stores/modules/omp-schedules'
@@ -194,14 +196,17 @@ watch(
     if (!open || !editing.value) return
     catalogLoading.value = true
     void listOmpModels(editing.value.cwd || settings.activeWorkspace || undefined)
-      .then((models) => {
-        catalog.value = models.map((model) => ({
-          id: model.id,
-          provider: model.provider,
-          name: model.name,
-          input: model.input,
-        }))
-      })
+        .then((models) => {
+          catalog.value = models.map((model) => ({
+            id: model.id,
+            provider: model.provider,
+            name: model.name,
+            input: model.input,
+            reasoning: model.reasoning,
+            // 目录通道的 thinking 是裸数组或对象（见 OmpCatalogModel），归一后再交给档位过滤
+            thinking: parseThinkingSpec(model.thinking),
+          }))
+        })
       .catch(() => undefined)
       .finally(() => {
         catalogLoading.value = false
@@ -231,11 +236,23 @@ function manageModels(): void {
   void router.push({ path: '/settings', query: { section: 'model' } })
 }
 
-const thinkingOptions = computed(() => [
-  { value: '', label: t('omp.schedModelDefault') },
-  // 档位名不翻译：与会话输入栏同口径（omp 上报的原始 effort 名）
-  ...THINKING_LEVELS.map((level) => ({ value: level, label: level })),
-])
+/**
+ * 档位选项跟随所选模型的 efforts（omp 上报的原始 effort 名，不翻译，与会话输入栏同口径）；
+ * 模型信息未就绪时回落全量表。已保存任务带着清单外的档位时保留该值，否则下拉只剩裸值。
+ */
+const thinkingOptions = computed(() => {
+  const selected = editing.value?.model
+  const info = selected
+    ? catalogModels.value.find((model) => (model.provider ? `${model.provider}/${model.id}` : model.id) === selected)
+    : undefined
+  const levels = [...(info ? thinkingLevelsFor(info) : THINKING_LEVELS)]
+  const current = editing.value?.thinking
+  if (current && !levels.includes(current as ThinkingLevel)) levels.unshift(current as ThinkingLevel)
+  return [
+    { value: '', label: t('omp.schedModelDefault') },
+    ...levels.map((level) => ({ value: level, label: level })),
+  ]
+})
 
 const modeOptions = CHAT_MODES.map((mode) => ({ value: mode, label: t(CHAT_MODE_META[mode].labelKey) }))
 

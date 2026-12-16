@@ -11,7 +11,7 @@
  * 面板说 70% 是黄、球说 70% 是绿这种事不允许发生。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { closeFloatPanel, floatPanelPinned, floatPanelReposition, hideFloatPanel, lastQuota, minimaxCreditSetFallback, minimaxCreditStatus, minimaxResetStatus, minimaxResetUse, openLoginCapture, quotaRefreshAll, zcodeResetIdempotencyKey, zcodeResetStatus, zcodeResetUse } from '@/api/omp/commands'
+import { closeFloatPanel, floatPanelPinned, floatPanelReposition, hideFloatPanel, lastQuota, minimaxCreditSetFallback, minimaxCreditStatus, minimaxResetStatus, minimaxResetUse, openLoginCapture, zcodeResetIdempotencyKey, zcodeResetStatus, zcodeResetUse } from '@/api/omp/commands'
 import { isTauriRuntime, listenChannel, emitChannelRequest } from '@/api/omp/bridge'
 import { MyTooltip, toast } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
@@ -109,16 +109,27 @@ function onPanelLeave(): void {
 const unlisten: Array<() => void> = []
 let disposed = false
 
-/** 手动刷新：Rust 侧查询全部启用的源并走同一条广播链，本面板靠 quota://updated 收数 */
 const refreshing = ref(false)
+let refreshTimeout: ReturnType<typeof setTimeout> | null = null
+function finishRefresh(): void {
+  if (refreshTimeout) {
+    clearTimeout(refreshTimeout)
+    refreshTimeout = null
+  }
+  refreshing.value = false
+}
+/**
+ * 手动刷新：交给主窗口的配额 store（`quota://refresh-requested`），不直接调 Rust
+ * `quota_refresh_all`。后者只读磁盘上的源配置，不掌握模型管理里已删除 / 禁用的供应商，
+ * 会把它们的配额重新广播回来，在面板上「复活」直到下一次过滤后的广播覆盖。
+ * 本面板靠 quota://updated 收数，收到即收掉转圈。
+ */
 function refreshNow(): void {
   if (refreshing.value) return
   refreshing.value = true
-  void quotaRefreshAll()
-    .catch(() => undefined)
-    .finally(() => {
-      refreshing.value = false
-    })
+  // 主窗口没有可查的源或查询失败时不产生 quota://updated，兜底收掉转圈
+  refreshTimeout = setTimeout(finishRefresh, 15_000)
+  void emitChannelRequest('quota://refresh-requested', {}).catch(finishRefresh)
 }
 
 /** 注册监听并登记退订句柄。
@@ -720,6 +731,7 @@ onMounted(async () => {
   // Rust emit 的事件：payload 即事件值本身（不是 { payload } 包装）
   void listenChannel('quota://updated', (payload) => {
     broadcast.value = (payload as unknown as QuotaBroadcast) ?? null
+    finishRefresh()
   }).then(track)
   // 从收起态重新打开：把浏览位置收回默认供应商（面板是 hide 而非销毁，
   // 上次手动切换的 selectedId 会留着，不重置就会「重开还停在上次看的那家」）
@@ -751,6 +763,7 @@ onBeforeUnmount(() => {
   unlisten.length = 0
   cancelHide()
   if (heightTimer) clearTimeout(heightTimer)
+  if (refreshTimeout) clearTimeout(refreshTimeout)
 })
 
 /** 重置时间：今天 HH:mm，跨天 MM-dd HH:mm */

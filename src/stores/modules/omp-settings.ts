@@ -13,7 +13,7 @@ import { readModelsConfig } from '@/api/omp/commands'
 import { isTauriRuntime } from '@/api/omp/bridge'
 import type { OmpCatalogModel, OmpCustomProvider } from '@/api/omp/types'
 
-export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto'
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'persistent' | 'auto'
 
 export const WORKBENCH_SIDEBAR_MIN_WIDTH = 220
 export const WORKBENCH_SIDEBAR_MAX_WIDTH = 420
@@ -41,12 +41,13 @@ export const MCP_LEGACY_MIGRATED_KEY = 'ompdesktop-mcp-legacy-migrated'
 
 /**
  * 全量思考等级表（兜底用）。顺序对齐 omp 的等级表：
- * `["minimal","low","medium","high","xhigh","max"]` + `off`（关闭思考，在 omp 侧走
- * 独立的 disableReasoning 开关而不是 effort 取值）。`auto` 也在此列（交给 omp 决定）。
+ * `["minimal","low","medium","high","xhigh","max","persistent"]` + `off`（关闭思考，在 omp 侧走
+ * 独立的 disableReasoning 开关而不是 effort 取值）。`persistent` 是 omp 19.6.0 起为长时任务
+ * 加的档（带可续期任务截止，目前只有部分 Codex 模型支持）。`auto` 也在此列（交给 omp 决定）。
  * 每个模型真正支持的子集由 omp 逐模型上报（`Model.thinking.efforts`），
  * 见 `services/omp/thinking-levels.ts`——不要拿这张全量表当所有模型的可选项。
  */
-export const THINKING_LEVELS: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto']
+export const THINKING_LEVELS: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent', 'auto']
 
 /**
  * 右侧详情窗口占比的上下界（百分比）。
@@ -658,6 +659,9 @@ export const useOmpSettingsStore = defineStore('ompdesktop-settings', {
         if (key.startsWith(`${id}/`)) delete this.modelProfiles[key]
       }
       if (this.activeSelector.startsWith(`${id}/`)) this.activeSelector = ''
+      // 目录快照还留着这家的模型时 liveProviderIds 会继续把它当存在，配额广播过滤不掉它：
+      // 删供应商后刷新配额仍能看到它「复活」。当场剔除，不等目录重拉。
+      this.modelCatalog = this.modelCatalog.filter((model) => model.provider?.trim() !== id.trim())
       // 默认配额供应商指向被删的这家时一并清掉，否则球/面板会一直显示「无数据」
       if (this.defaultQuotaProvider === id) this.defaultQuotaProvider = ''
       // 排序/隐藏记录一并清掉：同 id 重新添加时不该继承旧的展示位置

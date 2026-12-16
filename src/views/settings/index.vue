@@ -54,6 +54,7 @@ import {
   FONT_SIZE_MAX_PX,
   FONT_SIZE_MIN_PX,
   FONT_SIZE_STEP_PX,
+  clampWindowFrost,
   fontScaleToPx,
   normalizeThemeMode,
   percentToSolidity,
@@ -91,6 +92,7 @@ import ProjectsPanel from './components/ProjectsPanel.vue'
 import AboutUpdateSection from '@/views/workbench/components/AboutUpdateSection.vue'
 import OmpGcPanel from './components/OmpGcPanel.vue'
 import TelemetrySettings from './components/TelemetrySettings.vue'
+import AppControlPanel from './components/AppControlPanel.vue'
 
 defineOptions({ name: 'OmpSettings' })
 
@@ -409,7 +411,7 @@ onMounted(() => {
   void ensureModelCatalogFresh().catch(() => undefined)
 })
 
-const sectionKeys = ['basic', 'projects', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution', 'remoteDev', 'autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins', 'usage', 'remote', 'about'] as const
+const sectionKeys = ['basic', 'projects', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution', 'remoteDev', 'appControl', 'autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins', 'usage', 'remote', 'about'] as const
 type SectionKey = (typeof sectionKeys)[number]
 
 const activeKey = ref<SectionKey>('basic')
@@ -564,7 +566,7 @@ watch(
 
 type SearchableSettingsSection = SettingsSection & { searchTerms?: string[] }
 
-const sections = computed<SearchableSettingsSection[]>(() => [
+const allSections = computed<SearchableSettingsSection[]>(() => [
   { key: 'basic', label: t('omp.settingsBasic'), icon: 'FolderOpened', searchTerms: [t('omp.telemetryTitle'), t('omp.telemetryToggle'), 'telemetry'] },
   // 项目管理：集中登记 / 编辑 / 归档项目（侧栏只显示有会话或被登记的项目）
   { key: 'projects', label: t('omp.settingsProjects'), icon: 'Collection' },
@@ -577,6 +579,7 @@ const sections = computed<SearchableSettingsSection[]>(() => [
   // 2026-10-30 拆成独立分区。标签复用面板内那个词条，不新造一份。
   { key: 'evolution', label: t('omp.evolutionTitle'), icon: 'MagicStick' },
   { key: 'remoteDev', label: t('omp.remoteDev.title'), icon: 'Monitor' },
+  { key: 'appControl', label: t('omp.settingsAppControl'), icon: 'Setting' },
   { key: 'autoSwitch', label: t('omp.settingsAutoSwitch'), icon: 'Promotion' },
   { key: 'autoRetry', label: t('omp.autoRetryTitle'), icon: 'RefreshRight' },
   { key: 'prompts', label: t('omp.settingsPrompts'), icon: 'ChatLineSquare' },
@@ -600,9 +603,16 @@ const sections = computed<SearchableSettingsSection[]>(() => [
   { key: 'about', label: t('omp.settingsAbout'), icon: 'Document' },
 ])
 
+const sections = computed<SearchableSettingsSection[]>(() => {
+  const list = allSections.value
+  // 应用接口只在桌面端可用：远程端生产构建隐藏入口，避免点进去整页空白
+  if (import.meta.env.DEV || isTauriRuntime()) return list
+  return list.filter((section) => section.key !== 'appControl')
+})
+
 /** 左侧菜单分组（对齐 zcode-assistant 排版）：组标题不可点，仅做视觉分区 */
 const SECTION_GROUPS: Array<{ titleKey: 'omp.settingsGroupGeneral' | 'omp.settingsGroupAgent' | 'omp.settingsGroupData'; keys: SectionKey[] }> = [
-  { titleKey: 'omp.settingsGroupGeneral', keys: ['basic', 'projects', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution', 'remoteDev'] },
+  { titleKey: 'omp.settingsGroupGeneral', keys: ['basic', 'projects', 'appearance', 'terminal', 'shortcuts', 'model', 'context', 'evolution', 'remoteDev', 'appControl'] },
   { titleKey: 'omp.settingsGroupAgent', keys: ['autoSwitch', 'autoRetry', 'prompts', 'personas', 'ompConfig', 'subagents', 'mcp', 'skills', 'commands', 'hooks', 'tools', 'plugins'] },
   { titleKey: 'omp.settingsGroupData', keys: ['usage', 'remote', 'about'] },
 ]
@@ -766,6 +776,21 @@ const popupOpacityPercent = computed({
   get: () => solidityToPercent(globalStore.popupSolidity),
   set: (value: number) => {
     globalStore.popupSolidity = percentToSolidity(value)
+  },
+})
+
+/** 窗口材质选项（仅桌面主窗口显示；远程端与浏览器预览没有本地窗口） */
+const windowMaterialOptions = computed(() => [
+  { label: t('settings.windowMaterialOpaque'), value: 'opaque' },
+  { label: t('settings.windowMaterialClear'), value: 'clear' },
+  { label: t('settings.windowMaterialAcrylic'), value: 'acrylic' },
+])
+
+/** 磨砂强度：store 0-1 → 滑杆 0-100% */
+const windowFrostPercent = computed({
+  get: () => Math.round(clampWindowFrost(globalStore.windowFrost) * 100),
+  set: (value: number) => {
+    globalStore.windowFrost = clampWindowFrost(value / 100)
   },
 })
 
@@ -1650,6 +1675,38 @@ function backToWorkbench() {
           <p class="block-hint">{{ t('omp.todayUsageThemeHint') }}</p>
         </section>
 
+        <!-- 窗口材质：桌面主窗口专有（远程端 / 浏览器预览没有本地窗口，不渲染） -->
+        <section v-if="isTauriRuntime()" class="settings-block">
+          <h2 class="block-title">{{ t('settings.windowMaterialTitle') }}</h2>
+          <div class="field-row">
+            <span class="field-label">{{ t('settings.labelWindowMaterial') }}</span>
+            <div class="field-control">
+              <MySelect
+                v-model="globalStore.windowMaterial"
+                :options="windowMaterialOptions"
+                :aria-label="t('settings.labelWindowMaterial')"
+              />
+            </div>
+          </div>
+          <p class="block-hint mode-hint">{{ t(`settings.windowMaterialDesc_${globalStore.windowMaterial}`) }}</p>
+          <div v-if="globalStore.windowMaterial !== 'opaque'" class="field-row">
+            <span class="field-label">{{ t('settings.labelWindowFrost') }}</span>
+            <div class="field-control">
+              <MySlider
+                v-model="windowFrostPercent"
+                :min="0"
+                :max="100"
+                :step="5"
+                unit="%"
+                :aria-label="t('settings.labelWindowFrost')"
+                class="slider-control"
+              />
+            </div>
+          </div>
+          <p v-if="globalStore.windowMaterial !== 'opaque'" class="block-hint">{{ t('settings.windowFrostHint') }}</p>
+          <p class="block-hint">{{ t('settings.windowMaterialHint') }}</p>
+        </section>
+
         <!-- 桌面背景：模式 / 图片 / 强度，独立分区（毛玻璃的能量来源） -->
         <section class="settings-block">
           <h2 class="block-title">{{ t('settings.backgroundTitle') }}</h2>
@@ -1846,6 +1903,10 @@ function backToWorkbench() {
 
       <template v-if="activeKey === 'tools'">
         <ToolsPanel />
+      </template>
+
+      <template v-if="activeKey === 'appControl'">
+        <AppControlPanel />
       </template>
 
       <template v-if="activeKey === 'usage'">

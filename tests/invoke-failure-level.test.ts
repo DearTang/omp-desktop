@@ -93,6 +93,14 @@ describe('isExpectedFailure：失败性质判定', () => {
     expect(isExpectedFailure('agent_start', missing)).toBe(false)
   })
 
+  it('列不存在的项目子目录是预期性失败（文件树按空态/未拿到处理），其它失败仍是 ERROR', () => {
+    expect(isExpectedFailure('list_project_dir', '目录不存在或不可访问：docs')).toBe(true)
+    expect(isExpectedFailure('list_project_dir', '项目根目录不可访问：拒绝访问')).toBe(false)
+    expect(isExpectedFailure('list_project_dir', '路径指向项目根目录之外：C:/secret')).toBe(false)
+    // 只对 list_project_dir 生效，别的命令同样的缺失目录文案不降级
+    expect(isExpectedFailure('agent_start', '目录不存在或不可访问：docs')).toBe(false)
+  })
+
   it('daemon 探针超时与空输出是可选增强项失败', () => {
     expect(isExpectedFailure('omp_daemon_units', '读取 omp daemon 探针超时')).toBe(true)
     expect(isExpectedFailure('omp_daemon_units', 'omp daemon 探针未返回有效数据')).toBe(true)

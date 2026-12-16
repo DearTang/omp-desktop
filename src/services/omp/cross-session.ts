@@ -14,10 +14,16 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { useOmpProjectsStore, type ProjectMeta } from '@/stores/modules/omp-projects'
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { mirrorRemoteSession } from './remote-mirror'
+import { getSession } from './session-registry'
 import { logWarn } from '@/services/logger'
 
 const EVENT_STARTED = 'cross-session://started'
 const EVENT_AWAITING_UI = 'cross-session://awaiting-ui'
+
+export interface CrossSessionBridgeOptions {
+  /** 点击等待确认通知时打开目标会话（由宿主提供路由跳转） */
+  openSession?: (taskId: string, cwd: string) => void
+}
 
 interface LocalProjectSource {
   projects: Record<string, ProjectMeta>
@@ -55,7 +61,7 @@ function collectLocalProjects(source: LocalProjectSource): CrossSessionProjectEn
   return list
 }
 
-export async function startCrossSessionBridge(): Promise<() => void> {
+export async function startCrossSessionBridge(options: CrossSessionBridgeOptions = {}): Promise<() => void> {
   if (!isTauriRuntime()) return () => undefined
   const settingsStore = useOmpSettingsStore()
   const projectsStore = useOmpProjectsStore()
@@ -116,11 +122,19 @@ export async function startCrossSessionBridge(): Promise<() => void> {
     unlisteners.push(
       await listenChannel(EVENT_AWAITING_UI, (payload) => {
         const record = (payload ?? {}) as Record<string, unknown>
-        const title = String(record.title ?? '').trim() || String(record.cwd ?? '').trim()
+        const tabId = String(record.tabId ?? '').trim()
+        const cwd = String(record.cwd ?? '').trim()
+        const project = (cwd ? projectsStore.projectNameOf(cwd) : '') || cwd
+        const title = String(record.title ?? '').trim() || project
+        // 镜像会话迁移后的正式 id 才是侧栏/路由认的 taskId；拿不到退回 tabId
+        const taskId = (tabId ? getSession(tabId)?.state.status.sessionId : '') || tabId
         notify({
           title: i18n.global.t('omp.crossSessionAwaitingTitle'),
-          message: i18n.global.t('omp.crossSessionAwaitingDesc', { title }),
+          message: i18n.global.t('omp.crossSessionAwaitingDesc', { title, project }),
           type: 'warning',
+          ...(taskId && options.openSession
+            ? { onClick: () => options.openSession?.(taskId, cwd) }
+            : {}),
         })
       }),
     )

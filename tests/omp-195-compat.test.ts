@@ -43,12 +43,12 @@ function editTool(input: string, id = 't-sloppy'): ToolCallView {
 }
 
 describe('omp 19.5.1 桌面适配', () => {
-  it('建议版本同步为 19.5.1 且与远端 JSON 一致', () => {
+  it('建议版本同步为 19.7.0 且与远端 JSON 一致', () => {
     const remote = JSON.parse(readFileSync(resolve(process.cwd(), 'omp-recommended.json'), 'utf8')) as {
       recommendedOmpVersion: string
     }
-    expect(OMP_RECOMMENDED_VERSION).toBe('19.5.1')
-    expect(remote.recommendedOmpVersion).toBe('19.5.1')
+    expect(OMP_RECOMMENDED_VERSION).toBe('19.7.0')
+    expect(remote.recommendedOmpVersion).toBe('19.7.0')
   })
 
   it('sloppy 编辑载荷：解析多文件与引号路径，忽略转义行与 @@:end 之后内容', () => {
@@ -99,6 +99,32 @@ describe('omp 19.5.1 桌面适配', () => {
 
     const pureDelete = '@@:open a.ts\n@@:find\nx\n@@:rep\n'
     expect(countSloppyAddedLines(pureDelete)).toBe(0)
+  })
+
+  it('omp 19.7.0：sloppy 补丁可用 *** End Patch 收尾，收尾行不计新增行', () => {
+    const ended = '@@:open a.ts\n@@:find\nx\n@@:rep\nnew1\nnew2\n*** End Patch\n@@:open after/end.ts'
+    expect(countSloppyAddedLines(ended)).toBe(2)
+    expect(extractEditInputPaths(ended)).toEqual(['a.ts'])
+  })
+
+  it('sloppy 正文出现 Object.prototype 同名行时不会被误当终止行', () => {
+    const payload = [
+      '@@:open a.ts',
+      '@@:find',
+      'x',
+      '@@:rep',
+      'constructor',
+      'added',
+      '@@:open b.ts',
+      '@@:find',
+      'y',
+      '@@:rep',
+      'z',
+      '*** End Patch',
+      '@@:open after/end.ts',
+    ].join('\n')
+    expect(extractEditInputPaths(payload)).toEqual(['a.ts', 'b.ts'])
+    expect(countSloppyAddedLines(payload)).toBe(3)
   })
 
   it('兼容 historical_sloppy 与 hashline，拒绝普通 INI/HTTP 误判且显式 path 优先', () => {

@@ -134,6 +134,17 @@ const DENY: &[&str] = &[
     "cc_safety_net_open_gui",
     "cc_safety_net_create_proposal",
     // 遥测开关、安装标识与错误分类仅桌面本地可用
+    "app_state_status",
+    "app_state_load",
+    "app_state_save",
+    "app_state_migrate_legacy",
+    "app_state_release_lock",
+    "app_control_settings_get",
+    "app_control_settings_set",
+    "app_control_ui_resolve",
+    "app_control_ui_cancel",
+    "app_control_audit_tail",
+    "app_control_audit_clear",
     "telemetry_get",
     "telemetry_set",
     "telemetry_acknowledge",
@@ -143,6 +154,8 @@ const DENY: &[&str] = &[
     "desktop_activity_show",
     "desktop_activity_latest",
     "desktop_activity_hide",
+    // 主窗口背景材质：远程端没有本地窗口可设置
+    "set_window_material",
 ];
 
 const READ_PREFIX_WRITE: &[&str] = &[

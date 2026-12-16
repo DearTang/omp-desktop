@@ -18,11 +18,12 @@ import type { OmpSession } from './rpc-client'
 import { THINKING_LEVELS, type ThinkingLevel } from '@/stores/modules/omp-settings'
 
 /**
- * omp 的等级顺序表（实测 `gn = ["minimal","low","medium","high","xhigh","max"]`）。
- * 注意**不含 `off`**：`off` 在 omp 侧走独立的 `disableReasoning` 开关
- * （`setDisableReasoning(level === 'off')`），不是 effort 取值，所以校验清单里没有它。
+ * omp 的等级顺序表（实测 `gn = ["minimal","low","medium","high","xhigh","max"]`，
+ * 19.6.0 起末尾多一档 `persistent`）。注意**不含 `off`**：`off` 在 omp 侧走独立的
+ * `disableReasoning` 开关（`setDisableReasoning(level === 'off')`），不是 effort 取值，
+ * 所以校验清单里没有它。
  */
-export const OMP_EFFORT_ORDER: readonly ThinkingLevel[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+export const OMP_EFFORT_ORDER: readonly ThinkingLevel[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent']
 
 /** `off` 是跨模型通用的「关闭思考」开关（独立于 efforts） */
 export const THINKING_OFF: ThinkingLevel = 'off'

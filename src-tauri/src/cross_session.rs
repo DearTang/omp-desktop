@@ -653,6 +653,20 @@ async fn handle_start_session(
         return err_response(StatusCode::INTERNAL_SERVER_ERROR, error);
     }
 
+    // 标题写入会话文件：否则侧栏按空标题槽显示「未命名会话」，通知里的 title 在侧栏找不到。
+    // send_agent_line 持 stdin 锁并阻塞写管道，必须放到专用线程，不能占住 async worker。
+    let title_runtime = Arc::clone(&runtime);
+    let title_tab = tab_id.clone();
+    let title_text = title.clone();
+    let title_result = tauri::async_runtime::spawn_blocking(move || {
+        send_set_session_name(&title_runtime, &title_tab, &title_text)
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("标题写入任务异常：{error}")));
+    if let Err(error) = title_result {
+        log::warn!("跨项目会话写入标题失败（不影响会话运行）tab={tab_id}：{error}");
+    }
+
     let first_message = req.message.trim().to_string();
     if first_message.is_empty() {
         return json_response(
@@ -824,6 +838,37 @@ fn acquire_waiter<'a>(
     Ok((WaiterGuard { session }, rx))
 }
 
+/// 真正需要用户在目标会话里应答的 UI 请求方法。
+/// 与前端 `src/services/omp/transcript.ts` 的交互类型（`UI_KINDS`）保持一致；
+/// `setStatus`/`setWidget`/`setTitle`/`setApproval`/`set_editor_text`/`cancel` 等
+/// 静默帧与 `notify`/`open_url` 都会由宿主自动应答，不算等待确认。
+fn is_interactive_ui_method(method: &str) -> bool {
+    matches!(
+        method,
+        "ask" | "form" | "confirm" | "select" | "input" | "editor"
+    )
+}
+
+fn send_set_session_name(
+    runtime: &BridgeRuntime,
+    tab_id: &str,
+    name: &str,
+) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let req_id = format!("cross-title-{}", TURN_SEQ.fetch_add(1, Ordering::SeqCst));
+    let payload = serde_json::to_string(&json!({
+        "id": req_id,
+        "type": "set_session_name",
+        "name": trimmed
+    }))
+    .map_err(|err| format!("序列化 set_session_name 失败：{err}"))?;
+    let registry = runtime.app.state::<AgentRegistry>();
+    send_agent_line(registry.inner(), tab_id, &payload)
+}
+
 fn wait_session_ready(
     runtime: &BridgeRuntime,
     session: &ManagedCrossSession,
@@ -934,7 +979,7 @@ fn execute_turn(
                             .or_else(|| value.get("kind"))
                             .and_then(Value::as_str)
                             .unwrap_or("request");
-                        if method != "notify" && method != "open_url" {
+                        if is_interactive_ui_method(method) {
                             awaiting_ui = true;
                             let _ = runtime.app.emit_to(
                                 "main",
@@ -1264,5 +1309,26 @@ mod tests {
         assert!(!is_terminal_agent_end(&json!({"type": "agent_end", "awaitingAsyncWork": true})));
         assert!(is_terminal_agent_end(&json!({"type": "agent_end", "isTerminal": true})));
         assert!(is_terminal_agent_end(&json!({"type": "agent_end"})));
+    }
+
+    #[test]
+    fn 仅交互类ui请求视为等待确认() {
+        for method in ["ask", "form", "confirm", "select", "input", "editor"] {
+            assert!(is_interactive_ui_method(method), "应视为交互请求：{method}");
+        }
+        for method in [
+            "notify",
+            "open_url",
+            "setStatus",
+            "setWidget",
+            "setTitle",
+            "setApproval",
+            "set_editor_text",
+            "cancel",
+            "request",
+            "",
+        ] {
+            assert!(!is_interactive_ui_method(method), "不应视为交互请求：{method}");
+        }
     }
 }

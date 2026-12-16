@@ -127,6 +127,16 @@ describe('模型档案与供应商管理', () => {
     expect(store.resolvedModel).toBe('')
   })
 
+  it('删除自定义供应商时同步剔除目录快照里的条目（配额过滤依赖 liveProviderIds）', () => {
+    const store = useOmpSettingsStore()
+    store.upsertProvider(provider('my-gateway'))
+    store.applyModelCatalog([catalogModel('deepseek-chat', 'my-gateway'), catalogModel('gpt-5', 'openai')])
+
+    store.removeProvider('my-gateway')
+
+    expect(store.modelCatalog.map((model) => model.selector)).toEqual(['openai/gpt-5'])
+  })
+
   /**
    * 目录快照的失效标记：模型面板落盘后调 invalidateModelCatalog 把时间戳归零，
    * 欢迎页/设置页据此判定「该重拉了」。**归零而非清空**——清空会让选择器在

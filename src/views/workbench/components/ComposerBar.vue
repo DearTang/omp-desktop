@@ -47,6 +47,9 @@ import { parsePromptSequence } from '@/utils/prompt-sequence'
 import { QueueConsolidationError, mergedQueueText, type ConsolidationGroup } from '@/utils/queue-consolidation'
 import { QueueBtwBusyError, consolidateQueueTasks, consolidateQueueTasksViaBtw } from '@/services/omp/queue-consolidator'
 import { isUnknownCommandError } from '@/services/omp/rpc-client'
+import { isTauriRuntime } from '@/api/omp/bridge'
+import { insertDictationText } from '@/services/omp/dictation'
+import { useDictation } from './use-dictation'
 import { OneshotError } from '@/services/omp/oneshot'
 import { fallbackSlashCommands } from '@/services/omp/skill-commands'
 import { useNow } from '@/composables/useNow'
@@ -55,7 +58,7 @@ import { useSticky } from '@/composables/useSticky'
 import { useViewActive } from '@/composables/useViewActive'
 import { formatDurationLong } from '@/services/omp/turn-stats'
 import type { OmpSession, StreamBehavior } from '@/services/omp/rpc-client'
-import { hasLiveWork } from '@/services/omp/session-registry'
+import { hasLiveWork, isSessionBusy } from '@/services/omp/session-registry'
 import AppImageViewer from '@/components/AppImageViewer.vue'
 import SlashCommandMenu from './SlashCommandMenu.vue'
 import ComposerTextarea from './ComposerTextarea.vue'
@@ -169,6 +172,27 @@ const extras = useComposerExtras()
 const remoteSession = computed(() => !!props.session?.remoteHostId || props.session?.backend === 'hermes')
 
 const draft = ref('')
+
+/* ---------- 语音听写（omp 采麦克风，识别文本只落草稿） ---------- */
+
+/**
+ * 只在桌面端的本地 omp 会话上出现：omp 采的是它所在机器的麦克风，远程端 / SSH 远端
+ * 会话上开听写，录到的是另一台设备的声音。
+ */
+const dictationAvailable = computed(() => !remoteSession.value && props.session?.backend === 'omp' && isTauriRuntime())
+const dictation = useDictation({
+  session: () => props.session,
+  applyText: (text) => {
+    const at = Math.min(Math.max(0, cursorPos.value ?? draft.value.length), draft.value.length)
+    const next = insertDictationText(draft.value, at, text)
+    draft.value = next.draft
+    cursorPos.value = next.caret
+    void nextTick(() => {
+      inputRef.value?.focus()
+      inputRef.value?.setCaret(next.caret)
+    })
+  },
+})
 
 /* ---------- prompt 历史（↑/↓ 召回，Ctrl+↑ 选择器） ---------- */
 
@@ -691,6 +715,14 @@ const viewActive = useViewActive()
  */
 const turnRunning = computed(() => hasLiveWork(props.session))
 
+/** 手动 /refresh 的禁用口径：与自动路径一致，忙碌、等待自动重试或已退出的会话都跳过 */
+const refreshConfigBlocked = computed(() => {
+  const session = props.session
+  if (!session || session.isDisposed) return true
+  const status = session.state.status
+  return status.exitCode != null || isSessionBusy(session) || status.lastRunFailed === true
+})
+
 /**
  * 粘性：轮与轮之间有工具调用间隙，turnRunning 会瞬间翻假。
  * 直接绑 useNow 会让计时器在间隙里停表、恢复时又跳一下（见 useNow 的宽限期说明），
@@ -820,6 +852,12 @@ const moreItems = computed<ComposerMoreItem[]>(() => {
     { key: 'memories', label: t('omp.sessionRulePanelTitle'), icon: 'Collection', badge: attachedRuleCount.value || undefined },
     { key: 'save-flow', label: t('omp.flowSaveCurrent'), icon: 'Star' },
     {
+      key: 'refresh-config',
+      label: t('omp.applyHeldConfig'),
+      icon: 'Refresh',
+      disabled: refreshConfigBlocked.value,
+    },
+    {
       key: 'max-cost',
       label: t('omp.maxCostTitle'),
       icon: 'Histogram',
@@ -852,10 +890,30 @@ function onMoreAction(key: string): void {
     emit('open-memories')
   } else if (key === 'save-flow') {
     emit('save-flow')
+  } else if (key === 'refresh-config') {
+    void refreshHeldConfig()
   } else if (key === 'max-cost') {
     void changeMaxCost()
   } else if (key === 'goal') {
     goalOpen.value = true
+  }
+}
+
+/**
+ * 手动应用挂起的设置变更（omp 19.7.0 的 `/refresh`）：命令结果留在消息流里，不静默，
+ * 「没有需要应用的变更」也要让用户看见。旧版 omp 不认这条命令，提示而不是报错。
+ */
+async function refreshHeldConfig(): Promise<void> {
+  const session = props.session
+  if (!session || refreshConfigBlocked.value) return
+  try {
+    await session.prompt('/refresh', 'followUp')
+  } catch (error) {
+    if (isUnknownCommandError(error)) {
+      toast(t('omp.applyHeldConfigUnsupported'), { type: 'warning' })
+      return
+    }
+    toast(t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) }), { type: 'error' })
   }
 }
 
@@ -2176,10 +2234,32 @@ defineExpose({
       />
     </div>
 
+    <div v-if="dictation.active.value" class="dictation-preview" aria-live="polite">
+      {{ dictation.state.value.preview || t('omp.dictationListening') }}
+    </div>
+
     <div ref="controlsRef" class="composer-controls" :class="{ 'is-collapsed': controlsCollapsed }">
       <MyTooltip v-if="!remoteSession" :content="t('omp.attachFiles')" placement="top">
         <button type="button" class="tool-btn" :aria-label="t('omp.attachFiles')" :disabled="optimizing" @click="extras.attach">
           <MyIcon name="Plus" />
+        </button>
+      </MyTooltip>
+
+      <MyTooltip
+        v-if="dictationAvailable"
+        :content="dictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')"
+        placement="top"
+      >
+        <button
+          type="button"
+          class="tool-btn dictation-btn"
+          :class="{ 'is-dictating': dictation.active.value }"
+          :aria-label="dictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')"
+          :aria-pressed="dictation.active.value"
+          :disabled="!props.session || props.session.state.status.exited || optimizing"
+          @click="dictation.toggle"
+        >
+          <MyIcon name="VoiceWave" />
         </button>
       </MyTooltip>
 
@@ -2825,6 +2905,23 @@ defineExpose({
     color: var(--text-disabled);
     cursor: not-allowed;
   }
+}
+
+/* 语音听写进行中：按钮点亮主题色（同 goal-btn.is-active），输入框下方一行实时预览 */
+.tool-btn.dictation-btn.is-dictating {
+  color: var(--accent);
+}
+
+.dictation-preview {
+  min-height: 1.5em;
+  margin: 0 $space-3 $space-2;
+  padding: $space-1 $space-2;
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: $fs-sm;
+  font-style: italic;
+  overflow-wrap: anywhere;
 }
 
 /* 行首附件钮与同行图标按钮同形：透明无框、hover 才浮出底色。

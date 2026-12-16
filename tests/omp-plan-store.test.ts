@@ -54,6 +54,15 @@ describe('latestPlanText（从消息流取计划正文）', () => {
     )
   })
 
+  it('重试续写跨多条助手消息时合并整轮正文（不丢续写部分）', () => {
+    const messages = [
+      message('user', '出个计划'),
+      message('assistant', '分析……\n\n## 实施计划\n1. 加表', 'm-fail'),
+      message('assistant', '2. 加接口\n3. 加页面', 'm-ok'),
+    ]
+    expect(latestPlanText(messages)).toBe('## 实施计划\n1. 加表\n2. 加接口\n3. 加页面')
+  })
+
   it('没有计划、或只有用户消息里提到标题时返回空串', () => {
     expect(latestPlanText([])).toBe('')
     expect(latestPlanText([message('user', '## 实施计划 是什么意思？')])).toBe('')

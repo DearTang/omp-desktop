@@ -639,6 +639,46 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string, noSes
     later(10100, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
     return
   }
+  // 指令块剧本：点名「指令块」→ 流式输出 ::: 提示块 / 折叠块 / diff 围栏，验证块在
+  // 未收尾时按原文显示、收尾行到了成块（见 services/omp/markdown.ts 的指令块规则）。
+  if (message.includes('指令块')) {
+    frame(tabId, { type: 'agent_start' })
+    frame(tabId, { type: 'message_start', message: { id: 'm-blocks', role: 'assistant' } })
+    const text = [
+      '三个风险点：',
+      '',
+      ':::warning 需要先确认',
+      '- `session-changes.ts` 的终止行集合要覆盖 `*** End Patch`',
+      '- 旧会话仍含 `@@:end`，保留兼容解析',
+      ':::',
+      '',
+      ':::tip 可以直接升级',
+      '建议版本升到 19.7.0 前先跑一遍 P0 三项。',
+      ':::',
+      '',
+      ':::details 完整日志',
+      '```text',
+      '::: 这行在代码块里，不是收尾',
+      '```',
+      ':::',
+      '',
+      '```diff src/config/ompInstall.ts',
+      "--- a/ompInstall.ts\n+++ b/ompInstall.ts\n-  '19.5.1'\n+  '19.7.0'",
+      '```',
+    ].join('\n')
+    const chunks = text.match(/[\s\S]{1,48}/g) ?? []
+    chunks.forEach((delta, index) =>
+      later(80 + index * 60, () => frame(tabId, { type: 'message_update', message: { id: 'm-blocks' }, data: { type: 'text_delta', delta } })),
+    )
+    later(140 + chunks.length * 60, () => {
+      frame(tabId, {
+        type: 'message_end',
+        message: { id: 'm-blocks', role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text }] },
+      })
+      frame(tabId, { type: 'agent_end', isTerminal: true })
+    })
+    return
+  }
   // 中断回复：验证 19.4.1 interrupted 标记与旧 stopReason 的兼容展示
   if (message.includes('中断回复')) {
     frame(tabId, { type: 'agent_start' })
@@ -1076,7 +1116,11 @@ let MOCK_OMP_ENTRIES: EventPayload[] = [
   { key: 'theme.light', tab: 'appearance', kind: 'string', options: [], value: '', set: false, redacted: false },
   { key: 'symbolPreset', tab: 'appearance', kind: 'enum', options: ['unicode', 'nerd', 'ascii'], value: 'nerd', set: true, redacted: false },
   { key: 'colorBlindMode', tab: 'appearance', kind: 'boolean', options: [], value: 'false', set: true, redacted: false },
-  { key: 'display.showTokenUsage', tab: 'appearance', kind: 'boolean', options: [], value: '', set: false, redacted: false },
+  { key: 'display.usage.enabled', tab: 'appearance', kind: 'boolean', options: [], value: 'true', set: false, redacted: false },
+  { key: 'display.usage.items', tab: 'appearance', kind: 'array', options: [], value: '["turn.time","turn.tokens","turn.cost"]', set: false, redacted: false },
+  { key: 'context.applyToolChangesImmediately', tab: 'context', kind: 'boolean', options: [], value: 'false', set: false, redacted: false },
+  { key: 'images.evictionStep', tab: 'context', kind: 'number', options: [], value: '25', set: false, redacted: false },
+  { key: 'providers.geminiStreamToolArguments', tab: 'internal', kind: 'boolean', options: [], value: 'false', set: false, redacted: false },
   { key: 'tui.maxInlineImages', tab: 'appearance', kind: 'number', options: [], value: '8', set: true, redacted: false },
   { key: 'statusLine.leftSegments', tab: 'appearance', kind: 'array', options: [], value: '["vim","model"]', set: true, redacted: false },
   { key: 'edit.mode', tab: 'files', kind: 'enum', options: ['apply_patch', 'hashline', 'patch', 'replace', 'sloppy', 'magic', 'none'], value: 'sloppy', set: true, redacted: false },

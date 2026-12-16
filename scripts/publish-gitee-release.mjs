@@ -38,6 +38,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseManifest, verifyManifestSignature } from '../deploy/remote-relay/web-signature.mjs'
+import { uploadSourcemaps } from './upload-sourcemaps.mjs'
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
 const ROOT = resolve(dirname(SCRIPT_PATH), '..')
@@ -683,6 +684,8 @@ async function main(argv = process.argv.slice(2)) {
   const metadata = await validateBuildMetadata({ root: ROOT, version, installerPath: asset })
   // 上传安装器之前先完成网页包校验，避免同源性失败时已创建 release 或上传附件。
   const webBundle = await buildWebBundle(version, { desktopOnly })
+  // 发布闸门：没有把该 buildId 的 SourceMap 归档送到 OmniDo 之前，不创建 release。
+  await uploadSourcemaps({ root: ROOT, buildId: metadata.buildId, includeMobile: Boolean(webBundle) })
 
   console.log(`本地发布预检通过：${version}，buildId=${metadata.buildId}`)
   console.log(`发布资产：${asset}`)

@@ -480,6 +480,29 @@ describe('智能计划 ↔ 对话模式联动', () => {
     await flushPromises()
     wrapper.unmount()
   })
+
+  it('失败重试续写：待确认卡片挂在轮末成功消息，不挂在含标题的失败半截消息上', { timeout: 30_000 }, async () => {
+    const { wrapper, session } = await mountSession('plan-retry-resume')
+    // 流中断：失败半截消息已带计划标题，此时不能出现待确认按钮
+    session.state.messages.push({
+      id: 'm-fail', role: 'assistant', text: '## 实施计划\n\n1. 第一步', thinking: '', tools: [], streaming: false, stopReason: 'error',
+    } satisfies ChatMessage)
+    await flushPromises()
+    expect(wrapper.find('.plan-card').exists(), '失败半截消息不应挂计划卡片').toBe(false)
+
+    // 重试续写成功：新消息不再重复标题，卡片必须挂到这条轮末消息末尾
+    session.state.messages.push({
+      id: 'm-ok', role: 'assistant', text: '2. 第二步', thinking: '', tools: [], streaming: false, stopReason: 'stop',
+    } satisfies ChatMessage)
+    await flushPromises()
+    const cards = wrapper.findAll('.plan-card')
+    expect(cards).toHaveLength(1)
+    const hostRow = cards[0].element.closest('.assistant-row')
+    expect(hostRow?.textContent ?? '').toContain('第二步')
+    expect(hostRow?.textContent ?? '').not.toContain('第一步')
+    expect(cards[0].findAll('button')).toHaveLength(2)
+    wrapper.unmount()
+  })
 })
 
 /* ---------- 欢迎页草稿持久化 ----------

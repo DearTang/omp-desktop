@@ -55,6 +55,13 @@ function decodeQuotedPath(raw: string): string | undefined {
   return trimmed
 }
 
+/**
+ * sloppy 载荷的终止行。`@@:end` 只出现在 19.7.0 之前的历史会话里（新版 edit 已拒绝该
+ * 标记），`*** End Patch` 是 19.7.0 起允许的收尾行；终止行之后的内容不属于本次编辑，
+ * 不能被计成新增行，也不能再从里面提取目标路径。
+ */
+const SLOPPY_TERMINATORS: Record<string, true> = { '@@:end': true, '*** End Patch': true }
+
 function sloppyOpenPath(line: string): string | undefined {
   if (!line.startsWith('@@:open ')) return undefined
   const raw = line.slice(8).trim()
@@ -93,7 +100,7 @@ export function extractEditInputPaths(input: string): string[] {
   if (dialect === 'sloppy') {
     for (const rawLine of text.split('\n')) {
       const line = rawLine.replace(/\r$/, '')
-      if (line === '@@:end') break
+      if (Object.hasOwn(SLOPPY_TERMINATORS, line.trimEnd())) break
       if (line.startsWith('@@:open ')) push(sloppyOpenPath(line))
     }
     return out
@@ -137,7 +144,7 @@ export function countSloppyAddedLines(input: string): number {
   let count = 0
   for (const rawLine of text.split('\n')) {
     const line = rawLine.replace(/\r$/, '')
-    if (line === '@@:end') break
+    if (Object.hasOwn(SLOPPY_TERMINATORS, line.trimEnd())) break
     if (/^@@:(?:rep|repn|before|after)$/.test(line)) {
       inAdded = true
       continue

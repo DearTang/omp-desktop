@@ -35,6 +35,8 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(300);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(600);
 /// 合并 / 变基：大仓库重放几十个提交可能超过普通写命令的 60s
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
+/// 检查点快照：大仓库全量 `git add -A` 在 Windows 上常超过普通写命令的 60s
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(180);
 /// stdout 采集上限。status 在超大仓库可能上百 MB，截断比撑爆内存合理
 const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// 单个 diff 正文回给前端的行数上限：超出只给头部并标记 truncated
@@ -1174,10 +1176,11 @@ fn git_status_impl(cwd: Option<String>) -> Result<GitStatus, String> {
 }
 
 #[tauri::command]
-pub async fn git_status(cwd: Option<String>) -> Result<GitStatus, String> {
+pub async fn git_status(cwd: Option<String>) -> Result<GitStatus, crate::command_error::CommandError> {
     tauri::async_runtime::spawn_blocking(move || git_status_impl(cwd))
         .await
-        .map_err(|e| format!("读取 git 状态任务异常：{e}"))?
+        .map_err(|e| crate::command_error::CommandError::git(format!("读取 git 状态任务异常：{e}")))?
+        .map_err(crate::command_error::CommandError::git)
 }
 
 /// include_remote=true 时一并列出 `refs/remotes/*`（`origin/HEAD` 之类的符号引用已过滤）。
@@ -1212,11 +1215,12 @@ fn git_branches_impl(
 pub async fn git_branches(
     cwd: Option<String>,
     include_remote: Option<bool>,
-) -> Result<Vec<GitBranchEntry>, String> {
+) -> Result<Vec<GitBranchEntry>, crate::command_error::CommandError> {
     let include_remote = include_remote.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || git_branches_impl(cwd, include_remote))
         .await
-        .map_err(|e| format!("读取 git 分支任务异常：{e}"))?
+        .map_err(|e| crate::command_error::CommandError::git(format!("读取 git 分支任务异常：{e}")))?
+        .map_err(crate::command_error::CommandError::git)
 }
 
 fn git_log_impl(
@@ -1877,10 +1881,11 @@ pub async fn git_diff(
     cwd: Option<String>,
     path: String,
     section: String,
-) -> Result<GitDiffResult, String> {
+) -> Result<GitDiffResult, crate::command_error::CommandError> {
     tauri::async_runtime::spawn_blocking(move || git_diff_impl(cwd, path, section))
         .await
-        .map_err(|e| format!("读取差异任务异常：{e}"))?
+        .map_err(|e| crate::command_error::CommandError::git(format!("读取差异任务异常：{e}")))?
+        .map_err(crate::command_error::CommandError::git)
 }
 
 fn git_branch_changes_impl(cwd: Option<String>) -> Result<Vec<GitFileChange>, String> {
@@ -1926,10 +1931,11 @@ fn git_branch_changes_impl(cwd: Option<String>) -> Result<Vec<GitFileChange>, St
 }
 
 #[tauri::command]
-pub async fn git_branch_changes(cwd: Option<String>) -> Result<Vec<GitFileChange>, String> {
+pub async fn git_branch_changes(cwd: Option<String>) -> Result<Vec<GitFileChange>, crate::command_error::CommandError> {
     tauri::async_runtime::spawn_blocking(move || git_branch_changes_impl(cwd))
         .await
-        .map_err(|e| format!("读取分支对比任务异常：{e}"))?
+        .map_err(|e| crate::command_error::CommandError::git(format!("读取分支对比任务异常：{e}")))?
+        .map_err(crate::command_error::CommandError::git)
 }
 
 // ---------------------------------------------------------------- 丢弃与推送
@@ -2249,6 +2255,21 @@ fn git_checkpoint_snapshot_impl(cwd: Option<String>, name: String) -> Result<Str
     git_checkpoint_snapshot_with_kind(cwd, name, "change")
 }
 
+/// 从 `git add` 失败输出里提取 Windows 保留名等非法路径（`error: invalid path '<path>'`）。
+fn invalid_paths_in_git_output(output: &GitOutput) -> Vec<String> {
+    output
+        .stderr
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("error: invalid path '")
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .filter(|path| !path.is_empty() && !path.chars().any(|ch| ch.is_control()))
+        .map(str::to_string)
+        .collect()
+}
+
 fn git_checkpoint_snapshot_with_kind(
     cwd: Option<String>,
     name: String,
@@ -2313,20 +2334,37 @@ fn git_checkpoint_snapshot_with_kind(
                 }
             }
         }
-        let add = run_git_env(
-            &{
-                let mut args = args_of(&["add", "-A", "--"]);
-                args.push(pathspec);
-                args
-            },
-            &repo.root,
-            WRITE_TIMEOUT,
-            &envs,
-        )?;
+        // Windows 上名为 `nul` 的保留名文件会让 `git add -A` 整批失败：按报错路径逐个
+        // 加 exclude 重试，跳过非法文件名而不是让整个检查点功能瘫痪。
+        let mut invalid_paths: Vec<String> = Vec::new();
+        let mut add = {
+            let mut args = args_of(&["add", "-A", "--"]);
+            args.push(pathspec.clone());
+            run_git_env(&args, &repo.root, CHECKPOINT_TIMEOUT, &envs)?
+        };
+        for _ in 0..8 {
+            if add.code == Some(0) {
+                break;
+            }
+            let newly: Vec<String> = invalid_paths_in_git_output(&add)
+                .into_iter()
+                .filter(|path| !invalid_paths.contains(path))
+                .collect();
+            if newly.is_empty() {
+                break;
+            }
+            invalid_paths.extend(newly);
+            let mut args = args_of(&["add", "-A", "--"]);
+            args.push(pathspec.clone());
+            for path in &invalid_paths {
+                args.push(format!(":(exclude,literal){path}"));
+            }
+            add = run_git_env(&args, &repo.root, CHECKPOINT_TIMEOUT, &envs)?;
+        }
         if add.code != Some(0) {
             return Err(git_failure(&args_of(&["add", "-A"]), &add));
         }
-        let tree = run_git_env(&args_of(&["write-tree"]), &repo.root, WRITE_TIMEOUT, &envs)?;
+        let tree = run_git_env(&args_of(&["write-tree"]), &repo.root, CHECKPOINT_TIMEOUT, &envs)?;
         if tree.code != Some(0) {
             return Err(git_failure(&args_of(&["write-tree"]), &tree));
         }
@@ -2391,21 +2429,22 @@ pub async fn git_checkpoint_snapshot(
     cwd: Option<String>,
     name: String,
     kind: Option<String>,
-) -> Result<String, String> {
+) -> Result<String, crate::command_error::CommandError> {
     let kind = kind.unwrap_or_else(|| "change".to_string());
     tauri::async_runtime::spawn_blocking(move || {
         git_checkpoint_snapshot_with_kind(cwd, name, &kind)
     })
     .await
-    .map_err(|e| format!("创建检查点任务异常：{e}"))?
+    .map_err(|e| crate::command_error::CommandError::git(format!("创建检查点任务异常：{e}")))?
+    .map_err(crate::command_error::CommandError::git)
 }
 
 #[tauri::command]
 pub async fn git_checkpoint_chain(
     cwd: Option<String>,
     session: String,
-) -> Result<CheckpointChain, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+) -> Result<CheckpointChain, crate::command_error::CommandError> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<CheckpointChain, String> {
         let workspace = project_root(cwd.as_deref())?;
         let repo = locate_repo(&workspace)?;
         checkpoint_ref(&format!("{session}/chain"))?;
@@ -2417,7 +2456,8 @@ pub async fn git_checkpoint_chain(
         })
     })
     .await
-    .map_err(|error| format!("读取检查点任务异常：{error}"))?
+    .map_err(|error| crate::command_error::CommandError::git(format!("读取检查点任务异常：{error}")))?
+    .map_err(crate::command_error::CommandError::git)
 }
 
 #[tauri::command]
@@ -2734,12 +2774,13 @@ pub async fn git_checkpoint_preview(
     cwd: Option<String>,
     verify_ref: String,
     paths: Vec<String>,
-) -> Result<Vec<CheckpointPreviewFile>, String> {
+) -> Result<Vec<CheckpointPreviewFile>, crate::command_error::CommandError> {
     tauri::async_runtime::spawn_blocking(move || {
         git_checkpoint_preview_impl(cwd, verify_ref, paths)
     })
     .await
-    .map_err(|e| format!("检查点预检任务异常：{e}"))?
+    .map_err(|e| crate::command_error::CommandError::git(format!("检查点预检任务异常：{e}")))?
+    .map_err(crate::command_error::CommandError::git)
 }
 
 #[derive(Serialize)]
@@ -2871,12 +2912,13 @@ pub async fn git_checkpoint_rewind(
     verify_ref: Option<String>,
     paths: Vec<String>,
     dry_run: bool,
-) -> Result<CheckpointRewindResult, String> {
+) -> Result<CheckpointRewindResult, crate::command_error::CommandError> {
     tauri::async_runtime::spawn_blocking(move || {
         git_checkpoint_rewind_impl(cwd, target_ref, verify_ref, paths, dry_run)
     })
     .await
-    .map_err(|e| format!("检查点恢复任务异常：{e}"))?
+    .map_err(|e| crate::command_error::CommandError::git(format!("检查点恢复任务异常：{e}")))?
+    .map_err(crate::command_error::CommandError::git)
 }
 
 /// 推送目标解析：`branch.<name>.remote` → `remote.pushDefault` → 名为 origin 的
@@ -3626,6 +3668,24 @@ mod tests {
             args,
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn checkpoint_invalid_paths_are_parsed_from_add_failure() {
+        let output = GitOutput {
+            code: Some(128),
+            stdout: String::new(),
+            stderr: "warning: in the working copy of 'AGENTS.md', LF will be replaced by CRLF the next time Git touches it\nerror: invalid path 'nul'\nerror: unable to add 'nul' to index\nfatal: adding files failed".to_string(),
+            truncated: false,
+        };
+        assert_eq!(invalid_paths_in_git_output(&output), vec!["nul".to_string()]);
+        let clean = GitOutput {
+            code: Some(128),
+            stdout: String::new(),
+            stderr: "fatal: not a git repository".to_string(),
+            truncated: false,
+        };
+        assert!(invalid_paths_in_git_output(&clean).is_empty());
     }
 
     #[test]

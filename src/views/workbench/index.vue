@@ -32,6 +32,7 @@ import { useOmpHealth } from '@/composables/useOmpHealth'
 
 import AppImageViewer from '@/components/AppImageViewer.vue'
 import ComposerBar from './components/ComposerBar.vue'
+import { useWelcomeDictation } from './components/use-welcome-dictation'
 import { useSessionChanges, type SessionChangesView } from './composables/use-session-changes'
 import GoalChip from './components/GoalChip.vue'
 import ModelPicker from './components/ModelPicker.vue'
@@ -552,6 +553,28 @@ const {
   sessionCommandPending,
   t,
 })
+
+/**
+ * 新建会话页语音输入：欢迎页还没有会话进程，听写经临时承载会话完成。
+ * 只在本机桌面端欢迎态显示（远程端与远程项目不显示）。
+ */
+const welcomeDictation = useWelcomeDictation({
+  cwd: () => currentProjectPath.value,
+  draft: welcomeDraft,
+  cursor: welcomeCursor,
+  input: welcomeInputRef,
+})
+const welcomeDictationAvailable = computed(() => !welcomeRemote.value && isTauriRuntime())
+
+// 离开欢迎态（进入会话 / 切到远程项目）后临时承载会话不再有用：立刻回收
+watch(
+  () => [Boolean(activeTask.value && activeSession.value), welcomeRemote.value] as const,
+  ([inSession, remote]) => {
+    if (inSession || remote) welcomeDictation.dispose()
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => welcomeDictation.dispose())
 
 /** 会话统计弹窗开关（顶部项目名旁按钮） */
 const statsOpen = ref(false)
@@ -1164,6 +1187,14 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
             @paste="onWelcomePaste"
           />
 
+          <div v-if="welcomeDictation.active.value" class="welcome-dictation-preview" aria-live="polite">
+            {{
+              welcomeDictation.preparing.value
+                ? t('omp.dictationPreparing')
+                : welcomeDictation.state.value.preview || t('omp.dictationListening')
+            }}
+          </div>
+
           <div
             ref="welcomeFooterRef"
             class="welcome-composer-footer"
@@ -1172,6 +1203,24 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
             <MyTooltip v-if="!welcomeRemote" :content="t('omp.attachFiles')" placement="top">
               <button type="button" class="footer-tool-btn" :aria-label="t('omp.attachFiles')" :disabled="extras.optimizing.value" @click="extras.attach">
                 <MyIcon name="Plus" />
+              </button>
+            </MyTooltip>
+
+            <MyTooltip
+              v-if="welcomeDictationAvailable"
+              :content="welcomeDictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')"
+              placement="top"
+            >
+              <button
+                type="button"
+                class="footer-tool-btn dictation-btn"
+                :class="{ 'is-dictating': welcomeDictation.active.value }"
+                :aria-label="welcomeDictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')"
+                :aria-pressed="welcomeDictation.active.value"
+                :disabled="extras.optimizing.value"
+                @click="welcomeDictation.toggle"
+              >
+                <MyIcon name="VoiceWave" />
               </button>
             </MyTooltip>
 
@@ -1995,6 +2044,21 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
     /* 不加 --glow-accent：输入卡聚焦只保留一条边框色变化，
        背景光晕会把卡内玻璃层次糊成一片（用户明确要求取消）。 */
   }
+}
+
+/* 语音输入中：按钮点亮主题色（与会话输入栏同形），输入框下方一行实时预览 */
+.footer-tool-btn.dictation-btn.is-dictating {
+  color: var(--accent);
+}
+
+.welcome-dictation-preview {
+  padding: $space-1 $space-2;
+  border-radius: $radius-md;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: $fs-sm;
+  font-style: italic;
+  overflow-wrap: anywhere;
 }
 
 .workspace-chip {

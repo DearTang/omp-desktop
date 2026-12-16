@@ -30,7 +30,7 @@ export function manualQaChecklistPresent(cwd: string): Promise<boolean> {
   const key = normalized.replace(/\/+$/, '') || '/'
   let pending = cache.get(key)
   if (!pending) {
-    pending = listProjectDir(cwd, 'docs').then(
+    pending = listProjectDir(cwd, 'docs', 'file_probe_docs').then(
       (entries) => (entries ?? []).some((entry) => !entry.isDir && entry.name === CHECKLIST),
     )
     cache.set(key, pending)
