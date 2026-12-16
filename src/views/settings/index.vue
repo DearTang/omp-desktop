@@ -16,6 +16,7 @@ import type { OmpConfigDirStatus, ProxySettings } from '@/api/omp/types'
 import { canInvokeCommands, isTauriRuntime } from '@/api/omp/bridge'
 import { confirmDialog, toast } from '@/components/MyUI'
 import { configMigrationBusy, migrateConfigDir, skippedLinksSummary } from '@/services/omp/config-dir-migration'
+import { dictationLanguageOf, syncDictationLanguage } from '@/services/omp/dictation-model'
 import { openExternalUrl } from '@/utils/external-url'
 import { logError } from '@/services/logger'
 import {
@@ -684,6 +685,22 @@ const localeOptions = [
   { label: 'English', value: 'en' },
 ]
 
+/**
+ * 切界面语言：语音识别语言跟着走（omp 只在首次启用时写一次 `stt.language`，
+ * 不跟着改的话中文界面说英文、英文界面说中文都识别不准）。写失败不阻断切语言。
+ */
+function changeLocale(value: unknown): void {
+  const code = value as ReturnType<typeof getStoredLocale>
+  setLocale(code)
+  if (!isTauriRuntime()) return
+  void syncDictationLanguage(dictationLanguageOf(code)).catch((error: unknown) => {
+    logError('settings', '同步语音识别语言失败', {
+      operation: 'stt_language_sync',
+      message: error instanceof Error ? error.message : String(error),
+    })
+  })
+}
+
 /** 默认主题色相（青绿 180°，与 globalStore 初值一致，「复位」回到这里） */
 const ACCENT_HUE_DEFAULT = 180
 
@@ -1012,7 +1029,7 @@ function backToWorkbench() {
                 :model-value="getStoredLocale()"
                 :options="localeOptions"
                 :aria-label="t('nav.language')"
-                @update:model-value="(value: unknown) => setLocale(value as ReturnType<typeof getStoredLocale>)"
+                @update:model-value="changeLocale"
               />
             </div>
           </div>

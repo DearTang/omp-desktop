@@ -103,6 +103,10 @@ const DENY: Record<string, true> = {
   // 或返回值直接带它（status 吃整条 QuotaSource，含 accountPassword）
   'quota_auth_session_status': true,
   'quota_auth_session_clear': true,
+  // 本地听写模型准备：会在桌面端下载约 250 MB 文件并执行包管理器安装；
+  // 远程端没有麦克风也没有本地听写界面，放行只会变成一个下载/安装入口
+  'prepare_dictation_model': true,
+  'restart_dictation_worker': true,
   // 不可逆仓库操作
   'git_push': true,
   'git_discard': true,

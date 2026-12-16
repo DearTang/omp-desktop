@@ -197,7 +197,7 @@ const dictation = useDictation({
 })
 const dictationPreparing = computed(() => dictation.state.value.phase === 'starting')
 const dictationTip = computed(() => {
-  if (dictationPreparing.value) return t('omp.dictationPreparingTip')
+  if (dictationPreparing.value) return dictation.preparingText.value
   return dictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')
 })
 
@@ -2252,7 +2252,7 @@ defineExpose({
       <span class="dictation-preview-text">
         {{
           dictationPreparing
-            ? t('omp.dictationPreparingTip')
+            ? dictation.preparingText.value
             : dictation.state.value.preview || t('omp.dictationListening')
         }}
       </span>

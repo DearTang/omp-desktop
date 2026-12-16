@@ -16,6 +16,8 @@ export interface DictationState {
   captureId: string | null
   /** 实时预览文本（采集结束后清空；最终文本由调用方从结束结果取） */
   preview: string
+  /** 准备阶段（首次下载语音模型）的百分比；无下载时缺省 */
+  progress?: number
 }
 
 /** 一次采集的结束结果 */

@@ -572,7 +572,7 @@ const welcomeDictationPreparing = computed(
   () => welcomeDictation.preparing.value || welcomeDictation.state.value.phase === 'starting',
 )
 const welcomeDictationTip = computed(() => {
-  if (welcomeDictationPreparing.value) return t('omp.dictationPreparingTip')
+  if (welcomeDictationPreparing.value) return welcomeDictation.preparingText.value
   return welcomeDictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')
 })
 
@@ -1217,7 +1217,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
             <span class="dictation-preview-text">
               {{
                 welcomeDictationPreparing
-                  ? t('omp.dictationPreparingTip')
+                  ? welcomeDictation.preparingText.value
                   : welcomeDictation.state.value.preview || t('omp.dictationListening')
               }}
             </span>

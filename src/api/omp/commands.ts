@@ -952,6 +952,21 @@ export function saveOmpConfigEntries(entries: OmpConfigEntryPatch[], cwd?: strin
   return invokeCommand<OmpConfigSnapshot>('save_omp_config_entries', { entries, cwd: cwd || null })
 }
 
+// ============ 本地听写模型（镜像下载 + 运行时预装 + worker 重启） ============
+//
+// omp 自己下载语音模型时硬编码 huggingface.co（国内必然失败），模型也只覆盖欧洲语言；
+// 桌面端因此接管「准备」这一步：从可达镜像把 whisper-small 落到 omp 的缓存目录。
+
+/** 确保听写模型与运行时就绪（幂等；首次会下载约 250 MB）。进度走 `dictation-model-progress` 事件 */
+export function prepareDictationModel(): Promise<void> {
+  return invokeCommand<void>('prepare_dictation_model')
+}
+
+/** 结束 omp 的常驻语音 worker（切换模型 / 遇到 LoadLibrary 冲突时重启）；返回结束的进程数 */
+export function restartDictationWorker(): Promise<number> {
+  return invokeCommand<number>('restart_dictation_worker')
+}
+
 // ============ 插件管理（omp plugin CLI） ============
 //
 // 已装清单 / doctor 走 CLI 的 --json；市场浏览读 ~/.omp/marketplaces.json 与各市场

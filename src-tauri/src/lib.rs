@@ -74,6 +74,7 @@ mod sessions;
 mod skill_catalog;
 mod skill_rules;
 mod skill_security;
+mod speech_model;
 mod sync_crypto;
 pub mod system;
 mod telemetry;
@@ -575,6 +576,8 @@ pub fn run() {
                 omp_config::write_omp_config_raw,
                 omp_config::list_omp_config_entries,
                 omp_config::save_omp_config_entries,
+                speech_model::prepare_dictation_model,
+                speech_model::restart_dictation_worker,
                 system::autostart_enabled,
                 system::autostart_set,
                 proxy::proxy_settings_get,

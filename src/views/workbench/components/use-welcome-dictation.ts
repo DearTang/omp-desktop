@@ -19,6 +19,7 @@ export interface WelcomeDictation {
   state: Ref<DictationState>
   active: ComputedRef<boolean>
   preparing: Ref<boolean>
+  preparingText: ComputedRef<string>
   toggle: () => Promise<void>
   stop: () => Promise<void>
   dispose: () => void
@@ -135,6 +136,7 @@ export function useWelcomeDictation(options: {
   return {
     state: dictation.state,
     active: dictation.active,
+    preparingText: dictation.preparingText,
     toggle: dictation.toggle,
     stop: dictation.stop,
     preparing,

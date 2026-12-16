@@ -359,9 +359,16 @@ export async function recordCommand(args, root) {
   return `已记录 ${id}：${result}${result === 'passed' ? '（已归档）' : '（继续保留待测）'}；运行 pnpm test:manual:sync 更新视图`
 }
 
+/** pnpm 会把 `pnpm run x -- args` 的分隔符 `--` 原样透传；首个参数是选项或为空时默认 list。 */
+export function parseCliArgs(args) {
+  const rest = args.slice()
+  while (rest[0] === '--') rest.shift()
+  if (!rest.length || rest[0].startsWith('-')) return { command: 'list', rest }
+  return { command: rest[0], rest: rest.slice(1) }
+}
+
 async function main(args) {
-  const command = args[0] ?? 'list'
-  const rest = args.slice(1)
+  const { command, rest } = parseCliArgs(args)
   const root = resolve(option(rest, '--root') ?? ROOT)
   if (command === 'list') {
     const output = await listCommand({ root, runtimePath: option(rest, '--runtime'), json: rest.includes('--json') })

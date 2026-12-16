@@ -87,6 +87,10 @@ pub struct OmpConfigSnapshot {
     /// `update.auto`（18.16.0+）：omp 后台自动安装更新。None = 未设置（回退 omp 默认 false）。
     /// 与「显式 false」必须分开：前端据此判断用户是否开过这个开关。
     pub update_auto: Option<bool>,
+    /// `stt.enabled`：语音听写总开关（None = 未设置，omp 默认关闭）。
+    pub stt_enabled: Option<bool>,
+    /// `stt.language`：识别语言（空串 = 未设置，omp 默认 en）。桌面端跟随界面语言同步。
+    pub stt_language: String,
     /// 当前工作区项目级配置（只读展示）：`<cwd>/.omp/config.yml`
     pub project_path: String,
     pub project_exists: bool,
@@ -195,7 +199,7 @@ fn is_redacted_mask(entry: &OmpConfigEntryPatch) -> bool {
 
 /* ---------- 路径与 YAML 读写 ---------- */
 
-fn agent_dir() -> Option<PathBuf> {
+pub(crate) fn agent_dir() -> Option<PathBuf> {
     let home = if cfg!(target_os = "windows") {
         std::env::var("USERPROFILE").ok().map(PathBuf::from)
     } else {
@@ -514,6 +518,8 @@ fn snapshot(cwd: Option<&str>) -> Result<OmpConfigSnapshot, String> {
         btw_inject: bool_at(&root, &["btw", "inject"]),
         composer_prediction_alternatives: bool_at(&root, &["composer", "predictionAlternatives"]),
         update_auto: bool_at(&root, &["update", "auto"]),
+        stt_enabled: bool_at(&root, &["stt", "enabled"]),
+        stt_language: string_at(&root, &["stt", "language"]),
         project_path,
         project_exists,
     })

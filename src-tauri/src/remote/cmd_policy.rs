@@ -52,6 +52,9 @@ const DENY: &[&str] = &[
     "quota_query_test",
     "quota_auth_session_status",
     "quota_auth_session_clear",
+    // 本地听写模型准备：桌面端下载 + 包管理器安装，远程端无麦克风也无听写界面
+    "prepare_dictation_model",
+    "restart_dictation_worker",
     "git_push",
     "git_discard",
     "git_checkpoint_snapshot",

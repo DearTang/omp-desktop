@@ -1300,6 +1300,10 @@ export interface OmpConfigSnapshot {
    * 保存时必须能区分，否则用户没动过开关也会把已有的 true 抹掉。
    */
   updateAuto?: boolean
+  /** `stt.enabled`：语音听写总开关（null = 未设置，omp 默认关闭） */
+  sttEnabled?: boolean | null
+  /** `stt.language`：识别语言（空串 = 未设置，omp 默认 en）；桌面端跟随界面语言同步 */
+  sttLanguage?: string
   /** 当前工作区项目级配置路径（只读展示） */
   projectPath: string
   projectExists: boolean

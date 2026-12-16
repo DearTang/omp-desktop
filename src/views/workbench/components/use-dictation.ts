@@ -7,15 +7,25 @@
  *
  * omp 默认关闭语音识别（`stt.enabled = false`）：首次使用时确认后由这里写开配置再重试，
  * 免得按钮因为一个用户从没听说过的开关而永远灰着。
+ *
+ * 首次启用前先由桌面端把模型与运行时准备好（omp 自己下载硬编码 huggingface.co，
+ * 国内必失败；默认模型也不支持中文），见 `services/omp/dictation-model.ts`。
  */
 import { computed, onBeforeUnmount, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { confirmDialog, toast } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
 import { saveOmpConfigEntries } from '@/api/omp/commands'
+import { isTauriRuntime } from '@/api/omp/bridge'
 import { logWarn } from '@/services/logger'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import type { RawFrame } from '@/api/omp/types'
 import { DICTATION_IDLE, reduceDictation, type DictationState } from '@/services/omp/dictation'
+import {
+  dictationLanguageOf,
+  ensureDictationModel,
+  restartDictationSession,
+  syncDictationConfig,
+} from '@/services/omp/dictation-model'
 
 /** omp 的设置轮询 500ms + 防抖 200ms：写完 `stt.enabled` 要等它落进引擎再发 start */
 const SETTINGS_SETTLE_MS = 1200
@@ -23,6 +33,8 @@ const SETTINGS_SETTLE_MS = 1200
 export interface DictationController {
   state: Ref<DictationState>
   active: ComputedRef<boolean>
+  /** 准备态文案：有下载进度就带百分比，否则给「首次需下载」说明 */
+  preparingText: ComputedRef<string>
   toggle: () => Promise<void>
   stop: () => Promise<void>
 }
@@ -37,8 +49,14 @@ export function useDictation(options: {
   const { t, locale } = useLocale()
   const state = ref<DictationState>(DICTATION_IDLE)
   const active = computed(() => state.value.phase !== 'idle')
+  const preparingText = computed(() => {
+    const percent = state.value.progress
+    return typeof percent === 'number' && percent > 0
+      ? t('omp.dictationPreparingProgress', { percent })
+      : t('omp.dictationPreparingTip')
+  })
   /** 识别语言跟随界面语言（omp 默认 en，中文用户不开这一项就只能说出英文） */
-  const language = computed(() => (locale.value.startsWith('zh') ? 'zh' : 'en'))
+  const language = computed(() => dictationLanguageOf(locale.value))
   let captureSeq = 0
   /** 本次采集绑定的会话：只有它被换掉才算会话切换 */
   let captureSession: OmpSession | null = null
@@ -87,11 +105,42 @@ export function useDictation(options: {
     if (result.final) settle(result.final, captureSession)
   }
 
+  /**
+   * 首次启用前准备模型与运行时（桌面端接管下载，omp 自己下的是不支持中文的模型、
+   * 且硬编码 huggingface.co）。失败返回 false（已提示）。
+   */
+  async function prepareModel(captureId: string): Promise<boolean> {
+    // 浏览器预览没有本地 omp，按钮本就不出现；这里只防御异常调用
+    if (!isTauriRuntime()) return true
+    try {
+      const { modelChanged, enabled } = await syncDictationConfig(language.value)
+      // 模型角色一改（配置已落盘）就重启 worker：它仍握着旧模型的运行时（sherpa 与
+      // transformers 同进程会因同名 onnxruntime.dll 冲突而加载失败）。必须放在 enabled
+      // 判断之前：首次启用流程里第二次 start 会看到 modelChanged=false，否则漏掉这次重启。
+      if (modelChanged) await restartDictationSession()
+      // 还没启用就先让 omp 报 stt.enabled（走确认弹窗），不提前下 250 MB 模型
+      if (!enabled) return true
+      await ensureDictationModel((progress) => {
+        if (progress.phase !== 'download' || progress.total <= 0) return
+        if (state.value.captureId === captureId) {
+          state.value = { ...state.value, progress: progress.percent }
+        }
+      })
+      return true
+    } catch (error) {
+      if (state.value.captureId === captureId) state.value = DICTATION_IDLE
+      failStart(error instanceof Error ? error.message : String(error))
+      return false
+    }
+  }
+
   async function start(retried = false): Promise<void> {
     detachCapture()
     const captureId = `dict-${Date.now()}-${++captureSeq}`
     // 先进入 starting：欢迎态临时会话冷启动期间预览行要先立起来
     state.value = { phase: 'starting', captureId, preview: '' }
+    if (!(await prepareModel(captureId))) return
+    if (disposed || state.value.captureId !== captureId) return
     let session = options.session()
     if (!session && options.ensureSession) {
       try {
@@ -120,6 +169,18 @@ export function useDictation(options: {
         state.value = DICTATION_IDLE
         detachCapture()
         await enableAndStart()
+        return
+      }
+      // 旧 worker 里 sherpa 与 transformers 的 onnxruntime.dll 冲突：重启后重试一次
+      if (!retried && /LoadLibrary failed|Unable to install or load/i.test(message)) {
+        state.value = DICTATION_IDLE
+        detachCapture()
+        // 重启等待期间用户取消（stop 会递增 generation）或重新发起采集（phase 不再是 idle）：
+        // 这次重试已过期，不能再把新的采集覆盖掉
+        const token = generation
+        await restartDictationSession()
+        if (disposed || stopping || token !== generation || state.value.phase !== 'idle') return
+        await start(true)
         return
       }
       // 上一次超时/崩溃留下的采集还活着：先发 stop 清理，再重试一次
@@ -236,5 +297,5 @@ export function useDictation(options: {
     if (active.value || captureSession) void stop()
   })
 
-  return { state, active, toggle, stop }
+  return { state, active, preparingText, toggle, stop }
 }

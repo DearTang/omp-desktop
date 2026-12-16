@@ -10,6 +10,7 @@ import {
   listCommand,
   loadData,
   normalizePair,
+  parseCliArgs,
   recordCommand,
   renderCommand,
   validateData,
@@ -200,4 +201,12 @@ test('Markdown 由 JSON 生成，包含四个登记字段与归档历史', async
   assert.match(markdown, /正式版只测登记版本严格小于运行版本的项/)
   assert.match(markdown, /记录必须保留完整 -test 后缀/)
   assert.ok(normalizePair(' A  B ', 'C') === normalizePair('a b', ' c '))
+})
+
+test('pnpm 透传的前导 -- 不改变命令路由，纯选项参数默认 list', () => {
+  assert.deepEqual(parseCliArgs(['--', 'record', '--id', 'QA-001']), { command: 'record', rest: ['--id', 'QA-001'] })
+  assert.deepEqual(parseCliArgs(['--', '--json']), { command: 'list', rest: ['--json'] })
+  assert.deepEqual(parseCliArgs(['--runtime', 'r.json']), { command: 'list', rest: ['--runtime', 'r.json'] })
+  assert.deepEqual(parseCliArgs([]), { command: 'list', rest: [] })
+  assert.deepEqual(parseCliArgs(['--', 'foo']), { command: 'foo', rest: [] })
 })

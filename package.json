@@ -23,7 +23,7 @@
     "test:shard": "vitest run --shard",
     "test:browser": "playwright test",
     "test:scripts": "node --test scripts/version-sync.test.mjs scripts/publish-gitee-release.test.mjs scripts/publish-github-release.test.mjs scripts/build-web.test.mjs scripts/upload-sourcemaps.test.mjs scripts/manual-qa.test.mjs",
-    "test:manual": "node scripts/manual-qa.mjs list",
+    "test:manual": "node scripts/manual-qa.mjs",
     "test:manual:sync": "node scripts/manual-qa.mjs render",
     "test": "pnpm test:frontend && pnpm test:scripts",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",

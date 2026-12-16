@@ -490,6 +490,22 @@ fn sample_snapshot(session_pids: Vec<(String, u32)>) -> AppPerfSnapshot {
     platform::sample(session_pids)
 }
 
+/// 命令行里带某个标记的进程（用于结束 omp 的常驻 worker）。
+///
+/// 只按命令行匹配：`__omp_worker_stt` 这类 worker 与普通会话共用同一个 bun 进程名，
+/// 按进程名或父进程杀会连正在跑的会话一起带走。
+pub fn pids_with_cmdline_marker(marker: &str) -> Vec<u32> {
+    #[cfg(windows)]
+    {
+        platform::pids_with_cmdline_marker(marker)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = marker;
+        Vec::new()
+    }
+}
+
 #[cfg(not(windows))]
 mod platform {
     use super::{AppPerfSnapshot, PerfCategoryStat, PerfProcess, PerfSession};
@@ -767,6 +783,16 @@ mod platform {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
+    }
+
+    pub fn pids_with_cmdline_marker(marker: &str) -> Vec<u32> {
+        // 不先按进程名筛：worker 的宿主可执行文件随安装渠道变（bun.exe / omp.exe /
+        // 独立二进制），按名字过滤会漏。全表读命令行实测 110 个进程 1.7ms。
+        process_table()
+            .into_iter()
+            .map(|(pid, _, _)| pid)
+            .filter(|pid| command_line(*pid).contains(marker))
+            .collect()
     }
 
     pub fn sample(session_pids: Vec<(String, u32)>) -> AppPerfSnapshot {

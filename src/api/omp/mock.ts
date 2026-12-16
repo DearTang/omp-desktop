@@ -1106,6 +1106,8 @@ const MOCK_OMP_CONFIG: EventPayload = {
   btwInject: false,
   composerPredictionAlternatives: false,
   updateAuto: false,
+  sttEnabled: true,
+  sttLanguage: 'zh',
   projectPath: 'F:\\demo\\.omp\\config.yml',
   projectExists: false,
 }
@@ -2189,6 +2191,10 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       return { revision: 1, at: Date.now(), conflict: null } as T
     case 'read_omp_config':
       return MOCK_OMP_CONFIG as T
+    // 浏览器预览没有本地模型要装：准备与重启都当成功
+    case 'prepare_dictation_model':
+    case 'restart_dictation_worker':
+      return (cmd === 'restart_dictation_worker' ? 0 : undefined) as T
     case 'save_omp_config': {
       // 预览模式不落盘：把 patch 合并回快照，保证表单「保存后回显」体验一致
       const patch = (args.patch ?? {}) as EventPayload
