@@ -1,6 +1,6 @@
 {
   "name": "ompdesktop",
-  "version": "2.12.0",
+  "version": "2.13.0",
   "type": "module",
   "description": "OMP Desktop — oh-my-pi（omp）编码代理桌面客户端：Tauri v2 + MyUI 统一设计架构，RPC 模式驱动本地 omp，含多标签会话、工具卡片、PTY 终端与设置中心。",
   "private": true,
