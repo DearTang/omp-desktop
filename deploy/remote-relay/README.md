@@ -235,6 +235,19 @@ echo 'ADMIN_ALLOW_CIDR=192.168.0.0/16' >> .env
 所有动作（登录成功与否、生成、停用、吊销、限流）都进审计日志，
 `admin_audit` 事件带 `action` / `target` / `ok` / 来源 IP。
 
+### OmniDo 插件镜像（双份同步）
+
+同一套 `/admin/api/*` 管理能力在 OmniDo 平台有一份插件镜像：
+`omnido-plugins/plugins/remote-relay/`（插件 id `remote-relay`，端口 9012）。
+它以「relay 地址（`relay_url` 配置）+ 管理口令（`admin_password` 密钥）」登录同一组管理接口，
+能力与面板一一对应；运行前提是本插件主机的来源 IP 也在 `ADMIN_ALLOW_CIDR` 白名单内。
+
+**后续改动管理接口时两份一起改**：relay 侧新增或调整 `/admin/api/*`
+（请求/响应结构、错误码、管理动作）时，除本目录 `admin.html` 外必须同步更新
+`omnido-plugins/plugins/remote-relay/` 的 `manifest.json`、`src/actions.rs`（必要时
+`src/relay.rs`），并按 OmniDo 插件规范递增 `manifest.json` 版本、更新 `CHANGELOG.md`
+并重新生成 `registry.json`。反之，插件侧新增的管理能力若需要 relay 侧支持，也按同一流程落到这里。
+
 ## 从旧版升级（原来只有一把全局注册码）
 
 码表是空的，不迁移的话老设备还能连（兼容路径），但**新设备注册不了**。
