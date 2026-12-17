@@ -1817,6 +1817,9 @@ export class OmpSession {
     // 模型的推荐答案，与 omp 超时提交的 defaults 同源）；必填没有初值时留给用户——
     // 自动交空表单等于替用户回了一句没有信息的话，不是载荷失败。
     if (method === 'form') {
+      // `<booldeck>` 卡片没有模型预选值（每张的 true/false 都要人拍板），不自动答——
+      // sections 为空时 autoFormData 也会返回 null，这里显式挡一道免得语义只靠巧合
+      if (request.form?.deck?.cards.length) return
       const data = autoFormData(request.form?.sections ?? [])
       if (!data) return
       this.state.uiRequests = this.state.uiRequests.filter((item) => item.id !== requestId)

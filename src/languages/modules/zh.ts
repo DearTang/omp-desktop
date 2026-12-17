@@ -1062,6 +1062,8 @@ export default {
     formRequiredHint: '必填',
     formCustomPlaceholder: '输入其他回答（不在上面选项里时填这里）',
     formParseFailed: '表单解析失败，无法作答（只能关闭）',
+    formDeckHint: '每张卡片选一项；没选的卡片按「跳过」提交，可随时改选。',
+    formDeckSkipHint: '未选 = 跳过',
     formIncompleteHint: '还有必填项没填，也可以直接提交：omp 会把缺失项标出来。',
     formPageProgress: '第 {current} / {total} 页 · 共 {count} 题',
     formPrevPage: '上一页',

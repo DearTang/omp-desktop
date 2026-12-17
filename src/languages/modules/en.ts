@@ -1061,6 +1061,8 @@ export default {
     formRequiredHint: 'Required',
     formCustomPlaceholder: 'Type another answer (use this when none of the options fit)',
     formParseFailed: 'The form could not be parsed; answering is unavailable (close only)',
+    formDeckHint: 'Pick one side per card; an untouched card is submitted as skipped. You can change it any time.',
+    formDeckSkipHint: 'Unpicked = skipped',
     formIncompleteHint: 'Some required fields are empty. You can still submit; omp will flag what is missing.',
     formPageProgress: 'Page {current} / {total} · {count} questions',
     formPrevPage: 'Previous',

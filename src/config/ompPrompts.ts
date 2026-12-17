@@ -98,6 +98,9 @@ export function autoAskAnswers(
  * 这是完全访问档的产品语义，与 omp 的校验无关——19.2 起空必填不再被整份拒绝。
  */
 export function autoFormData(sections: OmpFormSection[]): Record<string, string | number | string[]> | null {
+  // 空 sections 不是「没字段的表单」而是解析失败的降级形态：自动交空 data 等于
+  // 替用户把整份表单静默跳过（booldeck 同理），留给弹窗让用户处理
+  if (!sections.length) return null
   const data: Record<string, string | number | string[]> = {}
   for (const section of sections) {
     for (const field of section.fields) {

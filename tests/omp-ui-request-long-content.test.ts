@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { enableAutoUnmount, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ElementPlus from 'element-plus'
@@ -81,5 +83,32 @@ describe('UiRequestDialog 长内容布局', () => {
     expect(content?.classList.contains('is-form')).toBe(true)
     expect(content?.querySelector('.ui-request-message--context')?.textContent).toContain('表单说明 30')
     expect(content?.querySelector('.ui-request-message--hint')).toBeNull()
+  })
+})
+
+describe('UiRequestDialog 长内容布局 · 样式契约', () => {
+  // 浏览器实测（2026-12-17）：整块内容统一滚动时，长说明会把选项压到只剩半行
+  // 且在矮视口里无法点到。样式是这条布局的唯一实现，按仓库既有高度链测试口径
+  // 扫源码钉住关键声明，防止后续改动把滚动职责改回去。
+  const DIALOG = 'src/views/workbench/components/UiRequestDialog.vue'
+  const styleOf = () => {
+    const src = readFileSync(resolve(process.cwd(), DIALOG), 'utf8')
+    return src.slice(src.lastIndexOf('<style'))
+  }
+
+  it('有选项区时整块内容不统一滚动，选项区自己撑开并滚动', () => {
+    const css = styleOf()
+    expect(css).toMatch(/:has\(>\s*\.ui-request-ask,\s*>\s*\.ui-request-options--cards\)\s*\{[^}]*overflow:\s*hidden/)
+    expect(css).toMatch(
+      />\s*:is\(\.ui-request-ask,\s*\.ui-request-options--cards\)\s*\{[^}]*flex:\s*1 1 auto[^}]*min-height:\s*0[^}]*overflow-y:\s*auto/s,
+    )
+  })
+
+  it('说明区自身限高滚动，长表单下取消嵌套滚动', () => {
+    const css = styleOf()
+    expect(css).toMatch(/&--context\s*\{[^}]*max-height:\s*min\(18dvh,\s*160px\)[^}]*overflow-y:\s*auto/s)
+    expect(css).toMatch(
+      /&\.is-form\s*\{[^}]*>\s*\.ui-request-message--context\s*\{[^}]*max-height:\s*none[^}]*overflow:\s*visible/s,
+    )
   })
 })

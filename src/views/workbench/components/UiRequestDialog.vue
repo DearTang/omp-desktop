@@ -18,7 +18,7 @@ import {
   useOmpSettingsStore,
 } from '@/stores/modules/omp-settings'
 import { formChoiceValue, paginateFormSections, type FormPageUnit } from '@/config/ompPrompts'
-import type { OmpAskAnswer, OmpFormField, OmpFormSection, OmpUiRequest } from '@/api/omp/types'
+import type { OmpAskAnswer, OmpFormField, OmpFormMedia, OmpFormSection, OmpUiRequest } from '@/api/omp/types'
 import type { TranscriptHost } from '@/services/omp/session-contract'
 
 // 只依赖宿主契约（state + respondUi）而不是 OmpSession 类：远程控制 Web 端的会话
@@ -1141,6 +1141,8 @@ function onFormKeydown(event: KeyboardEvent): void {
     // 输入控件：Enter 是输入/换行，不劫持
     if (target.closest('input, textarea, select')) return
     const card = target.closest<HTMLElement>('.ui-request-card')
+    // booldeck 卡片按钮：Enter 只做原生选择（选中 yes/no），不推进/提交整份
+    if (card?.closest('.form-deck-card')) return
     // 多选卡片：Enter 保留原生切换勾选（多选要能连续勾多项），
     // 交卷走页脚按钮或焦点在空白处按 Enter
     if (card?.getAttribute('role') === 'checkbox') return
@@ -1233,9 +1235,15 @@ interface FormDraft {
 }
 
 const formDrafts = ref<Record<string, FormDraft>>({})
+/** booldeck 选择：card name → true/false；缺键 = 跳过（不提交） */
+const deckChoices = ref<Record<string, boolean>>({})
 const formPage = ref(0)
 
-const formPages = computed<FormPageUnit[][]>(() => paginateFormSections(request.value?.form?.sections ?? []))
+const formSections = computed<OmpFormSection[]>(() => request.value?.form?.sections ?? [])
+const formDeckCards = computed(() => request.value?.form?.deck?.cards ?? [])
+const formHasSections = computed(() => formSections.value.length > 0)
+const formHasContent = computed(() => formHasSections.value || formDeckCards.value.length > 0)
+const formPages = computed<FormPageUnit[][]>(() => paginateFormSections(formSections.value))
 const formTotalUnits = computed(() => formPages.value.reduce((sum, page) => sum + page.length, 0))
 const formCurrentPageUnits = computed<FormPageUnit[]>(() => formPages.value[formPage.value] ?? [])
 const formHasNext = computed(() => formPage.value < formPages.value.length - 1)
@@ -1250,7 +1258,7 @@ function formJumpPage(pageIndex: number): void {
   if (pageIndex < 0 || pageIndex >= formPages.value.length) return
   formPage.value = pageIndex
   void nextTick(() => {
-    const scroller = formCard.value?.closest<HTMLElement>('.ui-request-content')
+    const scroller = formCard.value?.closest<HTMLElement>('.my-dialog__body')
     if (scroller) scroller.scrollTop = 0
     focusFormChecked()
   })
@@ -1266,8 +1274,9 @@ function formAdvance(): void {
 
 function resetFormDrafts(): void {
   formPage.value = 0
+  deckChoices.value = {}
   const drafts: Record<string, FormDraft> = {}
-  for (const section of request.value?.form?.sections ?? []) {
+  for (const section of formSections.value) {
     for (const field of section.fields) {
       if (field.kind === 'choice') {
         const preselected = field.options.filter((option) => option.checked && !option.disabled)
@@ -1301,6 +1310,10 @@ let mediaRun = 0
 
 function mediaKey(sectionIndex: number, mediaIndex: number): string {
   return `${sectionIndex}:${mediaIndex}`
+}
+
+function deckMediaKey(cardIndex: number, mediaIndex: number): string {
+  return `deck:${cardIndex}:${mediaIndex}`
 }
 
 /**
@@ -1337,35 +1350,41 @@ function svgDataUrl(markup: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(cleaned)}`
 }
 
+/** 单张表单插图 → 可渲染 URL（http/data 直用、svg 转 data URL、本地文件经命令代理读） */
+async function resolveMediaUrl(item: OmpFormMedia): Promise<string | undefined> {
+  if (item.kind === 'svg') return svgDataUrl(item.markup)
+  if (/^(data:|https?:)/i.test(item.src)) return item.src
+  // 其他协议（ftp: 等）不加载；file: 与相对路径走本地读取。
+  // 不按 isTauriRuntime 拦截：远程端没有 cwd 时相对路径已被 localMediaPath 拒绝，
+  // 绝对路径仍可经命令代理（read_image_file 在远程策略里是 read）读到。
+  if (/^[a-z][a-z0-9+.-]*:/i.test(item.src) && !/^file:/i.test(item.src)) return undefined
+  const path = localMediaPath(item.src)
+  if (!path) return undefined
+  try {
+    const file = await readImageFile(path)
+    return `data:${file.mimeType};base64,${file.data}`
+  } catch {
+    // 文件不存在/过大/不是图片：模板按「未加载」占位
+    return undefined
+  }
+}
+
 async function resolveFormMedia(): Promise<void> {
   const run = ++mediaRun
   const urls: Record<string, string> = {}
-  const sections = request.value?.form?.sections ?? []
+  const sections = formSections.value
   for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
     const media = sections[sectionIndex].media
     for (let mediaIndex = 0; mediaIndex < media.length; mediaIndex++) {
-      const item = media[mediaIndex]
-      const key = mediaKey(sectionIndex, mediaIndex)
-      if (item.kind === 'svg') {
-        urls[key] = svgDataUrl(item.markup)
-        continue
-      }
-      if (/^(data:|https?:)/i.test(item.src)) {
-        urls[key] = item.src
-        continue
-      }
-      // 其他协议（ftp: 等）不加载；file: 与相对路径走本地读取。
-      // 不按 isTauriRuntime 拦截：远程端没有 cwd 时相对路径已被 localMediaPath 拒绝，
-      // 绝对路径仍可经命令代理（read_image_file 在远程策略里是 read）读到。
-      if (/^[a-z][a-z0-9+.-]*:/i.test(item.src) && !/^file:/i.test(item.src)) continue
-      const path = localMediaPath(item.src)
-      if (!path) continue
-      try {
-        const file = await readImageFile(path)
-        urls[key] = `data:${file.mimeType};base64,${file.data}`
-      } catch {
-        // 文件不存在/过大/不是图片：模板按「未加载」占位
-      }
+      const url = await resolveMediaUrl(media[mediaIndex])
+      if (url) urls[mediaKey(sectionIndex, mediaIndex)] = url
+    }
+  }
+  for (let cardIndex = 0; cardIndex < formDeckCards.value.length; cardIndex++) {
+    const media = formDeckCards.value[cardIndex].media
+    for (let mediaIndex = 0; mediaIndex < media.length; mediaIndex++) {
+      const url = await resolveMediaUrl(media[mediaIndex])
+      if (url) urls[deckMediaKey(cardIndex, mediaIndex)] = url
     }
   }
   if (run !== mediaRun) return
@@ -1410,8 +1429,15 @@ function focusFormChecked(): void {
   })
 }
 
+function openMediaPreviewUrls(urls: string[], target: number, trigger: EventTarget | null): void {
+  if (!urls.length || !(trigger instanceof HTMLElement)) return
+  mediaPreviewUrls.value = urls
+  mediaPreviewIndex.value = target
+  mediaPreviewTrigger.value = trigger
+  mediaPreviewOpen.value = true
+}
+
 function openMediaPreview(sectionIndex: number, mediaIndex: number, trigger: EventTarget | null): void {
-  if (!(trigger instanceof HTMLElement)) return
   const media = request.value?.form?.sections[sectionIndex]?.media ?? []
   const urls: string[] = []
   let target = 0
@@ -1421,11 +1447,20 @@ function openMediaPreview(sectionIndex: number, mediaIndex: number, trigger: Eve
     if (index === mediaIndex) target = urls.length
     urls.push(url)
   }
-  if (!urls.length) return
-  mediaPreviewUrls.value = urls
-  mediaPreviewIndex.value = target
-  mediaPreviewTrigger.value = trigger
-  mediaPreviewOpen.value = true
+  openMediaPreviewUrls(urls, target, trigger)
+}
+
+function openDeckMediaPreview(cardIndex: number, mediaIndex: number, trigger: EventTarget | null): void {
+  const media = formDeckCards.value[cardIndex]?.media ?? []
+  const urls: string[] = []
+  let target = 0
+  for (let index = 0; index < media.length; index++) {
+    const url = formMediaUrls.value[deckMediaKey(cardIndex, index)]
+    if (!url) continue
+    if (index === mediaIndex) target = urls.length
+    urls.push(url)
+  }
+  openMediaPreviewUrls(urls, target, trigger)
 }
 
 // immediate：组件挂载时队列头可能已是 notify/open_url（用户离开工作台期间 omp 发来请求、
@@ -1626,6 +1661,12 @@ function formDraft(name: string): FormDraft {
   return created
 }
 
+/** booldeck 点击选 true/false（再点另一按钮可改；没选 = 跳过，不提交该键） */
+function chooseDeckOption(name: string, value: boolean): void {
+  if (!name) return
+  deckChoices.value = { ...deckChoices.value, [name]: value }
+}
+
 function toggleFormChoice(field: OmpFormField, value: string, event: MouseEvent): void {
   const draft = formDraft(field.name)
   if (field.multi) {
@@ -1743,7 +1784,19 @@ function buildFormData(sections: OmpFormSection[]): Record<string, string | numb
 function confirmForm(): void {
   const current = queuedRequest.value
   if (current?.kind !== 'form') return
-  void props.session?.respondUi(current.id, { data: buildFormData(current.form?.sections ?? []) })
+  const sections = current.form?.sections ?? []
+  if (!sections.length && formDeckCards.value.length) {
+    // booldeck：选过的卡片发 true/false，跳过的（没选）不带键（omp 缺键即跳过）
+    const data: Record<string, boolean> = {}
+    for (const card of formDeckCards.value) {
+      if (!card.name) continue
+      const choice = deckChoices.value[card.name]
+      if (typeof choice === 'boolean') data[card.name] = choice
+    }
+    void props.session?.respondUi(current.id, { data })
+    return
+  }
+  void props.session?.respondUi(current.id, { data: buildFormData(sections) })
 }
 </script>
 
@@ -2022,7 +2075,66 @@ function confirmForm(): void {
       <!-- form：omp 19.1.0+ 的 ask 工具（单个 HTML 表单）。题多时按自适应页分组呈现，
            草稿跨页保留，提交时仍一次性汇总整份 data。 -->
       <div v-else-if="request.kind === 'form'" ref="formCard" class="ui-request-form">
-        <template v-if="request.form?.sections?.length">
+        <!-- booldeck（omp 19.7+）：整份表单只有快速确认卡片，没有控件。
+             每张卡片选「是/否」，未选的卡片不提交（= omp 的跳过） -->
+        <template v-if="formDeckCards.length && !formHasSections">
+          <p class="ui-request-message ui-request-message--hint">{{ t('omp.formDeckHint') }}</p>
+          <div
+            v-for="(card, cardIndex) in formDeckCards"
+            :key="`deck-${cardIndex}-${card.name}`"
+            class="form-section form-deck-card"
+          >
+            <p v-if="card.text" class="form-deck-text">{{ card.text }}</p>
+            <div v-if="card.media.length" class="form-media">
+              <template v-for="(item, mediaIndex) in card.media" :key="`deck-${cardIndex}-${mediaIndex}`">
+                <button
+                  v-if="formMediaUrls[deckMediaKey(cardIndex, mediaIndex)]"
+                  type="button"
+                  class="form-media-thumb"
+                  :title="t('omp.messageImageZoom')"
+                  @click="openDeckMediaPreview(cardIndex, mediaIndex, $event.currentTarget)"
+                >
+                  <img
+                    :src="formMediaUrls[deckMediaKey(cardIndex, mediaIndex)]"
+                    :alt="item.kind === 'img' ? (item.alt || t('omp.messageImageAlt')) : 'SVG'"
+                    loading="lazy"
+                    referrerpolicy="no-referrer"
+                  />
+                </button>
+                <p v-else class="form-media-missing">
+                  {{ t('omp.formImageUnavailable', { name: item.kind === 'img' ? (item.alt || item.src) : 'SVG' }) }}
+                </p>
+              </template>
+            </div>
+            <div class="ui-request-options ui-request-options--cards">
+              <button
+                v-for="side in [
+                  { value: true, label: card.yes },
+                  { value: false, label: card.no },
+                ]"
+                :key="`${card.name}-${side.value}`"
+                type="button"
+                class="ui-request-card"
+                :class="{ 'is-active': deckChoices[card.name] === side.value }"
+                :aria-checked="deckChoices[card.name] === side.value"
+                role="radio"
+                @click="chooseDeckOption(card.name, side.value)"
+              >
+                <span
+                  class="option-radio"
+                  :class="{ 'is-on': deckChoices[card.name] === side.value }"
+                  data-marker="radio"
+                  aria-hidden="true"
+                />
+                <span class="option-copy">
+                  <span class="option-label">{{ side.label }}</span>
+                </span>
+              </button>
+            </div>
+            <p v-if="!deckChoices[card.name]" class="form-deck-skip">{{ t('omp.formDeckSkipHint') }}</p>
+          </div>
+        </template>
+        <template v-else-if="formHasSections">
           <div v-if="formPages.length > 1" class="form-pager-bar">
             <div class="form-pager-summary">
               <span>{{ t('omp.formPageProgress', { current: formPage + 1, total: formPages.length, count: formTotalUnits }) }}</span>
@@ -2211,9 +2323,9 @@ function confirmForm(): void {
         <p v-if="request.form?.sections?.length && formIncomplete" class="ui-request-message ui-request-message--hint">
           {{ t('omp.formIncompleteHint') }}
         </p>
-        <!-- 解析失败（DOMParser 缺席 / html 超限 / 无控件）：明确告知只能关闭，
+        <!-- 解析失败（DOMParser 缺席 / html 超限 / 无控件且无卡片）：明确告知只能关闭，
              比「交互请求（仅支持关闭）」的泛化文案多点定位信息 -->
-        <p v-if="!request.form?.sections?.length" class="ui-request-message">{{ t('omp.formParseFailed') }}</p>
+        <p v-if="!formHasContent" class="ui-request-message">{{ t('omp.formParseFailed') }}</p>
       </div>
     </div>
     </template>
@@ -2274,7 +2386,7 @@ function confirmForm(): void {
           {{ t('common.confirm') }}
         </MyButton>
       </template>
-      <template v-else-if="request && request.kind === 'form' && request.form?.sections?.length">
+      <template v-else-if="request && request.kind === 'form' && formHasContent">
         <div class="ui-request-footer">
           <div class="ui-request-keys">
             <span><kbd>Esc</kbd> {{ t('omp.approvalKeysCancel') }}</span>
@@ -2339,21 +2451,35 @@ function confirmForm(): void {
   min-height: 0;
   overflow-y: auto;
 
+  /* 有选项区时：说明与选项各管各的滚动，整块不再统一滚动，长说明挤不掉选项；
+     无选项的分支（confirm/input/editor）保持整块可滚。 */
+  &:has(> .ui-request-ask, > .ui-request-options--cards) {
+    overflow: hidden;
+  }
+
   > * {
     flex-shrink: 0;
   }
 
-  > .approval-body,
-  > .ui-request-message--context,
-  > .ui-request-ask {
-    flex-shrink: 1;
+  /* 选项区按内容撑开弹窗、超限时收缩并自己在区内滚动；说明区不参与收缩
+     （自身 max-height 封顶并在区内滚动），长说明挤不掉选项 */
+  > :is(.ui-request-ask, .ui-request-options--cards) {
+    flex: 1 1 auto;
     min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   &.is-form {
     display: block;
     flex: 0 0 auto;
     overflow: visible;
+
+    /* 长表单整窗滚：说明区不再嵌套滚动，与字段共用同一根滚动条 */
+    > .ui-request-message--context {
+      max-height: none;
+      overflow: visible;
+    }
   }
 }
 
@@ -2365,9 +2491,10 @@ function confirmForm(): void {
   overflow-wrap: anywhere;
 
   &--context {
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     min-height: 0;
-    max-height: min(24dvh, 200px);
+    /* 上限压到 18% 视口且不超过 160px：长说明在区内滚动，把高度留给选项 */
+    max-height: min(18dvh, 160px);
     overflow-y: auto;
     overscroll-behavior: contain;
     padding-right: $space-2;
@@ -2549,6 +2676,28 @@ function confirmForm(): void {
   font-size: $fs-xs;
   color: var(--text-tertiary);
   overflow-wrap: anywhere;
+}
+
+/* booldeck 卡片（omp 19.7+）：一张卡片 = 一段正文 + 是/否两行选项 */
+.form-deck-card {
+  padding: $space-3;
+  border: 1px solid var(--border-subtle);
+  border-radius: $radius-md;
+  background: var(--bg-surface);
+}
+
+.form-deck-text {
+  margin: 0;
+  font-size: $fs-sm;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.form-deck-skip {
+  margin: 0;
+  font-size: $fs-xs;
+  color: var(--text-tertiary);
 }
 
 /* ---------- select：审核选项卡片 ---------- */
@@ -2823,6 +2972,7 @@ function confirmForm(): void {
   display: flex;
   flex-direction: column;
   gap: $space-3;
+  max-height: min(18dvh, 160px);
   margin-bottom: $space-3;
 }
 
@@ -2862,7 +3012,7 @@ function confirmForm(): void {
   flex-direction: column;
   min-height: 0;
   gap: $space-3;
-  max-height: min(24dvh, 200px);
+  /* 高度由 .approval-body 统一封顶，这里只负责在剩余空间里滚动 */
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-right: $space-2;

@@ -228,8 +228,9 @@ export interface OmpUiRequest {
    *
    * 只在 kind === 'form' 时非空；DOMParser 不可用的环境退化为空分区 +
    * 原 html（`formHtml` 仍有值，弹窗按降级文案处理）。
+   * `deck` 是 omp 19.7+ `<booldeck>` 的卡片形态（与 sections 互斥：只有卡片没有控件）。
    */
-  form?: { sections: OmpFormSection[] }
+  form?: { sections: OmpFormSection[]; deck?: OmpFormDeck }
   /** form 请求的原始 HTML（解析来源；调试与降级渲染兜底） */
   formHtml?: string
   /**
@@ -316,6 +317,29 @@ export interface OmpFormSection {
   fields: OmpFormField[]
   /** 该分区里的插图（omp 的 ask 表单支持 `<img>` 与内联 `<svg>`），按出现顺序 */
   media: OmpFormMedia[]
+}
+
+/**
+ * `<booldeck>` 的一张快速确认卡片（omp 19.7+ 的 ask 表单）。
+ *
+ * 整份表单只有卡片（与普通控件互斥）：选 yes 提交 `true`、选 no 提交 `false`、
+ * 跳过不出现在 `data`；卡片 name 是应答键，空 name 的卡片只展示不提交。
+ */
+export interface OmpFormDeckCard {
+  name: string
+  /** 卡片正文（块级元素与换行压成的纯文本） */
+  text: string
+  /** 卡片插图（`<img>` 与内联 `<svg>`） */
+  media: OmpFormMedia[]
+  /** 选「是」的按钮文案（card 属性 → deck 属性 → omp 默认 "Yes"） */
+  yes: string
+  /** 选「否」的按钮文案 */
+  no: string
+}
+
+/** `<booldeck>` 卡片列表（按出现顺序合并多个 deck） */
+export interface OmpFormDeck {
+  cards: OmpFormDeckCard[]
 }
 
 /** 目标生命周期状态（omp GoalStatus） */

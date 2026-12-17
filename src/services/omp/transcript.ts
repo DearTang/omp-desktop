@@ -9,6 +9,8 @@ import { toRaw } from 'vue'
 import type {
   OmpAskOption,
   OmpAskQuestion,
+  OmpFormDeck,
+  OmpFormDeckCard,
   OmpFormField,
   OmpFormMedia,
   OmpFormOption,
@@ -1387,6 +1389,13 @@ function fallbackLabel(name: string): string {
   return name.replace(/[_-]+/g, ' ').trim()
 }
 
+/** booldeck 卡片正文里的块级标签：前后各加一个换行（纯文本卡片也保留段落感） */
+const DECK_BLOCK_TAGS: Record<string, true> = {
+  p: true, div: true, section: true, article: true, ul: true, ol: true, li: true,
+  table: true, tr: true, blockquote: true, pre: true, h1: true, h2: true, h3: true,
+  h4: true, h5: true, h6: true, summary: true, details: true, hr: true,
+}
+
 /** input[type] 里不构成表单控件的白名单（对齐 omp 的 Q5c 忽略表） */
 const NON_FIELD_INPUT_TYPES: Record<string, true> = {
   button: true,
@@ -1416,17 +1425,28 @@ const NON_FIELD_INPUT_TYPES: Record<string, true> = {
  * - DOMParser 不可用（非渲染环境）时返回空分区，调用方按降级处理
  */
 export function parseFormHtml(html: string): OmpFormSection[] {
-  if (!html.trim() || html.length > FORM_HTML_MAX || typeof DOMParser === 'undefined') return []
+  return parseFormPayload(html).sections
+}
+
+/**
+ * 解析表单 HTML：普通控件 → 分区字段（`sections`）；`<booldeck>` → 卡片
+ * （`deck`，omp 19.7+ 的快速确认形态，与控件互斥）。空 html / 超限 / 无
+ * DOM 环境返回空，由调用方按降级处理。
+ */
+export function parseFormPayload(html: string): { sections: OmpFormSection[]; deck?: OmpFormDeck } {
+  const empty: { sections: OmpFormSection[]; deck?: OmpFormDeck } = { sections: [] }
+  if (!html.trim() || html.length > FORM_HTML_MAX || typeof DOMParser === 'undefined') return empty
   let doc: Document
   try {
     doc = new DOMParser().parseFromString(html, 'text/html')
   } catch {
-    return []
+    return empty
   }
   const root = doc.querySelector('form') ?? doc.body
-  if (!root) return []
+  if (!root) return empty
 
   const sections: OmpFormSection[] = []
+  const deckCards: OmpFormDeckCard[] = []
   const fieldsByName = new Map<string, OmpFormField>()
   /** select 控件来源的字段：omp 的 Other 只加在 radio/checkbox 组上，select 不支持 */
   const selectBacked = new WeakSet<OmpFormField>()
@@ -1559,6 +1579,69 @@ export function parseFormHtml(html: string): OmpFormSection[] {
     }
   }
 
+  const deckLabel = (raw: string | null): string => (raw ?? '').replace(/\s+/g, ' ').trim()
+  /** booldeck 卡片正文：块级标签之间换行、<br> 换行；插图交给 media */
+  // shortcut: 卡片正文只压成纯文本，mermaid 图与表格不单独渲染（表格按空格拼一行），
+  // 用户要求卡片里的图能画出来时再补渲染层
+  const deckCardText = (el: Element): string => {
+    const out: string[] = []
+    const visit = (node: Node): void => {
+      if (node.nodeType === 3) {
+        out.push(node.textContent ?? '')
+        return
+      }
+      if (node.nodeType !== 1) return
+      const childEl = node as Element
+      const tag = childEl.localName
+      if (tag === 'svg' || tag === 'img') return
+      if (tag === 'br') {
+        out.push('\n')
+        return
+      }
+      if (tag === 'td' || tag === 'th') out.push(' ')
+      const wrap = DECK_BLOCK_TAGS[tag] === true
+      if (wrap) out.push('\n')
+      for (const child of Array.from(childEl.childNodes)) visit(child)
+      if (wrap) out.push('\n')
+    }
+    for (const child of Array.from(el.childNodes)) visit(child)
+    return out.join('').replace(/[^\S\n]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  }
+  const collectDeckMedia = (parent: Element, into: OmpFormMedia[]): void => {
+    for (const el of Array.from(parent.children)) {
+      const tag = el.localName
+      if (tag === 'svg') {
+        const markup = el.outerHTML
+        if (markup.length <= FORM_MEDIA_SVG_MAX) into.push({ kind: 'svg', markup })
+        continue
+      }
+      if (tag === 'img') {
+        const src = (el.getAttribute('src') ?? '').trim()
+        if (src && src.length <= FORM_MEDIA_SRC_MAX) {
+          into.push({ kind: 'img', src, alt: (el.getAttribute('alt') ?? '').trim().slice(0, 200) })
+        }
+        continue
+      }
+      collectDeckMedia(el, into)
+    }
+  }
+  /** `<booldeck>`：每张 `<card>` 是一张 yes/no 卡片；card 级 yes/no 覆盖 deck 级 */
+  const collectDeck = (deckEl: Element): void => {
+    const deckYes = deckLabel(deckEl.getAttribute('yes')) || 'Yes'
+    const deckNo = deckLabel(deckEl.getAttribute('no')) || 'No'
+    for (const card of Array.from(deckEl.querySelectorAll('card'))) {
+      const media: OmpFormMedia[] = []
+      collectDeckMedia(card, media)
+      deckCards.push({
+        name: card.getAttribute('name') ?? '',
+        text: deckCardText(card),
+        media,
+        yes: deckLabel(card.getAttribute('yes')) || deckYes,
+        no: deckLabel(card.getAttribute('no')) || deckNo,
+      })
+    }
+  }
+
   // 深度优先遍历：fieldset 开新分区（legend 是标题），控件按出现顺序入当前分区
   const walk = (parent: Element): void => {
     for (const el of Array.from(parent.children)) {
@@ -1569,6 +1652,10 @@ export function parseFormHtml(html: string): OmpFormSection[] {
         walk(el)
         // fieldset 可以嵌套：回到外层时续开一个空标题分区接住后续控件
         openSection('')
+        continue
+      }
+      if (local === 'booldeck') {
+        collectDeck(el)
         continue
       }
       if (local === 'input' || local === 'select' || local === 'textarea') {
@@ -1603,7 +1690,10 @@ export function parseFormHtml(html: string): OmpFormSection[] {
         !field.options.some((option) => /^\s*other\b/i.test(option.label))
     }
   }
-  return sections.filter((section) => section.fields.length > 0 || section.media.length > 0)
+  return {
+    sections: sections.filter((section) => section.fields.length > 0 || section.media.length > 0),
+    deck: deckCards.length > 0 ? { cards: deckCards } : undefined,
+  }
 }
 
 /** ask 请求的问题清单解析（questions[].options[].label 是应答身份，必须原样保留） */
@@ -1703,7 +1793,7 @@ function parseUiRequest(record: RawFrame): OmpUiRequest {
     secret: kind === 'input' && bool(record, 'secret') === true ? true : undefined,
     // form 的原始 HTML 与解析结果：仅 form 请求携带（omp 19.1.0+ 的 ask 工具）
     formHtml: kind === 'form' ? str(record, 'html') || undefined : undefined,
-    form: kind === 'form' ? { sections: parseFormHtml(str(record, 'html')) } : undefined,
+    form: kind === 'form' ? parseFormPayload(str(record, 'html')) : undefined,
     questions: kind === 'ask' ? parseAskQuestions(field(record, 'questions')) : undefined,
     requestedAt: Date.now(),
   }
