@@ -57,25 +57,56 @@ function matchActiveNodes(
   normalize: (raw: string) => string,
 ): Map<string, string> {
   const matched = new Map<string, string>()
+  const used = new Set<number>()
+  // 空白规整（折叠连续空白）：两侧对换行/缩进的细微差异不该让整段失配
+  const squash = (raw: string): string => normalize(raw).replace(/\s+/g, ' ').trim()
+  const exactTexts = userMessages.map((message) => normalize(message.text))
+  const squashedTexts = userMessages.map((message) => squash(message.text))
   let cursor = 0
   for (const node of activeNodes) {
-    const target = normalize(node.text)
-    if (!target) continue
-    let hit = -1
-    if (cursor < userMessages.length && normalize(userMessages[cursor].text) === target) {
-      hit = cursor
-    } else {
-      const end = Math.min(userMessages.length, cursor + MATCH_WINDOW)
-      for (let index = cursor; index < end; index += 1) {
-        if (normalize(userMessages[index].text) === target) {
-          hit = index
+    const targetExact = normalize(node.text)
+    if (!targetExact) continue
+    const targetSquashed = squash(node.text)
+    const findFrom = (start: number, end: number, texts: string[]): number => {
+      for (let index = start; index < end; index += 1) {
+        if (!used.has(index) && texts[index] === (texts === exactTexts ? targetExact : targetSquashed)) {
+          return index
+        }
+      }
+      return -1
+    }
+    const windowEnd = Math.min(userMessages.length, cursor + MATCH_WINDOW)
+    let hit = cursor < userMessages.length && !used.has(cursor) && exactTexts[cursor] === targetExact
+      ? cursor
+      : findFrom(cursor, windowEnd, exactTexts)
+    if (hit < 0) hit = findFrom(cursor, windowEnd, squashedTexts)
+    if (hit < 0 && node.timestamp !== undefined) {
+      // 同会话内树节点与历史消息时间戳同源：只在文本前段仍能对上时按时刻兜底
+      // （消息正文可能被字节上限截断）。文本完全不同的条目宁可不配，绝不误跳。
+      const head = targetSquashed.slice(0, 12)
+      let fallback = -1
+      for (let index = 0; index < userMessages.length; index += 1) {
+        if (used.has(index) || userMessages[index].timestamp !== node.timestamp) continue
+        if (exactTexts[index] === targetExact || squashedTexts[index] === targetSquashed) {
+          fallback = index
+          break
+        }
+        const candidate = squashedTexts[index]
+        if (head.length >= 12 && candidate.startsWith(head)) {
+          fallback = index
+          break
+        }
+        if (candidate.length >= 12 && targetSquashed.startsWith(candidate.slice(0, 12))) {
+          fallback = index
           break
         }
       }
+      hit = fallback
     }
     if (hit < 0) continue
     matched.set(node.id, userMessages[hit].id)
-    cursor = hit + 1
+    used.add(hit)
+    cursor = Math.max(cursor, hit + 1)
   }
   return matched
 }

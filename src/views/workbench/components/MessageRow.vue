@@ -39,8 +39,6 @@ const props = withDefaults(defineProps<{
    * null（独立复用 / 单测未传）回落为本行自身含计划标题即挂。
    */
   planCard?: boolean | null
-  /** 用户问题块挂载回调：父级用它登记锚点，供「历史问题」跳转 */
-  registerQuestion?: (id: string, el: unknown) => void
   /**
    * 消息流的「全部展开 / 全部折叠」下压值；null（默认）= 交给每块自己的状态。
    *
@@ -327,7 +325,6 @@ async function clearNotes(): Promise<void> {
   </div>
   <div
     v-else-if="props.message.role === 'user'"
-    :ref="(el: unknown) => props.registerQuestion?.(props.message.id, el)"
     class="user-block"
   >
     <span class="user-mark">&gt;</span>
@@ -496,17 +493,19 @@ async function clearNotes(): Promise<void> {
         @update:model-value="updateGlobal"
       />
     </div>
-  </div>
-  <!-- 每问小结：该问题完成后的 token 消耗与耗时（进行中黄色实时计时，完成绿色） -->
-  <div v-if="props.summary" class="turn-summary" :class="{ 'is-running': props.summary.running }">
-    <span v-if="props.summary.tokens !== null" class="turn-chip">
-      <MyIcon name="DataLine" class="turn-chip-icon" />
-      {{ t('omp.turnTokens', { n: formatTokenCount(props.summary.tokens) }) }}
-    </span>
-    <span class="turn-chip">
-      <MyIcon name="Clock" class="turn-chip-icon" />
-      {{ t('omp.turnElapsed', { time: formatDurationLong(summaryElapsedMs, t) }) }}
-    </span>
+    <!-- 每问小结：该问题完成后的 token 消耗与耗时（进行中黄色实时计时，完成绿色）。
+         必须在 assistant-row 内部：作为独立根节点时虚拟列表只量第一个根元素，
+         小结高度不进 offsets，长会话滚动就会与真实布局错位。 -->
+    <div v-if="props.summary" class="turn-summary" :class="{ 'is-running': props.summary.running }">
+      <span v-if="props.summary.tokens !== null" class="turn-chip">
+        <MyIcon name="DataLine" class="turn-chip-icon" />
+        {{ t('omp.turnTokens', { n: formatTokenCount(props.summary.tokens) }) }}
+      </span>
+      <span class="turn-chip">
+        <MyIcon name="Clock" class="turn-chip-icon" />
+        {{ t('omp.turnElapsed', { time: formatDurationLong(summaryElapsedMs, t) }) }}
+      </span>
+    </div>
   </div>
 </template>
 
@@ -821,8 +820,8 @@ async function clearNotes(): Promise<void> {
   display: flex;
   justify-content: flex-start;
   gap: $space-2;
-  /* 消息列表行距是 $space-4：往上收一点，小结贴住内容，不像单独一行漂在右边 */
-  margin-top: -$space-3;
+  /* assistant-row 的 gap 是 $space-2：上收 $space-1 后与正文净距为 $space-1（同旧布局的 4px） */
+  margin-top: -$space-1;
 }
 
 .turn-chip {

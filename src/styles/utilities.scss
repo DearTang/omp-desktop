@@ -329,16 +329,40 @@
   }
 }
 
-// ── 窗口隐藏（挂到托盘 / 悬浮球收起）时停掉一切动画 ──
+// ── 窗口隐藏（挂到托盘 / 悬浮球收起）时停掉无限循环动画 ──
 // WebView2 在窗口 hide 后仍按 60fps 出帧（document.hidden 不会翻转），
 // 页面上只要还有任意一个无限动画，GPU/渲染进程就会一直空转。
 // class 由 useWindowVisible 依 Rust 的 window://visibility 事件同步。
+//
+// 只暂停无限循环的状态/装饰动画，**不要**用通配符暂停一切 animation：
+// 一次性入场动画（myui 的 .my-popper.my-popover 在 data-state=open 时
+// animation: var(--motion-pop)，my-pop-in 从 opacity: 0 起）若被暂停就会
+// 冻在首帧，弹层在 DOM 里可聚焦却完全透明 —— 用户看到「点击没反应」。
 html.window-hidden {
   *,
   *::before,
   *::after {
-    animation-play-state: paused !important;
     transition: none !important;
+  }
+
+  .is-pulse,
+  .is-spin,
+  .is-busy,
+  .fb-dot,
+  .my-spinner,
+  .my-icon.is-spinning,
+  .my-button__spinner,
+  .my-toggle__spinner,
+  .my-status-dot__dot.is-pulse,
+  .my-skeleton.is-animated .my-skeleton__row,
+  .el-loading-spinner *,
+  .oin-spinner,
+  .fp-refresh.is-refreshing svg,
+  .project-tool-dot,
+  .pb-preview-strip,
+  .message-prose.is-caret > :last-child::after,
+  [data-motion='decorative'] {
+    animation-play-state: paused !important;
   }
 }
 

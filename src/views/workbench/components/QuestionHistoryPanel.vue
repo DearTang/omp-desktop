@@ -139,7 +139,11 @@ function jump(row: QuestionRow): void {
  * 现在这些行给「加载并跳转」：点选后全量加载（顶部提示条给进度），加载完成
  * rows 自动按全量消息重新配对，再跳到这一问。骨架元信息（条数/工具/耗时）
  * 来自 trimOldestTurns 折叠登记的 historyTurns，按 timestamp 对到行上。 */
-const historyTruncated = computed(() => props.session?.historyProgress?.value.truncated === true)
+const historyTruncated = computed(() => {
+  const progress = props.session?.historyProgress?.value
+  if (progress?.truncated === true) return true
+  return (props.session?.state.historyTurns?.length ?? 0) > 0
+})
 
 /** timestamp → 该轮骨架（两侧时间戳同源于 omp 帧的 timestampOf，可直接对齐） */
 const turnMetaByTimestamp = computed(() => {
@@ -160,9 +164,13 @@ function unloadedMetaText(row: QuestionRow): string {
   return parts.join(' · ')
 }
 
-/** 当前路径的问题、正文不在内存：历史被截断时给「加载并跳转」入口 */
+/**
+ * 当前路径的问题、正文不在内存：给「加载并跳转」入口。
+ * 不再依赖一次性的 historyTruncated 布尔（预算裁剪 / 状态同步延迟会让它长期为假，
+ * 早期提问于是连按钮都没有）；active 且配对不上就是需要加载，点下去自行判定。
+ */
 function isUnloadableJump(row: QuestionRow): boolean {
-  return historyTruncated.value && row.active && !row.messageId && row.nodeId !== null
+  return row.active && !row.messageId && row.nodeId !== null
 }
 
 /** 跳转加载中的行（按钮级 loading） */
@@ -172,6 +180,10 @@ let jumpSeq = 0
 async function jumpToUnloaded(row: QuestionRow): Promise<void> {
   const session = props.session
   if (!session || !isUnloadableJump(row) || jumpingId.value) return
+  if (session.historyProgress?.value.loading === true) {
+    toast(t('omp.historyBusy'), { type: 'info' })
+    return
+  }
   const seq = ++jumpSeq
   jumpingId.value = row.key
   try {
@@ -182,10 +194,21 @@ async function jumpToUnloaded(row: QuestionRow): Promise<void> {
     if (paired?.messageId) {
       emit('update:modelValue', false)
       emit('jump', paired.messageId)
+      return
     }
-    // 配对仍失败：不跳也不报错（树/消息不一致的极端情形），行保留可再试
-  } catch {
-    // 失败文案由消息流顶部的提示条呈现（historyProgress.error），这里不重复
+    // 加载成功了但目标仍未配对：多是超内存预算被 enforceTextBudget 再次裁掉。
+    // 预算裁剪只登记 historyTurns、不回写 historyProgress.truncated，判据必须与
+    // historyTruncated（progress.truncated ∪ historyTurns 非空）同源。
+    const budgetBlocked = historyTruncated.value
+    toast(t(budgetBlocked ? 'omp.historyJumpBudgetBlocked' : 'omp.historyJumpNotFound'), {
+      type: 'warning',
+    })
+  } catch (error) {
+    // 失败不再静默：session_busy / 分页错误都给出可见原因，行保留可再试
+    const reason =
+      session.historyProgress?.value.error ||
+      (error instanceof Error ? error.message : String(error))
+    toast(t('omp.historyJumpFailed', { reason }), { type: 'error' })
   } finally {
     if (seq === jumpSeq) jumpingId.value = ''
   }
@@ -375,6 +398,17 @@ async function forkFrom(row: QuestionRow): Promise<void> {
                     :name="jumpingId === row.key ? 'Loading' : 'ArrowUp'"
                     :class="{ 'is-busy': jumpingId === row.key }"
                   />
+                </button>
+              </MyTooltip>
+              <!-- 非当前分支：不自动切分支，跳转入口禁用并说明原因 -->
+              <MyTooltip v-else-if="row.nodeId && !row.active" :content="t('omp.historyJumpOtherBranch')" placement="left">
+                <button
+                  type="button"
+                  class="qh-jump-btn"
+                  disabled
+                  :aria-label="`${t('omp.historyJumpOtherBranch')}: ${row.text}`"
+                >
+                  <MyIcon name="ArrowUp" />
                 </button>
               </MyTooltip>
               <!-- 分支：树不可用时没有 nodeId，这一列整体不渲染 -->

@@ -18,6 +18,7 @@ import ElementPlus from 'element-plus'
 import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import QuestionHistoryPanel from '@/views/workbench/components/QuestionHistoryPanel.vue'
+import { toast } from '@/components/MyUI'
 import type { SessionTreeNodeView, SessionTreeView } from '@/services/omp/transcript'
 
 setupMyUII18n(i18n)
@@ -109,6 +110,10 @@ describe('历史问题面板：清单渲染', () => {
     expect(wrapper.text()).toContain(i18n.global.t('omp.sessionTreeOther'))
     // 三行都有分支按钮（非活动分支也能从那里切过去）
     expect(wrapper.findAll('.qh-branch-btn').length).toBe(6)
+    // 跳转入口：活动行可点、非活动分支禁用并给原因
+    const jumpButtons = wrapper.findAll('.qh-jump-btn')
+    expect(jumpButtons.length).toBe(3)
+    expect(jumpButtons.filter((button) => button.attributes('disabled') !== undefined).length).toBe(1)
   })
 
   it('树没到位时退回消息流：每行仍可跳转，但没有分支按钮', async () => {
@@ -119,6 +124,69 @@ describe('历史问题面板：清单渲染', () => {
     expect(rows.length).toBe(2)
     expect(wrapper.findAll('.qh-branch-btn').length).toBe(0)
     expect(wrapper.findAll('.qh-jump-btn').length).toBe(2)
+  })
+
+  it('当前路径但未载入的早期提问：历史未标截断也给跳转入口', async () => {
+    // 旧实现要求 historyTruncated 为真才给「加载并跳转」，预算裁剪/状态滞后时按钮消失
+    const session = fakeSession(viewOf(userNode('root', '早期提问', true)), [])
+    const wrapper = await mountPanel(session)
+    expect(wrapper.findAll('.qh-jump-btn').length).toBe(1)
+  })
+
+  it('加载并跳转失败：给出可见错误提示并复位的 loading 状态', async () => {
+    vi.mocked(toast).mockClear()
+    const session = fakeSession(viewOf(userNode('root', '早期提问', true)), [], {
+      historyProgress: { value: { loading: false, loaded: 0, total: 0, retained: 0, truncated: true, error: '' } },
+      loadFullHistory: vi.fn(async () => {
+        throw new Error('session_busy')
+      }),
+    })
+    const wrapper = await mountPanel(session)
+    await wrapper.find('.qh-jump-btn').trigger('click')
+    await nextTick()
+    await nextTick()
+    expect(vi.mocked(toast)).toHaveBeenCalledWith(
+      expect.stringContaining('session_busy'),
+      expect.objectContaining({ type: 'error' }),
+    )
+    expect(wrapper.find('.qh-jump-btn').exists()).toBe(true)
+  })
+
+  it('加载并跳转后仍找不到目标（超预算被再次裁剪）：提示预算受限', async () => {
+    vi.mocked(toast).mockClear()
+    const session = fakeSession(viewOf(userNode('root', '早期提问', true)), [], {
+      historyProgress: { value: { loading: false, loaded: 0, total: 0, retained: 0, truncated: true, error: '' } },
+      loadFullHistory: vi.fn(async () => undefined),
+    })
+    const wrapper = await mountPanel(session)
+    await wrapper.find('.qh-jump-btn').trigger('click')
+    await nextTick()
+    await nextTick()
+    expect(vi.mocked(toast)).toHaveBeenCalledWith(
+      expect.stringContaining('内存预算'),
+      expect.objectContaining({ type: 'warning' }),
+    )
+  })
+
+  it('预算裁剪只登记 historyTurns、未回写 progress.truncated 时仍提示预算受限', async () => {
+    vi.mocked(toast).mockClear()
+    const session = fakeSession(viewOf(userNode('root', '早期提问', true)), [], {
+      state: {
+        status: { streaming: false, awaitingResponse: false, exited: false },
+        messages: [],
+        historyTurns: [{ question: '早期提问', timestamp: 1, messageCount: 2, toolCount: 0 }],
+      },
+      historyProgress: { value: { loading: false, loaded: 0, total: 0, retained: 0, truncated: false, error: '' } },
+      loadFullHistory: vi.fn(async () => undefined),
+    })
+    const wrapper = await mountPanel(session)
+    await wrapper.find('.qh-jump-btn').trigger('click')
+    await nextTick()
+    await nextTick()
+    expect(vi.mocked(toast)).toHaveBeenCalledWith(
+      expect.stringContaining('内存预算'),
+      expect.objectContaining({ type: 'warning' }),
+    )
   })
 
   it('树加载失败保留降级清单并给出提示，不遮住列表', async () => {

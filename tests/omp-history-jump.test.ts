@@ -2,9 +2,8 @@
  * 历史问题面板 → 消息流跳转（端到端挂载）。
  *
  * 覆盖的是整条链：面板行 → jump 事件 → TranscriptPane.jumpToMessage →
- * 渲染窗口扩容 → 锚点登记 → scrollIntoView。中间任一环断了都表现为
- * 「点了问题没反应」，而单测此前只测了 buildQuestionRows 的配对结果，
- * 挂点之后的行为完全没有断言。
+ * 渲染窗口扩容 → 目标行挂载定位。happy-dom 没有真实布局，这里断言目标行
+ * 确实进入渲染窗口（DOM 里能找到它）；真实位移靠浏览器验证。
  */
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 import { reactive, ref, nextTick } from 'vue'
@@ -52,20 +51,6 @@ function makeSession(tree: SessionTreeView | null = null, pairs = PAIRS) {
   }
 }
 
-/** happy-dom 不实现布局也不实现 scrollIntoView：记录每次调用及其宿主元素 */
-function spyScrollIntoView() {
-  const calls: Array<{ text: string; options: unknown }> = []
-  const spy = vi.fn(function (this: HTMLElement, options?: unknown) {
-    calls.push({ text: this.textContent ?? '', options })
-  })
-  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
-    value: spy,
-    configurable: true,
-    writable: true,
-  })
-  return { calls, spy }
-}
-
 async function openPanel(wrapper: ReturnType<typeof mount>) {
   await wrapper.find('.float-tools .history-questions').trigger('click')
   // 面板开合走 v-if，且树是 await 回来的：等几拍让清单渲染完
@@ -101,8 +86,7 @@ describe('历史问题跳转', () => {
     wrapper.unmount()
   })
 
-  it('点击问题跳到该问题：滚到对应锚点而不是被底部跟随拽回', async () => {
-    const { calls } = spyScrollIntoView()
+  it('点击问题跳到该问题：目标行进入渲染窗口而不是被底部跟随拽回', async () => {
     const wrapper = mount(TranscriptPane, {
       props: { session: makeSession() as never },
       global: { plugins: [ElementPlus, i18n] },
@@ -118,11 +102,11 @@ describe('历史问题跳转', () => {
     await oldest.find('.qh-jump-btn').trigger('click')
     for (let i = 0; i < 5; i += 1) await nextTick()
 
-    expect(calls.length).toBeGreaterThan(0)
-    expect(calls.at(-1)?.text).toContain('第 0 个问题')
-    // 必须瞬时：smooth 的中间滚动会触发窗口重算，把还远在视口外的目标行卸载，
-    // 动画随之停住（用户看到的「点了只挪一点 / 没跳到位」）
-    expect(calls.at(-1)?.options).toMatchObject({ behavior: 'auto', block: 'start' })
+    // 目标行（很早的问题）必须真正进入渲染窗口，而不是只改了滚动位置
+    const renderedQuestions = wrapper.findAll('.user-block').map((item) => item.text())
+    expect(renderedQuestions.some((text) => text.includes('第 0 个问题'))).toBe(true)
+    // 跳转后脱离底部跟随，回底按钮出现
+    expect(wrapper.find('.float-btn--bottom').exists()).toBe(true)
     // 面板点击后应自行关闭
     expect(wrapper.find('.qh-panel').exists()).toBe(false)
 
@@ -157,7 +141,6 @@ describe('历史问题跳转', () => {
    * 改为给这两条重型用例显式放宽预算。
    */
   it('跳到很早的问题不会把目标到末尾的消息全渲染出来', async () => {
-    spyScrollIntoView()
     const wrapper = mount(TranscriptPane, {
       props: { session: makeSession(null, BIG_PAIRS) as never },
       global: { plugins: [ElementPlus, i18n] },
@@ -178,7 +161,6 @@ describe('历史问题跳转', () => {
   }, 30_000)
 
   it('跳到历史位置后「回到底部」能把窗口带回最新行', async () => {
-    spyScrollIntoView()
     const wrapper = mount(TranscriptPane, {
       props: { session: makeSession(null, BIG_PAIRS) as never },
       global: { plugins: [ElementPlus, i18n] },
@@ -210,7 +192,6 @@ describe('历史问题跳转', () => {
    * 现在点跳转 = 先全量加载（顶部提示条给进度）→ rows 按全量消息重新配对 → 跳回该问。
    */
   it('未加载的早期提问：点跳转先全量加载，配对成功后跳回该问题', async () => {
-    const { calls } = spyScrollIntoView()
     const RETAINED = 5
     const ALL = 24
     // 会话树：完整 ALL 问全在当前路径；内存只留最近 RETAINED 问（保留窗口）
@@ -271,11 +252,11 @@ describe('历史问题跳转', () => {
     await oldest!.find('.qh-jump-btn').trigger('click')
     for (let i = 0; i < 8; i += 1) await nextTick()
 
-    // 全量加载被触发，成功后面板关闭并跳到最早一问
+    // 全量加载被触发，成功后面板关闭，最早一问进入渲染窗口
     expect(fullLoad).toHaveBeenCalledTimes(1)
     expect(wrapper.find('.qh-panel').exists()).toBe(false)
-    expect(calls.length).toBeGreaterThan(0)
-    expect(calls.at(-1)?.text).toContain('第 0 个问题')
+    const renderedQuestions = wrapper.findAll('.user-block').map((item) => item.text())
+    expect(renderedQuestions.some((text) => text.includes('第 0 个问题'))).toBe(true)
 
     wrapper.unmount()
   })

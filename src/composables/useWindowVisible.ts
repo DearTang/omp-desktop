@@ -39,10 +39,13 @@ function ensureInstalled(): void {
   if (!isTauriRuntime()) return
   // 初始可见：窗口是显示着挂载的（隐藏启动的场景由 Rust 侧首帧事件纠正）
   apply(true)
-  void import('@/api/omp/bridge')
-    .then(({ listenChannel }) =>
-      listenChannel('window://visibility', (payload) => {
-        const next = payload.visible
+  // 只监听当前窗口：Tauri 的全局 listen() 默认 target 是 { kind: 'Any' }，
+  // 走 listenChannel 会收到悬浮球 / 桌宠 / 桌面活动窗的 visible:false，
+  // 主窗口被挂上 window-hidden 后弹层入场动画冻在 opacity:0 → 点击无反应。
+  void import('@tauri-apps/api/webviewWindow')
+    .then(({ getCurrentWebviewWindow }) =>
+      getCurrentWebviewWindow().listen('window://visibility', (event) => {
+        const next = (event.payload as { visible?: unknown } | null | undefined)?.visible
         if (typeof next === 'boolean') apply(next)
       }),
     )

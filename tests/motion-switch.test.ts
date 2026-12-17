@@ -98,6 +98,25 @@ describe('动效词汇表', () => {
     // 兜底静态值：JS 步进的悬浮球脉冲停表后不应冻结在半透明相位
     expect(utils).toContain('--fb-dot-opacity')
   })
+
+  it('窗口隐藏只暂停无限循环动画，不冻结一次性入场动画（弹层会停在 opacity:0）', () => {
+    const start = utils.indexOf('html.window-hidden {')
+    expect(start).toBeGreaterThan(-1)
+    const block = utils.slice(start, utils.indexOf('\n}', start))
+    // 通配符块里只能清过渡，不能暂停 animation（否则 .my-popper 的 my-pop-in 冻在首帧）
+    expect(block).not.toMatch(/\*\s*\{[^}]*animation-play-state/)
+    expect(block).toContain('animation-play-state: paused')
+    for (const selector of ['.is-pulse', '.is-spin', '.my-spinner', '.my-status-dot__dot.is-pulse']) {
+      expect(block).toContain(selector)
+    }
+  })
+
+  it('窗口可见性事件只监听当前窗口（全局 listen 会串到悬浮球 / 桌宠的 visible:false）', () => {
+    const visible = read('src/composables/useWindowVisible.ts')
+    expect(visible).toContain('getCurrentWebviewWindow()')
+    expect(visible).toContain("listen('window://visibility'")
+    expect(visible).not.toContain("listenChannel('window://visibility'")
+  })
 })
 
 describe('动效只挂在「真的在跑」的状态上', () => {

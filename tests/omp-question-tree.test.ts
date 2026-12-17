@@ -63,6 +63,20 @@ describe('buildQuestionRows', () => {
     expect(rows.every((row) => row.messageId === null)).toBe(true)
   })
 
+  it('文本只差连续空白时也能配对', () => {
+    const tree = treeOf([node('a1', '第一问  有\n空白', { timestamp: 1000 })])
+    const rows = buildQuestionRows([userMessage('h1', '第一问 有 空白', 1000)], tree)
+    expect(rows[0].messageId).toBe('h1')
+  })
+
+  it('文本前段一致但被截断时按同一 timestamp 兜底配对', () => {
+    const tree = treeOf([
+      node('a1', '这是一个很长的问题，前半段一致，后半段内容因长度限制被截断', { timestamp: 1000 }),
+    ])
+    const rows = buildQuestionRows([userMessage('h1', '这是一个很长的问题，前半段一致', 1000)], tree)
+    expect(rows[0].messageId).toBe('h1')
+  })
+
   it('消息流多出一条导致整体错位时，在邻近窗口内按文本找回', () => {
     const tree = treeOf([node('a1', '甲', { timestamp: 1000 }), node('a2', '乙', { timestamp: 2000 })])
     // 消息流里「乙」之前多了一条树中没有的提问（omp 折叠/去重口径差异）

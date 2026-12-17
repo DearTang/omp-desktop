@@ -215,6 +215,75 @@ describe('消息流贴底跟随', () => {
     wrapper.unmount()
   })
 
+  it('贴底附近小幅上翻（原地距底小于 48px）也立即脱离跟随，内容 RO 不拽回', async () => {
+    const wrapper = mountPane(makeSession())
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    const bottom = geo.getTop()
+
+    // 上翻 20px：原地距底 20px（小于 PIN_GAP=48），旧实现仍保持 pinned 并被拽回
+    el.dispatchEvent(new Event('wheel'))
+    geo.setTop(bottom - 20)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    // 流式内容继续变高触发内容 RO：保持用户位置，不追底
+    geo.grow(400)
+    fireResize()
+    await nextTick()
+    expect(geo.getTop()).toBe(bottom - 20)
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('贴底附近连续两格上翻（距底仍在 48px 内）：保持脱离，内容 RO 到期后不拽回', async () => {
+    let clock = Date.now()
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock)
+    const wrapper = mountPane(makeSession())
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    const bottom = geo.getTop()
+
+    // 第一格上翻 20px：脱离跟随
+    el.dispatchEvent(new Event('wheel'))
+    geo.setTop(bottom - 20)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    // 第二格再上翻 10px（仍在 PIN_GAP 内）：不能被末尾的「回底重新跟随」拉回 pinned
+    el.dispatchEvent(new Event('wheel'))
+    geo.setTop(bottom - 30)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    // 用户停手超过 USER_SCROLL_TTL，流式内容继续变高触发内容 RO：不得拽回底部
+    clock += 1000
+    geo.grow(400)
+    fireResize()
+    await nextTick()
+    expect(geo.getTop()).toBe(bottom - 30)
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    nowSpy.mockRestore()
+    wrapper.unmount()
+  })
+
   it('用户慢速上滚（单帧不足 1px）不会被立刻拽回底部', async () => {
     const wrapper = mountPane(makeSession())
     await nextTick()
