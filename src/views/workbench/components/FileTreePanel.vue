@@ -6,14 +6,12 @@
  * （`list_project_dir`），不做整仓遍历——重目录的跳过口径与 `@` 补全一致
  * （node_modules / target / dist 等），但仍可能有几千层的真实项目。
  *
- * 懒加载用 EP 的 lazy 模式（`:load` 按层拉取）；过滤也用 EP 的
- * `filter`（MyTree 的 filterNodeMethod 默认按 label 即 name 匹配）：
- * 只切节点可见性、不动 `:data`，树不重建——已展开目录与已加载的子层
- * 都保得住，过滤后重新展开不会重复请求（EP tree-node 对每个节点
- * v-show node.visible，lazy 下同样生效）。
- * 关键细节：节点必须显式带 `isLeaf`——EP 在非 lazy 下按 children 是否为空
- * 判叶子（node.mjs 的 updateLeafState），「已加载但还没展开」的目录会被
- * 误判成叶子、展开箭头 visibility:hidden，懒加载永远触发不到。
+ * 懒加载用 `lazy` 模式（`:load` 按层拉取）；筛选框非空时改为**全项目搜索**
+ * （`searchProjectFiles`，与输入框 `@` 补全同一数据源）：结果以扁平路径列表
+ * 呈现，文件点击打开预览、目录点击回到树中逐层展开定位；清空筛选立即恢复
+ * 原树（隐藏而非卸载，展开态与已加载层都保得住）。
+ * 关键细节：节点必须显式带 `isLeaf`——非 lazy 下按 children 是否为空
+ * 判叶子，「已加载但还没展开」的目录会被误判成叶子、展开箭头隐藏。
  *
  * 交互（2026-11-20 改，2026-11-19 起是树铺满 + 预览右浮层并置）：树铺满 tab，
  * **双击目录展开下级、双击文件整块接管 tab 显示预览**，单击只选中。
@@ -27,11 +25,12 @@
  * （`onDragDropEvent`），WebView2 在原生拖放下不发 HTML5 drop 事件，
  * 只有 pointer 事件还可靠。拖动语义与手势实现在 `use-text-drag.ts`。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onScopeDispose, ref, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
 import { MyAlert, MyDropdown, MyIcon, MyTree, promptDialog, toast } from '@/components/MyUI'
 import type { MyDropdownItem } from '@/components/MyUI'
 import { listProjectDir, type ProjectDirEntry } from '@/services/omp/file-tree'
+import { searchProjectFiles, type ProjectFileHit } from '@/services/omp/file-search'
 import { listRemoteDirs, remoteTreeEntry, type RemoteFileScope } from '@/services/omp/remote-dev'
 import { gitBranches, gitCreateBranch, gitSwitchBranch } from '@/api/omp/commands'
 import type { GitBranchEntry, GitChangeKind } from '@/api/omp/types'
@@ -77,7 +76,6 @@ const filter = ref('')
  *  （vue-tsc 的 TS2344）。 */
 const treeRef = ref<{
   getNode: (key: unknown) => { expand: () => void; collapse: () => void } | undefined
-  filter: (value: string) => void
 }>()
 
 /** 每目录请求序号：同目录的慢响应不得覆盖它的更新响应 */
@@ -162,13 +160,114 @@ function findNode(list: TreeNode[], path: string): TreeNode | undefined {
   return undefined
 }
 
+/* ---------- 全项目搜索（筛选框） ---------- */
+
+/** 与 `@` 补全菜单同源：防抖 + 上限 50 条，避免每次按键都整仓遍历 */
+const SEARCH_DEBOUNCE_MS = 150
+const MAX_SEARCH_HITS = 50
+const searchQuery = computed(() => filter.value.trim())
+const searchHits = ref<ProjectFileHit[]>([])
+const searching = ref(false)
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+let searchSeq = 0
+
+function clearSearch(): void {
+  clearTimeout(searchTimer)
+  searchSeq += 1
+  searchHits.value = []
+  searching.value = false
+}
+
+function runSearch(): void {
+  const cwd = props.cwd
+  const query = searchQuery.value
+  if (!cwd || !query) {
+    clearSearch()
+    return
+  }
+  clearTimeout(searchTimer)
+  const seq = ++searchSeq
+  searching.value = true
+  // 先清旧命中：新 query 的防抖/请求期间不能留着上一轮结果可被误点
+  searchHits.value = []
+  const scope = props.remoteScope
+  searchTimer = setTimeout(() => {
+    void (async () => {
+      try {
+        const hits = await searchProjectFiles(cwd, query, scope)
+        if (seq !== searchSeq) return
+        searchHits.value = Array.isArray(hits) ? hits.slice(0, MAX_SEARCH_HITS) : []
+        searching.value = false
+      } catch {
+        if (seq !== searchSeq) return
+        searchHits.value = []
+        searching.value = false
+      }
+    })()
+  }, SEARCH_DEBOUNCE_MS)
+}
+
+watch(searchQuery, (query) => {
+  if (query) runSearch()
+  else clearSearch()
+})
+
+watch(
+  () => [props.cwd, props.remoteScope?.hostId, props.remoteScope?.workspace] as const,
+  () => {
+    if (searchQuery.value) runSearch()
+    else clearSearch()
+  },
+)
+
+onScopeDispose(() => clearTimeout(searchTimer))
+
+function onSearchHit(hit: ProjectFileHit): void {
+  if (hit.isDir) {
+    void locateDirectory(hit.path)
+    return
+  }
+  emit('open-file', hit.path)
+}
+
 /**
- * 过滤交给 EP 的 filter（MyTree 默认 filterNodeMethod 按 label=name 模糊
- * 匹配）：只切节点可见性、`:data` 引用不动。改 `:data` 过滤会让 EP 全量
- * 重建树——展开态塌掉、已加载子层作废、再展开还要重复请求。
- * 空串调用即恢复全部可见。
+ * 目录结果点击：清空筛选并在树里逐层展开到该目录。
+ * 先把各级祖先的子项写入 `nodes`（让 Reka 索引能按 key 找到深层节点），
+ * 再依次 `expand()`；expand 未命中懒加载缓存时会再走一次 `load`，只读一层目录。
  */
-watch(filter, (query) => treeRef.value?.filter(query.trim()))
+async function locateDirectory(raw: string): Promise<void> {
+  const full = raw.replace(/\/+$/, '')
+  const cwd = props.cwd
+  if (!full || !cwd) return
+  const generation = scopeGeneration
+  const parts = full.split('/').filter(Boolean)
+  filter.value = ''
+  await nextTick()
+  let parent = ''
+  for (const part of parts) {
+    const entries = await listDir(parent)
+    if (generation !== scopeGeneration) return
+    if (entries === null) return
+    const children = entries.map((entry) => ({ ...entry, isLeaf: !entry.isDir }))
+    if (parent === '') {
+      nodes.value = children
+    } else {
+      const target = findNode(nodes.value, parent)
+      if (!target) return
+      target.children = children
+    }
+    parent = parent ? `${parent}/${part}` : part
+  }
+  await nextTick()
+  if (generation !== scopeGeneration) return
+  let prefix = ''
+  for (const part of parts) {
+    prefix = prefix ? `${prefix}/${part}` : part
+    treeRef.value?.getNode(prefix)?.expand()
+    await nextTick()
+  }
+  activePath.value = full
+}
 
 const emptyText = computed(() =>
   failed.value ? t('omp.fileTreeLoadFailed') : t('omp.fileTreeEmpty'),
@@ -556,6 +655,7 @@ function messageText(cause: unknown): string {
     <MyAlert v-if="failed" tone="warning" compact>{{ t('omp.fileTreeLoadFailed') }}</MyAlert>
     <MyTree
       ref="treeRef"
+      v-show="!searchQuery"
       :key="`${props.cwd ?? ''}#${treeEpoch}`"
       class="file-tree-body"
       aria-multiselectable="true"
@@ -583,7 +683,7 @@ function messageText(cause: unknown): string {
           :data-is-dir="String(data.isDir)"
           :data-path="data.path"
           draggable="false"
-          @pointerdown="data.isDir ? undefined : drag.start($event, { path: data.path })"
+          @pointerdown="drag.start($event, { path: data.path })"
           @dblclick="onNodeDblClick(data)"
         >
           <MyIcon :name="data.isDir ? 'Folder' : 'Document'" class="file-tree-node-icon" />
@@ -611,6 +711,22 @@ function messageText(cause: unknown): string {
         </span>
       </template>
     </MyTree>
+    <!-- 全项目搜索结果：扁平路径列表，文件点击打开预览、目录点击回树定位 -->
+    <div v-show="searchQuery" class="file-tree-results">
+      <p v-if="!searching && searchHits.length === 0" class="file-tree-results-empty">{{ t('omp.fileTreeSearchEmpty') }}</p>
+      <button
+        v-for="hit in searchHits"
+        :key="hit.path"
+        type="button"
+        class="file-tree-result"
+        :class="{ 'is-dir': hit.isDir }"
+        :title="hit.path"
+        @click="onSearchHit(hit)"
+      >
+        <MyIcon :name="hit.isDir ? 'Folder' : 'Document'" class="file-tree-node-icon" />
+        <span class="file-tree-result-path">{{ hit.path }}{{ hit.isDir ? '/' : '' }}</span>
+      </button>
+    </div>
     <!-- 底部常驻提示：交互从「单击打开」改成「双击」后必须告知，
          否则第一次用只会看到高亮、不知道下一步该做什么 -->
     <p class="file-tree-hint">{{ t('omp.fileTreeOpenHint') }}</p>
@@ -771,6 +887,60 @@ function messageText(cause: unknown): string {
   flex-shrink: 0;
   font-size: $fs-xs;
   color: var(--text-tertiary);
+}
+
+/* ---------- 全项目搜索结果列表：与树体同占剩余高度 ---------- */
+.file-tree-results {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.file-tree-results-empty {
+  margin: 0;
+  padding: $space-3 $space-2;
+  text-align: center;
+  color: var(--text-disabled);
+}
+
+.file-tree-result {
+  display: flex;
+  align-items: center;
+  gap: $space-1;
+  width: 100%;
+  padding: 4px $space-2;
+  border: 1px solid transparent;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--surface-translucent-hover);
+    color: var(--text-primary);
+  }
+
+  &.is-dir {
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+.file-tree-result-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: $font-mono;
 }
 
 /* ---------- 分支条：与过滤框同族玻璃底，自然宽（不撑满），左对齐 ---------- */

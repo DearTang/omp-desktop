@@ -28,7 +28,8 @@
  * 拖拽过程零渲染（这是它唯一的性能要求）。
  */
 import { onScopeDispose, ref } from 'vue'
-import { normalizeLineRange } from '@/services/omp/file-reference'
+import { buildFileMention, buildSelectionMention, normalizeLineRange } from '@/services/omp/file-reference'
+import { highlightLanguageOf } from '@/services/omp/file-highlight'
 
 /** 落点高亮 class（全局类，见 styles/utilities.scss） */
 const DROP_TARGET_CLASS = 'is-text-drop-target'
@@ -52,6 +53,32 @@ export interface DraftDropPayload {
   text?: string
   /** 已是完整提示词（diff 评论），不要再补 @ 路径 */
   rawText?: boolean
+}
+
+/**
+ * 拖拽载荷 → 插入输入框的文本（会话输入栏与欢迎态新建会话输入区共用）。
+ * - rawText：完整提示词原样插入（diff 评论）；
+ * - 带行区间与选中原文：`@路径#L起-L止` + fenced 引用块；
+ * - 仅路径：`@路径 `（整份引用，omp 自己去读；文件与目录同一语法）。
+ */
+export function buildDropText(payload: DraftDropPayload): string {
+  if (payload.rawText) return payload.path
+  if (payload.startLine && payload.endLine) {
+    return buildSelectionMention(
+      payload.path,
+      payload.startLine,
+      payload.endLine,
+      payload.text ?? '',
+      highlightLanguageOf(payload.path),
+    )
+  }
+  return buildFileMention(payload.path)
+}
+
+/** 按光标位置把文本插入草稿，返回新草稿与插入后的光标位置（钳制越界光标） */
+export function insertDraftText(draft: string, text: string, cursor: number | null): { draft: string; caret: number } {
+  const at = Math.min(Math.max(0, cursor ?? draft.length), draft.length)
+  return { draft: `${draft.slice(0, at)}${text}${draft.slice(at)}`, caret: at + text.length }
 }
 
 interface DragState {

@@ -3904,6 +3904,7 @@ export default {
     fileTreeFilterPlaceholder: '筛选文件…',
     fileTreeOpenHint: '双击打开文件，双击目录展开；选中后按回车同样可打开',
     fileTreeEmpty: '这个目录是空的',
+    fileTreeSearchEmpty: '没有匹配的文件或目录',
     fileTreeLoadFailed: '读取目录失败',
     fileTreeBranchTitle: '当前分支（点击切换或新建）',
     fileTreeNewBranch: '新建分支…',

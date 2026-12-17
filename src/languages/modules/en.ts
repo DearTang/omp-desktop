@@ -3922,6 +3922,7 @@ export default {
     fileTreeFilterPlaceholder: 'Filter files…',
     fileTreeOpenHint: 'Double-click a file to open it, a folder to expand; Enter also opens the selection',
     fileTreeEmpty: 'This directory is empty',
+    fileTreeSearchEmpty: 'No matching files or folders',
     fileTreeLoadFailed: 'Failed to read the directory',
     fileTreeBranchTitle: 'Current branch (click to switch or create)',
     fileTreeNewBranch: 'New branch…',

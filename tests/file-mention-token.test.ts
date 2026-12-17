@@ -2,11 +2,16 @@ import { ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import { useFileMentions } from '@/views/workbench/components/use-file-mentions'
 import { searchProjectFiles } from '@/services/omp/file-search'
+import { listProjectDir } from '@/services/omp/file-tree'
 
 vi.mock('@/services/omp/file-search', () => ({
   searchProjectFiles: vi.fn(),
 }))
+vi.mock('@/services/omp/file-tree', () => ({
+  listProjectDir: vi.fn(),
+}))
 const mockSearch = vi.mocked(searchProjectFiles)
+const mockListDir = vi.mocked(listProjectDir)
 
 function setup(text = '', cursor: number | null = null) {
   const draft = ref(text)
@@ -52,6 +57,25 @@ describe('@ 文件引用补全：token 解析', () => {
     draft.value = '@comp 其他正文'
     seed(mentions, [{ path: 'src/ComposerBar.vue' }])
     expect(mentions.visible.value).toBe(true)
+  })
+
+  it('空查询（@ 或 @ + 空格）立即列根层文件/目录，不等首字母、不整仓搜索', async () => {
+    mockListDir.mockResolvedValue([
+      { name: 'src', path: 'src', isDir: true },
+      { name: 'a.ts', path: 'a.ts', isDir: false },
+    ])
+    const { draft, mentions } = setup('@ ', 2)
+    await vi.waitFor(() => expect(mentions.visible.value).toBe(true))
+    expect(mockListDir).toHaveBeenCalledWith('/project', '')
+    expect(mockSearch).not.toHaveBeenCalled()
+    expect(mentions.matches.value).toEqual([
+      { path: 'src', isDir: true },
+      { path: 'a.ts', isDir: false },
+    ])
+    // 接受整段 `@ ` 区间 → `@src `
+    mentions.accept(0)
+    expect(draft.value).toBe('@src ')
+    mockListDir.mockReset()
   })
 
   it('Esc 关闭后草稿不变不再唤起，继续输入重新唤起', () => {

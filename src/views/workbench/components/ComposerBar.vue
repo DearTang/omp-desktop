@@ -81,9 +81,7 @@ import {
   type ComposerStateSnapshot,
 } from './composer-extras'
 import { slashCommandListboxId, slashCommandOptionId, useSlashCommands } from './use-slash-commands'
-import { INSERT_DRAFT_EVENT, type DraftDropPayload } from './use-text-drag'
-import { buildFileMention, buildSelectionMention } from '@/services/omp/file-reference'
-import { highlightLanguageOf } from '@/services/omp/file-highlight'
+import { buildDropText, INSERT_DRAFT_EVENT, insertDraftText, type DraftDropPayload } from './use-text-drag'
 import type { RemoteFileScope } from '@/services/omp/remote-dev'
 import {
   exitPromptHistory,
@@ -1954,16 +1952,13 @@ async function fillDraft(text: string, options: { overwrite?: boolean } = {}): P
 function onInsertDraft(event: Event): void {
   const payload = (event as CustomEvent<DraftDropPayload>).detail
   if (!payload?.path) return
-  const text = payload.rawText
-    ? payload.path
-    : payload.startLine && payload.endLine
-      ? buildSelectionMention(payload.path, payload.startLine, payload.endLine, payload.text ?? '', highlightLanguageOf(payload.path))
-      : buildFileMention(payload.path)
-  const at = Math.min(Math.max(0, cursorPos.value ?? draft.value.length), draft.value.length)
-  draft.value = `${draft.value.slice(0, at)}${text}${draft.value.slice(at)}`
+  const inserted = insertDraftText(draft.value, buildDropText(payload), cursorPos.value)
+  draft.value = inserted.draft
+  // 回写光标位置：连续拖入第二项时要从上一项之后接着插，不能落回旧位置
+  cursorPos.value = inserted.caret
   void nextTick(() => {
     inputRef.value?.focus()
-    inputRef.value?.setCaret(at + text.length)
+    inputRef.value?.setCaret(inserted.caret)
   })
 }
 

@@ -113,7 +113,7 @@ watch(
 .remote-git-body { display: grid; grid-template-columns: minmax(140px, 35%) 1fr; gap: $space-2; min-height: 0; flex: 1; }
 .remote-git-list { list-style: none; margin: 0; padding: 0; overflow: auto; border: 1px solid var(--border-color); border-radius: $radius-md; }
 .remote-git-list button { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: $space-2; border: 0; background: transparent; color: var(--text-primary); text-align: left; cursor: pointer; span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } small { color: var(--text-secondary); } &.active { background: var(--fill-hover); } }
-.remote-git-diff { margin: 0; padding: $space-2; overflow: auto; border: 1px solid var(--border-color); border-radius: $radius-md; background: #0d1117; color: #d1d5da; font: $fs-xs/1.6 $font-mono; white-space: pre; }
+.remote-git-diff { margin: 0; padding: $space-2; overflow: auto; border: 1px solid var(--glass-border); border-radius: $radius-md; background: rgb(13 17 23 / 0.82); color: #d1d5da; font: $fs-xs/1.6 $font-mono; white-space: pre; }
 .remote-git-empty { padding: $space-4; text-align: center; color: var(--text-secondary); }
 .remote-git-note { color: var(--text-secondary); font-size: $fs-xs; }
 </style>

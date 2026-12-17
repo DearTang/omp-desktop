@@ -1450,19 +1450,19 @@ watch(
 .git-tabs button { border: 0; background: transparent; color: var(--text-secondary); padding: 6px 12px; border-radius: calc($radius-md - 2px); cursor: pointer; }
 .git-tabs button.active { color: var(--text-primary); background: var(--bg-elevated); box-shadow: var(--shadow-sm); }
 .git-flex { flex: 1; }
-.git-branch-pill { display: flex; align-items: center; gap: 6px; max-width: 300px; padding: 4px 10px; border: 1px solid var(--border-base); border-radius: 999px; background: var(--bg-surface); font-size: $fs-sm; }
+.git-branch-pill { display: flex; align-items: center; gap: 6px; max-width: 300px; padding: 4px 10px; border: 1px solid var(--glass-border); border-radius: 999px; background: var(--glass-bg-float); font-size: $fs-sm; }
 .git-branch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .git-sync { font-size: $fs-xs; }
 .git-sync.is-ahead { color: var(--success); }
 .git-sync.is-behind { color: var(--danger); }
-.git-operation { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 10px; border: 1px solid var(--border-base); border-radius: $radius-md; background: var(--bg-surface); color: var(--text-secondary); font-size: $fs-sm; }
+.git-operation { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 10px; border: 1px solid var(--glass-border); border-radius: $radius-md; background: var(--glass-bg-float); color: var(--text-secondary); font-size: $fs-sm; }
 .git-state { min-height: 240px; display: grid; place-items: center; color: var(--text-secondary); }
 .git-state.is-error { color: var(--danger); }
 .git-state.git-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; text-align: center; }
 .git-empty-text { margin: 0; color: var(--text-secondary); }
 .git-body { display: flex; flex-direction: column; gap: 12px; min-height: 0; flex: 1; }
-.git-changes { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--border-base); border-radius: $radius-lg; }
-.git-group-head { display: flex; align-items: center; gap: 8px; position: sticky; top: 0; z-index: 1; padding: 8px 10px; background: var(--bg-surface); border-bottom: 1px solid var(--border-base); }
+.git-changes { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--glass-border); border-radius: $radius-lg; }
+.git-group-head { display: flex; align-items: center; gap: 8px; position: sticky; top: 0; z-index: 1; padding: 8px 10px; background: var(--glass-bg-strong); border-bottom: 1px solid var(--glass-border); }
 .git-group-label { font-weight: 600; font-size: $fs-sm; }
 .git-group-count { color: var(--text-tertiary); font-size: $fs-xs; }
 .git-change { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 7px 10px; border-bottom: 1px solid var(--border-base); }

@@ -477,10 +477,11 @@ function focusRun(id: string): void {
  * （--glass-bg-popup）：它是常驻界面，该跟主框、侧栏一起受「界面实心度」
  * 滑杆控制；此前用 popup 族会跟着弹窗实心度走，两边调滑杆时各变各的。
  *
- * **不加 backdrop-filter**：主窗口卡片（workbench/index.vue 的 .session-stream）
- * 是「半透明底直接透出壁纸」的透出态，副窗口再糊一层磨砂就与主窗口不成套
- * （用户 2026-12-09 报「主副窗口背景不统一」）。要玻璃感就调界面实心度，
- * 模糊只保留在顶栏状态卡与底部输入栏两条浮卡上。
+ * **毛玻璃底**（用户 2026-12-17 要求）：副窗口外壳在 `--surface-translucent`
+ * 上叠一层 `backdrop-filter`，内容区 `--glass-bg` 半透明——不再用 `--bg-surface`
+ * 实底把整个副窗口压成黑块。透明窗口材质（clear / acrylic）下 reset.scss 会
+ * 全局禁用 backdrop-filter（透明 WebView2 上会出方形模糊块），毛玻璃自动退化为
+ * 半透明玻璃底，这是预期降级。
  *
  * 宽度完全交给宿主（workbench/index.vue 的 grid 列宽 + 分隔条拖拽）决定。
  * 此前这里写死 `width: 40%` + `max-width: 520px`：窄窗口下上限先命中，
@@ -498,6 +499,7 @@ function focusRun(id: string): void {
   border: 1px solid var(--glass-border);
   border-radius: $radius-lg;
   background: var(--surface-translucent);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   box-shadow: var(--glass-highlight), var(--shadow-sm);
   font-size: $fs-xs;
   transition: background $duration-base $ease-out, border-color $duration-base $ease-out;
@@ -625,10 +627,10 @@ function focusRun(id: string): void {
   flex-direction: column;
   min-height: 0;
   flex: 1 1 auto;
-  /* 内容承载框：面板本身是半透明玻璃，内容直接铺上去会透出壁纸
-     （Markdown 阅读视图尤其明显，正文压在背景图上）。给内容一块实底，
-     比面板深一档，圆角与面板内缘对齐，裁掉子面板的方角。 */
-  background: var(--bg-surface);
+  /* 内容承载框：与外壳同族玻璃底（半透明），圆角与面板内缘对齐，裁掉子面板的方角。
+     不再用 --bg-surface 实底：那是副窗口整块看着发黑的直接原因。 */
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg);
   border-radius: $radius-md;
   overflow: hidden;
 }

@@ -129,6 +129,8 @@ interface CountChip {
 /** 我的终端：宿主按当前归属（会话 / 欢迎态）算好传入，这里只展示 */
 const myTerminalRunning = computed(() => props.myTerminalRunning ?? 0)
 const myTerminalTotal = computed(() => props.myTerminalTotal ?? 0)
+/** 会话仍在干活（未完成 / 未中断 / 未异常退出）：任务信息只在这一态展示 */
+const working = computed(() => props.idle !== true)
 
 /**
  * 概览条的四枚计数芯片：同一份描述驱动，改行为不用四处同步改。
@@ -140,18 +142,18 @@ const countChips = computed<CountChip[]>(() => [
     key: 'proc',
     titleKey: 'omp.hudProcessTitle',
     icon: 'List',
-    count: total.value,
-    text: `${done.value}/${total.value}`,
-    busy: running.value > 0,
+    count: working.value ? total.value : 0,
+    text: working.value ? `${done.value}/${total.value}` : '',
+    busy: working.value && running.value > 0,
     open: procOpen,
   },
   {
     key: 'terminal',
     titleKey: 'omp.hudTerminalTitle',
     icon: 'Terminal',
-    count: terminal.value.total,
-    text: `${terminal.value.done}/${terminal.value.total}`,
-    busy: terminal.value.running > 0,
+    count: working.value ? terminal.value.total : 0,
+    text: working.value ? `${terminal.value.done}/${terminal.value.total}` : '',
+    busy: working.value && terminal.value.running > 0,
     open: terminalOpen,
   },
   {
@@ -167,9 +169,9 @@ const countChips = computed<CountChip[]>(() => [
     key: 'agents',
     titleKey: 'omp.hudAgentsTitle',
     icon: 'Robot',
-    count: agents.value.length,
-    text: `${agentsDone.value}/${agents.value.length}`,
-    busy: agentsRunning.value > 0,
+    count: working.value ? agents.value.length : 0,
+    text: working.value ? `${agentsDone.value}/${agents.value.length}` : '',
+    busy: working.value && agentsRunning.value > 0,
     open: agentsOpen,
   },
 ])
@@ -309,11 +311,14 @@ function canStopAgent(agent: (typeof agents.value)[number]): boolean {
  */
 const lastNonEmpty = ref(false)
 const visible = computed(() => {
+  // 回答完成 / 中断 / 模型异常退出 → idle：进程、终端、智能体三块清空，
+  // 只留用户自己的「我的终端」入口
   const nonEmpty =
-    total.value > 0 || terminal.value.total > 0 || myTerminalTotal.value > 0 || agents.value.length > 0
+    myTerminalTotal.value > 0 ||
+    (working.value && (total.value > 0 || terminal.value.total > 0 || agents.value.length > 0))
   if (nonEmpty) lastNonEmpty.value = true
   // 只有确定加载完了才允许收回：清空只发生在历史重载那一刻
-  return nonEmpty || (lastNonEmpty.value && props.historyBusy === true)
+  return nonEmpty || (lastNonEmpty.value && props.historyBusy === true && working.value)
 })
 </script>
 
@@ -371,7 +376,7 @@ const visible = computed(() => {
       </div>
 
       <!-- 进程：标题行与清单同在面板体内，冻结行只留计数 -->
-      <div v-if="total > 0" class="hud-section">
+      <div v-if="working && total > 0" class="hud-section">
         <button type="button" class="hud-section-head" :aria-expanded="procOpen" @click="procOpen = !procOpen">
           <MyIcon :name="procOpen ? 'ChevronDown' : 'ChevronRight'" class="hud-chevron" />
           <span class="hud-section-title">{{ t('omp.hudProcessTitle') }}</span>
@@ -402,7 +407,7 @@ const visible = computed(() => {
       </div>
 
       <!-- 终端：bash 调用统计与命令清单 -->
-      <div v-if="terminal.total > 0" class="hud-section">
+      <div v-if="working && terminal.total > 0" class="hud-section">
         <!-- 停止按钮不能嵌进 .hud-section-head（它是 button）：并排放在同一行的容器里 -->
         <div class="hud-section-bar">
           <button type="button" class="hud-section-head" :aria-expanded="terminalOpen" @click="terminalOpen = !terminalOpen">
@@ -453,7 +458,7 @@ const visible = computed(() => {
       </div>
 
       <!-- 智能体：task 工具调起的子智能体 -->
-      <div v-if="agents.length > 0" class="hud-section">
+      <div v-if="working && agents.length > 0" class="hud-section">
         <button type="button" class="hud-section-head" :aria-expanded="agentsOpen" @click="agentsOpen = !agentsOpen">
           <MyIcon :name="agentsOpen ? 'ChevronDown' : 'ChevronRight'" class="hud-chevron" />
           <span class="hud-section-title">{{ t('omp.hudAgentsTitle') }}</span>

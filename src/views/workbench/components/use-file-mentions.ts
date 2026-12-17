@@ -5,13 +5,15 @@
  * omp RPC 直接解析 prompt 文本里的 @path 语法）。
  *
  * 与 slash 补全的两点差异：
- * - 命中来自 Rust 侧项目遍历（异步）：空关键字不弹菜单（避免全项目遍历），
- *   防抖 150ms 后才查询，慢响应按请求序号丢弃；
- * - token 段额外排除 `@`：`a@b`（前导非空白）不触发，`@a@b` 也只认第一段。
+ * - 命中来自 Rust 侧项目遍历（异步）：空关键字（`@` / `@ `）立即列项目根层目录与文件，
+ *   不整仓遍历；输入首字母后防抖 150ms 做全项目模糊搜索，慢响应按请求序号丢弃；
+ * - token 段额外排除 `@`：`a@b`（前导非空白）不触发，`@a@b` 也只认第一段；
+ *   `@` 后允许一个空格，让「@ + 空格」也立即出列表。
  */
 import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
 import { searchProjectFiles, type ProjectFileHit } from '@/services/omp/file-search'
-import { sameRemoteScope, type RemoteFileScope } from '@/services/omp/remote-dev'
+import { listProjectDir } from '@/services/omp/file-tree'
+import { listRemoteDirs, remoteTreeEntry, sameRemoteScope, type RemoteFileScope } from '@/services/omp/remote-dev'
 
 /** 菜单最多展示条数：Rust 侧已截断到 50，这里再兜一层防契约漂移 */
 const MAX_ITEMS = 50
@@ -42,7 +44,8 @@ export function useFileMentions(draft: Ref<string>, cwd: Ref<string>, cursor?: R
   const token = computed<(TokenSpan & { query: string }) | null>(() => {
     const end = caret.value
     const before = draft.value.slice(0, end)
-    const match = /(^|\s)@([^\s@]*)$/.exec(before)
+    // `@` 后可选一个空格：既支持 `@` 也支持 `@ ` 触发空查询根层列表
+    const match = /(^|\s)@[ \t]?([^\s@]*)$/.exec(before)
     if (!match) return null
     return { query: match[2], start: match.index + match[1].length, end }
   })
@@ -65,27 +68,52 @@ export function useFileMentions(draft: Ref<string>, cwd: Ref<string>, cursor?: R
   // 浏览器与 vitest(node) 下 setTimeout 句柄类型不同，取实际返回类型
   let timer: ReturnType<typeof setTimeout> | undefined
 
+  /** 空查询：列项目根层目录与文件（目录在前），不做全项目遍历 */
+  async function listRootEntries(cwdValue: string, scopeAtStart: RemoteFileScope | undefined): Promise<ProjectFileHit[]> {
+    if (scopeAtStart) {
+      try {
+        const target = cwdValue.replace(/\/+$/, '') || cwdValue
+        const entries = await listRemoteDirs(scopeAtStart.hostId, target)
+        return entries.map((entry) => {
+          const mapped = remoteTreeEntry(entry, cwdValue)
+          return { path: mapped.path, isDir: mapped.isDir }
+        })
+      } catch {
+        return []
+      }
+    }
+    const entries = await listProjectDir(cwdValue, '')
+    return (entries ?? []).map((entry) => ({ path: entry.path, isDir: entry.isDir }))
+  }
+
   watch(
     () => [token.value?.query ?? null, cwd.value, scope?.value?.hostId, scope?.value?.workspace] as const,
     ([query, cwdValue]) => {
       clearTimeout(timer)
-      if (query && cwdValue) matches.value = []
-      // 空 token / 空关键字 / 无工作区：立即清空（刚敲 @ 不做全项目遍历）
-      if (!query || !cwdValue) {
+      // 无 token / 无工作区：立即清空；有 token 时先清旧命中，避免切 query 时留旧列表
+      if (query === null || !cwdValue) {
         matches.value = []
         return
       }
+      matches.value = []
       timer = setTimeout(() => {
         // 发起时刻的 query 与文件域：响应回来时用户可能已继续输入或切了主机，
         // 过期结果不得写入——否则会把另一台服务器的路径插进 prompt。
         const scopeAtStart = scope?.value
-        void Promise.resolve(searchProjectFiles(cwdValue, query, scopeAtStart)).then((hits) => {
-          if (token.value?.query !== query || cwd.value !== cwdValue) return
-          if (!sameRemoteScope(scopeAtStart, scope?.value)) return
-          matches.value = Array.isArray(hits) ? hits.slice(0, MAX_ITEMS) : []
-          index.value = 0
-        }).catch(() => undefined)
-      }, DEBOUNCE_MS)
+        void (async () => {
+          try {
+            const hits = query
+              ? await searchProjectFiles(cwdValue, query, scopeAtStart)
+              : await listRootEntries(cwdValue, scopeAtStart)
+            if (token.value?.query !== query || cwd.value !== cwdValue) return
+            if (!sameRemoteScope(scopeAtStart, scope?.value)) return
+            matches.value = Array.isArray(hits) ? hits.slice(0, MAX_ITEMS) : []
+            index.value = 0
+          } catch {
+            // 搜索失败静默收起：不打断输入
+          }
+        })()
+      }, query ? DEBOUNCE_MS : 0)
     },
     { immediate: true },
   )

@@ -310,7 +310,7 @@ onBeforeUnmount(() => {
 .git-diff-toolbar { display: flex; align-items: center; gap: $space-2; margin-bottom: 4px; }
 .git-diff-note { margin: 0; flex: 1; color: var(--text-tertiary); font-size: $fs-xs; }
 .git-diff-hint { margin: 0 0 6px; color: var(--text-tertiary); font-size: $fs-xs; }
-.git-diff-scroll { max-height: 420px; overflow: auto; border: 1px solid var(--border-base); border-radius: $radius-md; background: var(--bg-surface); }
+.git-diff-scroll { max-height: 420px; overflow: auto; border: 1px solid var(--glass-border); border-radius: $radius-md; background: var(--glass-bg-float); }
 .git-diff-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .git-diff-line { display: grid; grid-template-columns: 44px 44px minmax(0, 1fr); font: $fs-xs var(--font-mono); line-height: 1.6; }
 .git-diff-line.is-comment-active { box-shadow: inset 3px 0 var(--accent); }

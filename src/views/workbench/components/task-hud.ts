@@ -119,10 +119,8 @@ const HUD_TOOL_SECTIONS: Record<string, 'terminal' | 'agents'> = {
   agent: 'agents',
 }
 
-/** 面板认的调用：其余工具（read/edit/eval…）在面板上没有任何展示位 */
-function isHudTool(tool: ToolCallView): boolean {
-  return HUD_TOOL_SECTIONS[tool.name.toLowerCase()] !== undefined
-}
+/** todo 类工具名：与 rpc-client 的 isTodoFrame 同口径，决定本轮是否分配了任务清单 */
+const TODO_TOOL_NAMES: Record<string, true> = { todo: true, todos: true, todowrite: true, todo_write: true, tasks: true }
 
 /** 单行截断（按 Unicode 码点，中文不会被腰斩成乱码） */
 function compact(text: string, max = 60): string {
@@ -436,37 +434,21 @@ function applyGlossary(text: string, t: HudTranslate): string {
 }
 
 /**
- * 任务面板的工具调用：**当前问题那一轮；若该轮没有任何面板相关调用，回退到最近
- * 一次有面板活动的轮次**。
+ * 任务面板的工具调用：**只看当前问题那一轮**（最后一条 user 之后的切片）。
  *
- * 为什么要有回退：面板整体显隐取决于三个数据源（todoPhases / 终端 / 智能体）是否
- * 全空（TaskHudPanel 的 `visible`）。严格只取最后一条 user 之后的切片，意味着
- * 「问一句不用工具的话」（如「你好」）就把这三源同时清零、面板整个消失——
- * 用户实测：会话前几轮跑了几十条 bash，末轮只说了句「你好」，任务面板就没了。
- * 待办与命令流水是**会话级资产**，不该因为一次纯问答复就被抹掉。
- *
- * 判据是「面板相关」而非「有没有工具调用」：末轮全是 read/edit/eval 这类
- * 面板根本不展示的调用时，对面板而言等于什么都没发生，而旧判据认为「本轮有活动」
- * 于是不回退 —— 三个数据源照样归零、面板照样消失（用户实测 01a1431e：
- * 末轮 18 次编辑类调用，零 bash / 零 task，面板整块不见了）。
- *
- * 回退一路往前找到「最近有面板活动的轮次」为止（不是只退一轮）：连续追问几句
- * 都不调面板工具是常态，只退一轮仍会撞上同样的空切片。找到就停，不翻更早的历史。
- *
- * 边界：只在「本轮零面板调用」时回退，一旦新一轮产生了面板调用就立刻切回本轮，
- * 所以面板仍然跟着当前问题走（回合首尾切换的效果与原先一致）。
+ * 不再回退到更早的轮次：任务面板是当前问题的进度视图，回答完成（含中断、
+ * 模型异常）即清空；多轮问答里没有新任务清单时，不该把上一轮的命令流水与
+ * 子智能体继续挂在面板上（用户 2026-12-17 反馈）。
  */
 export function currentTurnTools(messages: ChatMessage[]): ToolCallView[] {
-  const all = messages.flatMap((message) => message.tools)
   const turns = turnsOf(messages)
-  if (turns.length === 0) return all
-  const current = turns[turns.length - 1]
-  if (current.some(isHudTool)) return current
-  // 本轮没有面板相关调用：往前逐轮找，找到最近有面板活动的那一轮就停
-  for (let index = turns.length - 2; index >= 0; index -= 1) {
-    if (turns[index].some(isHudTool)) return turns[index]
-  }
-  return all
+  if (turns.length === 0) return messages.flatMap((message) => message.tools)
+  return turns[turns.length - 1] ?? []
+}
+
+/** 当前轮的工具调用里是否含 todo 类工具：没分配新任务清单时不展示上一轮遗留的 todoPhases */
+export function currentTurnHasTodo(tools: ToolCallView[]): boolean {
+  return tools.some((tool) => TODO_TOOL_NAMES[tool.name.toLowerCase()] === true)
 }
 
 /**

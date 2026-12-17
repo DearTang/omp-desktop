@@ -20,6 +20,7 @@ import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import FileTreePanel from '@/views/workbench/components/FileTreePanel.vue'
 import { listProjectDir, type ProjectDirEntry } from '@/services/omp/file-tree'
+import { searchProjectFiles } from '@/services/omp/file-search'
 import { listRemoteDirs, type RemoteDirEntry } from '@/services/omp/remote-dev'
 
 vi.mock('@/services/omp/remote-dev', () => ({
@@ -60,6 +61,11 @@ vi.mock('@/services/omp/file-tree', () => ({
     return []
   }),
 }))
+
+vi.mock('@/services/omp/file-search', () => ({
+  searchProjectFiles: vi.fn(async () => []),
+}))
+const mockSearch = vi.mocked(searchProjectFiles)
 
 // git 状态源走真实 IPC 会在测试环境里 unhandled reject；mock 成「非仓库」
 // 空态：分支条与标记都不渲染，恰好锁住「非仓库不显示死控件」的契约
@@ -134,57 +140,112 @@ describe('项目文件树', () => {
     wrapper.unmount()
   })
 
-  it('过滤框按节点名过滤已加载层，清空恢复', async () => {
+  it('筛选框全项目搜索：结果扁平列出未展开目录里的文件，清空恢复原树', async () => {
     requested.length = 0
+    mockSearch.mockResolvedValue([
+      { path: 'src/main.ts', isDir: false },
+      { path: 'docs/guide.md', isDir: false },
+    ])
     const wrapper = mountTree()
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
-    await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
-    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(5))
 
     await wrapper.find('.file-tree-filter-input').setValue('main')
-    // EP 的 filter 遍历是异步的（每个子节点一拍微任务），等它收敛
-    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'main.ts']))
+    await vi.waitFor(() => expect(wrapper.findAll('.file-tree-result')).toHaveLength(2))
+    expect(mockSearch).toHaveBeenLastCalledWith('F:/demo', 'main', undefined)
+    expect(wrapper.findAll('.file-tree-result').map((node) => node.text())).toEqual([
+      'src/main.ts',
+      'docs/guide.md',
+    ])
+    // 结果态：树隐藏、结果列表展示
+    expect(labels(wrapper)).toEqual([])
 
     await wrapper.find('.file-tree-filter-input').setValue('')
-    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'docs', 'a.ts']))
+    expect(wrapper.findAll('.file-tree-result')).toHaveLength(0)
+    mockSearch.mockResolvedValue([])
     wrapper.unmount()
   })
 
-  it('过滤不重建树：已展开目录保持展开、全程零重复请求', async () => {
+  it('搜索结果：文件点击抛 open-file，目录点击回树中逐层展开定位', async () => {
     requested.length = 0
+    mockSearch.mockResolvedValue([
+      { path: 'src/main.ts', isDir: false },
+      { path: 'src/views', isDir: true },
+    ])
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+
+    await wrapper.find('.file-tree-filter-input').setValue('main')
+    await vi.waitFor(() => expect(wrapper.findAll('.file-tree-result')).toHaveLength(2))
+    await wrapper.findAll('.file-tree-result')[0]!.trigger('click')
+    expect(wrapper.emitted('open-file')).toEqual([['src/main.ts']])
+
+    await wrapper.findAll('.file-tree-result')[1]!.trigger('click')
+    await vi.waitFor(() => expect(wrapper.findAll('.file-tree-result')).toHaveLength(0))
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
+    expect((wrapper.find('.file-tree-filter-input').element as HTMLInputElement).value).toBe('')
+    mockSearch.mockResolvedValue([])
+    wrapper.unmount()
+  })
+
+  it('切换搜索词先清旧结果：新请求在途期间不展示上一轮命中', async () => {
+    mockSearch.mockResolvedValueOnce([{ path: 'old.ts', isDir: false }])
+    const wrapper = mountTree()
+    await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
+    const input = wrapper.find('.file-tree-filter-input')
+
+    await input.setValue('old')
+    await vi.waitFor(() => expect(wrapper.findAll('.file-tree-result').map((n) => n.text())).toEqual(['old.ts']))
+
+    const deferred = Promise.withResolvers<Array<{ path: string; isDir: boolean }>>()
+    mockSearch.mockImplementationOnce(() => deferred.promise)
+    await input.setValue('new')
+    await nextTick()
+    // 防抖 + 请求在途期间：上一轮结果必须已清掉，不能留着被误点
+    expect(wrapper.findAll('.file-tree-result')).toHaveLength(0)
+
+    deferred.resolve([{ path: 'new.ts', isDir: false }])
+    await vi.waitFor(() => expect(wrapper.findAll('.file-tree-result').map((n) => n.text())).toEqual(['new.ts']))
+    mockSearch.mockResolvedValue([])
+    wrapper.unmount()
+  })
+
+  it('筛选不重建树：已展开目录保持展开、搜索全程不重复请求目录', async () => {
+    requested.length = 0
+    mockSearch.mockResolvedValue([{ path: 'src/main.ts', isDir: false }])
     const wrapper = mountTree()
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
     await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(5))
 
     await wrapper.find('.file-tree-filter-input').setValue('main')
-    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'main.ts']))
-    // :data 引用未变 → 节点未重建，src 仍是展开态（修前：塌回去）。
-    // v1.47.5 起展开态落在行内箭头，行元素本身不带状态类
+    await vi.waitFor(() => expect(wrapper.findAll('.file-tree-result')).toHaveLength(1))
+
+    await wrapper.find('.file-tree-filter-input').setValue('')
+    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
+    // :data 引用未变 → 节点未重建，src 仍是展开态
     expect(wrapper.find('.my-tree__arrow.is-expanded').exists()).toBe(true)
-
-    await wrapper.find('.file-tree-filter-input').setValue('')
-    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'views', 'main.ts', 'docs', 'a.ts']))
-    // 过滤前中后不重复请求任何目录
     expect(requested).toEqual(['', 'src'])
+    mockSearch.mockResolvedValue([])
     wrapper.unmount()
   })
 
-  it('Ctrl+A 只选当前可见文件，不选目录或过滤隐藏项，也不拉未加载目录', async () => {
+  it('Ctrl+A 只选当前可见文件，不选目录，也不拉未加载目录', async () => {
     requested.length = 0
     const wrapper = mountTree()
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(3))
     await wrapper.findAll('.my-tree__arrow:not(.is-placeholder)')[0]!.trigger('click')
     await vi.waitFor(() => expect(labels(wrapper)).toHaveLength(5))
 
-    await wrapper.find('.file-tree-filter-input').setValue('main')
-    await vi.waitFor(() => expect(labels(wrapper)).toEqual(['src', 'main.ts']))
     const event = new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true })
     wrapper.find('.file-tree').element.dispatchEvent(event)
     await nextTick()
 
     expect(event.defaultPrevented).toBe(true)
-    expect(wrapper.findAll('.file-tree-node.is-selected').map((node) => node.text())).toEqual(['main.ts'])
+    expect(wrapper.findAll('.file-tree-node.is-selected').map((node) => node.attributes('data-path'))).toEqual([
+      'src/main.ts',
+      'a.ts',
+    ])
     expect(requested).toEqual(['', 'src'])
 
     wrapper.find('.file-tree').element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))

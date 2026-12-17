@@ -4,7 +4,7 @@
  * 主工作台：欢迎态（问候 + 工作区 + 首条消息输入）/ 会话态（消息流 + 输入栏）。
  * 路由 query.task 驱动：new=新会话欢迎态；<会话id>=打开/切换任务（resume）。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useTelemetry } from '@/composables/useTelemetry'
 import { useRoute, useRouter } from 'vue-router'
 import { useLocale } from '@/composables/useLocale'
@@ -61,7 +61,7 @@ import GitBranchPicker from './components/GitBranchPicker.vue'
 import VsCodeIcon from './components/VsCodeIcon.vue'
 import { useComposerExtras } from './components/composer-extras'
 import { useSessionUi } from './components/session-ui-state'
-import { INSERT_DRAFT_EVENT, type DraftDropPayload } from './components/use-text-drag'
+import { buildDropText, INSERT_DRAFT_EVENT, insertDraftText, type DraftDropPayload } from './components/use-text-drag'
 
 import { remoteControlled } from '@/services/omp/remote-flag'
 import { brandIconOf } from '@/icons/brand'
@@ -312,6 +312,7 @@ const { runPlanConfirm, onPlanNotesChange, runPlanAnnotate, approvePlanByTyping 
 const {
   allTools,
   hudTools,
+  hudPhases,
   hudIdle,
   hudSummary,
   hudAgents,
@@ -631,12 +632,30 @@ onMounted(() => {
   if (!currentProjectRemote.value) void loadSkillCommands(settings.activeWorkspace || undefined)
 })
 
-/** 欢迎态没有 ComposerBar：接收 diff 评论的完整提示词并追加到欢迎草稿。 */
+/**
+ * 欢迎态没有 ComposerBar：接收插入事件。
+ * - rawText（diff 评论）：完整提示词以空行分段追加到欢迎草稿；
+ * - 文件树路径 / 预览划选代码：按当前光标处插入 `@路径 ` 或行区间引用块，
+ *   插入后回写光标（与 ComposerBar 的 onInsertDraft 同口径）。
+ */
 function onWelcomeDraftInsert(event: Event): void {
   const payload = (event as CustomEvent<DraftDropPayload>).detail
-  if (!payload?.rawText || !welcomeInputRef.value) return
-  welcomeDraft.value += `${welcomeDraft.value ? '\n\n' : ''}${payload.path}`
-  welcomeInputRef.value.focus()
+  if (!payload?.path || !welcomeInputRef.value) return
+  const text = buildDropText(payload)
+  if (payload.rawText) {
+    welcomeDraft.value += `${welcomeDraft.value ? '\n\n' : ''}${text}`
+    welcomeCursor.value = welcomeDraft.value.length
+    welcomeInputRef.value.focus()
+    return
+  }
+  const inserted = insertDraftText(welcomeDraft.value, text, welcomeCursor.value)
+  welcomeDraft.value = inserted.draft
+  // 回写光标：连续拖入文件/代码时依次接在上一项之后，不落回旧光标
+  welcomeCursor.value = inserted.caret
+  void nextTick(() => {
+    welcomeInputRef.value?.focus()
+    welcomeInputRef.value?.setCaret(inserted.caret)
+  })
 }
 
 onMounted(() => window.addEventListener(INSERT_DRAFT_EVENT, onWelcomeDraftInsert))
@@ -867,7 +886,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
               <TaskHudPanel
                 v-if="!currentProjectRemote"
                 :tab-id="activeSession.tabId"
-                :phases="activeSession.state.todos"
+                :phases="hudPhases"
                 :tools="hudTools"
                 :subagents="activeSession.state.subagents"
                 :history-busy="activeSession.historyProgress?.value.loading === true"
@@ -1196,6 +1215,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
             ref="welcomeInputRef"
             v-model="welcomeDraft"
             class="welcome-input"
+            data-text-drop
             role="combobox"
             aria-autocomplete="list"
             :aria-expanded="slashVisible || welcomeFileMentionActive"

@@ -1100,8 +1100,8 @@ function rowAttrs(index: number) {
    副窗口已经是一层玻璃框，预览再套一层就是「框里再套一个框」，
    内容被一圈重复的边线压得很闷。内容直接铺在副窗口底色上，
    与文件树去框后的形态一致。
-   刻意**不叠 backdrop-filter**：父层 .side-window 已是那层半透明玻璃底
-   （与主窗口卡片同一族，无模糊），双层叠加只会偏色、出一圈脏边。 */
+   刻意**不叠 backdrop-filter**：父层 .side-window 已带毛玻璃模糊，
+  双层叠加只会偏色、出一圈脏边。 */
 .file-view {
   display: flex;
   flex-direction: column;
@@ -1246,10 +1246,11 @@ function rowAttrs(index: number) {
   min-height: 0;
   flex: 1 1 auto;
   overflow: auto;
-  /* 深底固定（hljs github-dark 的 #0d1117），与消息流代码块同色。
+  /* 深底（hljs github-dark 的 #0d1117）保持深色以保证语法高亮对比度，
+     改半透明让副窗口的毛玻璃透出一点，不再是整块黑底。
      去掉边框与圆角：外框已由「面板」带到副窗口这一层，代码区只作为底色的
      分界，不再是一张嵌进去的卡片。 */
-  background: #0d1117;
+  background: rgb(13 17 23 / 0.82);
   font-family: $font-mono;
   line-height: 1.55;
 }
@@ -1262,7 +1263,7 @@ function rowAttrs(index: number) {
   /* 横向滚动时行号吸附在左侧（sticky 在这里比 fixed 更稳：不用算偏移） */
   position: sticky;
   left: 0;
-  background: #0d1117;
+  background: rgb(13 17 23 / 0.82);
   color: #484f58;
   text-align: right;
   user-select: none;
@@ -1338,9 +1339,8 @@ function rowAttrs(index: number) {
   min-height: 0;
   overflow: auto;
   padding: 0 $space-1 $space-2;
-  /* 阅读视图没有代码区的深底，透明时正文直接压在壁纸上：
-     自己带实底，换宿主也不会糊 */
-  background: var(--bg-surface);
+  /* 阅读视图没有代码区的深底：用同族玻璃底承载正文，透出毛玻璃又不压壁纸文字 */
+  background: var(--glass-bg-float);
 }
 
 /* ---------- 编辑视图：与源码视图同一套渲染（行号 + 语法高亮） ----------
@@ -1360,8 +1360,8 @@ function rowAttrs(index: number) {
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  /* 深底固定，与源码视图（hljs github-dark 的 #0d1117）同色 */
-  background: #0d1117;
+  /* 与源码视图同色（hljs github-dark 的 #0d1117），半透明透出副窗口玻璃 */
+  background: rgb(13 17 23 / 0.82);
   color: #c9d1d9;
   font-family: $font-mono;
   font-size: $fs-xs;
@@ -1454,9 +1454,9 @@ function rowAttrs(index: number) {
   gap: 2px;
   flex-shrink: 0;
   padding: 2px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--glass-border);
   border-radius: $radius-sm;
-  background: var(--bg-surface);
+  background: var(--glass-bg-float);
 }
 
 .file-view-tab {

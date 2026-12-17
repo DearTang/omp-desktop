@@ -17,7 +17,7 @@ import {
 } from '@/services/omp/file-reference'
 import { highlightLanguageOf } from '@/services/omp/file-highlight'
 import { previewFileTarget } from '@/services/omp/file-tree'
-import { INSERT_DRAFT_EVENT, type DraftDropPayload } from '@/views/workbench/components/use-text-drag'
+import { buildDropText, INSERT_DRAFT_EVENT, insertDraftText, type DraftDropPayload } from '@/views/workbench/components/use-text-drag'
 
 describe('文件引用拼装', () => {
   it('拖文件节点：与 @ 补全的回填格式一致（尾随空格）', () => {
@@ -141,5 +141,22 @@ describe('拖拽载荷契约', () => {
       highlightLanguageOf(payload.path),
     )
     expect(text).toBe('@src/a.ts#L2-L4\n```typescript\nx\ny\nz\n```\n')
+  })
+
+  it('buildDropText：路径 / 目录 / 划选 / rawText 统一转成插入文本', () => {
+    expect(buildDropText({ path: 'src/main.ts' })).toBe('@src/main.ts ')
+    // 文件树拖文件夹：与文件同一语法（omp 的 @ 支持目录）
+    expect(buildDropText({ path: 'docs' })).toBe('@docs ')
+    expect(buildDropText({ path: 'src/a.ts', startLine: 2, endLine: 3, text: 'a\nb' })).toBe(
+      '@src/a.ts#L2-L3\n```typescript\na\nb\n```\n',
+    )
+    expect(buildDropText({ path: '整段提示词', rawText: true })).toBe('整段提示词')
+  })
+
+  it('insertDraftText：按光标插入并回写新光标，越界与 null 光标有定义', () => {
+    expect(insertDraftText('abc', '@x ', 1)).toEqual({ draft: 'a@x bc', caret: 4 })
+    expect(insertDraftText('abc', '@x ', null)).toEqual({ draft: 'abc@x ', caret: 6 })
+    expect(insertDraftText('abc', '@x ', 99)).toEqual({ draft: 'abc@x ', caret: 6 })
+    expect(insertDraftText('abc', '@x ', -5)).toEqual({ draft: '@x abc', caret: 3 })
   })
 })

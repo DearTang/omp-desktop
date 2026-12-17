@@ -5,13 +5,20 @@ import { setupMyUII18n } from 'myui'
 import { i18n } from '@/languages'
 import { applySnapshot, createTranscriptState, type SubagentView, type ToolCallView } from '@/services/omp/transcript'
 import TaskHudPanel from '@/views/workbench/components/TaskHudPanel.vue'
-import { agentElapsedMs, agentLabel, agentPrompt, currentTurnTools, isBackgroundArgs, summarizeTools, terminalCommandFull, translateTaskText } from '@/views/workbench/components/task-hud'
+import { agentElapsedMs, agentLabel, agentPrompt, currentTurnHasTodo, currentTurnTools, isBackgroundArgs, summarizeTools, terminalCommandFull, translateTaskText } from '@/views/workbench/components/task-hud'
 
 setupMyUII18n(i18n)
 
-function mountPanel(phases: unknown[], tools: ToolCallView[] = [], idle = false, historyBusy = false, subagents: SubagentView[] = []) {
+function mountPanel(
+  phases: unknown[],
+  tools: ToolCallView[] = [],
+  idle = false,
+  historyBusy = false,
+  subagents: SubagentView[] = [],
+  myTerminalTotal = 0,
+) {
   return mount(TaskHudPanel, {
-    props: { phases: phases as never, tools, idle, historyBusy, subagents },
+    props: { phases: phases as never, tools, idle, historyBusy, subagents, myTerminalTotal },
     global: { plugins: [i18n, ElementPlus] },
   })
 }
@@ -78,7 +85,7 @@ describe('计划任务（todoPhases）', () => {
     expect(wrapper.find('.todo-panel').exists()).toBe(false)
   })
 
-  it('空闲态：残留的 in_progress 不计入「执行中」，改标为已中断', () => {
+  it('空闲态（回答完成 / 中断 / 异常）：任务面板清空，不再挂旧任务与中断态', () => {
     const phases = [
       {
         name: '',
@@ -95,11 +102,28 @@ describe('计划任务（todoPhases）', () => {
     expect(live.find('.hud-count-num.is-busy').exists()).toBe(true)
     expect(live.find('.todo-item.paused').exists()).toBe(false)
 
-    // 会话已停：闪烁熄灭，条目改标为已中断（否则「任务停了还闪着」）
+    // 会话已停（回合结束 / 中断 / 模型异常）：三块清空，整块面板不渲染
     const idled = mountPanel(phases, [], true)
-    expect(idled.find('.hud-count-num.is-busy').exists()).toBe(false)
-    expect(idled.text()).toContain('1/2')
-    expect(idled.find('.todo-item.paused').exists()).toBe(true)
+    expect(idled.find('.todo-panel').exists()).toBe(false)
+  })
+
+  it('空闲态保留用户自己的「我的终端」入口，但不再显示任务区块', () => {
+    const tools: ToolCallView[] = [
+      { id: 'c1', name: 'bash', argsText: '{"command":"ls"}', output: '', status: 'success' },
+    ]
+    const phases = [{ name: '计划', tasks: [{ content: 'A', status: 'in_progress' as const }] }]
+    const idled = mountPanel(phases, tools, true, false, [], 1)
+    expect(idled.find('.todo-panel').exists()).toBe(true)
+    expect(idled.text()).toContain('终端')
+    expect(idled.find('.todo-item').exists()).toBe(true)
+    expect(idled.text()).not.toContain('计划')
+    expect(idled.text()).not.toContain('ls')
+    // 只剩「我的终端」一枚计数芯片可见（其余三枚 count=0 被 v-show 隐藏）
+    const chips = idled.findAll('.hud-count')
+    expect(chips.map((chip) => chip.find('.hud-count-num').text())).toEqual(['', '', '0/1', ''])
+    const shown = chips.filter((chip) => (chip.element as HTMLElement).style.display !== 'none')
+    expect(shown).toHaveLength(1)
+    expect(shown[0]!.find('.hud-count-num').text()).toBe('0/1')
   })
 
   it('冻结行：只摆三个计数（区块标题下沉到面板体内）', () => {
@@ -212,10 +236,8 @@ describe('任务面板：终端 / 智能体聚合', () => {
     expect(tools.map((tool) => tool.id)).toEqual(['new-bash'])
   })
 
-  it('末轮纯问答复时面板仍然渲染（消息流 → 面板 DOM 全链路）', () => {
-    // 用户实测截图的场景：前几轮跑活（bash + 子智能体），末轮只说了句「你好」。
-    // 这一层守的是「TaskHudPanel 的 visible 三个数据源不能同时归零」——
-    // currentTurnTools 回退之后，末轮切片带回上一轮的工具，面板必须还在。
+  it('末轮纯问答复不展示更早轮次的任务（多轮后清空，面板不残留旧任务）', () => {
+    // 用户 2026-12-17 反馈：多轮后末轮没有新的任务清单分配，面板一直展示多轮以前的任务。
     const messages = [
       { id: 'u1', role: 'user' as const, text: '干活', thinking: '', tools: [], streaming: false },
       { id: 'a1', role: 'assistant' as const, text: '', thinking: '', tools: [{ id: 'busy-bash', name: 'bash', argsText: '{"command":"pnpm build"}', output: '', status: 'success' as const, durationMs: 4200 }], streaming: false },
@@ -223,28 +245,23 @@ describe('任务面板：终端 / 智能体聚合', () => {
       { id: 'u2', role: 'user' as const, text: '你好', thinking: '', tools: [], streaming: false },
       { id: 'a3', role: 'assistant' as const, text: '你好。', thinking: '', tools: [], streaming: false },
     ]
+    expect(currentTurnTools(messages)).toEqual([])
     const wrapper = mountPanel([], currentTurnTools(messages))
-    expect(wrapper.find('.todo-panel').exists()).toBe(true)
-    expect(wrapper.text()).toContain('终端')
-    expect(wrapper.text()).toContain('智能体')
+    expect(wrapper.find('.todo-panel').exists()).toBe(false)
     wrapper.unmount()
   })
 
-  it('currentTurnTools：最后一轮没用工具时保留上一轮的任务记录（面板不能整块消失）', () => {
-    // 用户实测场景：会话前几轮跑了一堆活，最后只问了句「你好」（纯问答复、零工具调用）。
-    // 严格按「最后一条 user 切」会让这一轮拿到空数组，任务面板三个数据源同时归零，
-    // 整个 section 不渲染——用户看到的就是「面板不见了」。
+  it('currentTurnTools：只看最后一条 user 之后的调用，不回退旧轮次', () => {
     const messages = [
       { id: 'u1', role: 'user' as const, text: '干活', thinking: '', tools: [], streaming: false },
       { id: 'a1', role: 'assistant' as const, text: '', thinking: '', tools: [{ id: 'busy-bash', name: 'bash', argsText: 'npm run build', output: '', status: 'success' as const }], streaming: false },
       { id: 'u2', role: 'user' as const, text: '你好', thinking: '', tools: [], streaming: false },
       { id: 'a2', role: 'assistant' as const, text: '你好', thinking: '', tools: [], streaming: false },
     ]
-    expect(currentTurnTools(messages).map((tool) => tool.id)).toEqual(['busy-bash'])
+    expect(currentTurnTools(messages)).toEqual([])
   })
 
-  it('currentTurnTools：连续多轮纯问答复仍回退到最近有工具的轮次', () => {
-    // 只退一轮会撞上同样的空切片：连续追问几句都不调工具是常态
+  it('currentTurnTools：连续多轮纯问答复都返回空，不回溯', () => {
     const messages = [
       { id: 'u1', role: 'user' as const, text: '干活', thinking: '', tools: [], streaming: false },
       { id: 'a1', role: 'assistant' as const, text: '', thinking: '', tools: [{ id: 'busy-bash', name: 'bash', argsText: 'ls', output: '', status: 'success' as const }], streaming: false },
@@ -253,7 +270,24 @@ describe('任务面板：终端 / 智能体聚合', () => {
       { id: 'u3', role: 'user' as const, text: '好', thinking: '', tools: [], streaming: false },
       { id: 'a3', role: 'assistant' as const, text: '好', thinking: '', tools: [], streaming: false },
     ]
-    expect(currentTurnTools(messages).map((tool) => tool.id)).toEqual(['busy-bash'])
+    expect(currentTurnTools(messages)).toEqual([])
+  })
+
+  it('currentTurnHasTodo：本轮调用过 todo 类工具才展示 todoPhases（大小写/别名兼容）', () => {
+    const messages = [
+      { id: 'u1', role: 'user' as const, text: '旧任务', thinking: '', tools: [], streaming: false },
+      { id: 'a1', role: 'assistant' as const, text: '', thinking: '', tools: [{ id: 't1', name: 'todo', argsText: '{}', output: '', status: 'success' as const }], streaming: false },
+      { id: 'u2', role: 'user' as const, text: '新问题', thinking: '', tools: [], streaming: false },
+      { id: 'a2', role: 'assistant' as const, text: '', thinking: '', tools: [{ id: 't2', name: 'bash', argsText: '{"command":"ls"}', output: '', status: 'running' as const }], streaming: true },
+    ]
+    expect(currentTurnHasTodo(currentTurnTools(messages))).toBe(false)
+    expect(currentTurnTools(messages).map((tool) => tool.id)).toEqual(['t2'])
+
+    const withTodo = [
+      ...messages.slice(0, 3),
+      { id: 'a3', role: 'assistant' as const, text: '', thinking: '', tools: [{ id: 't3', name: 'TodoWrite', argsText: '{}', output: '', status: 'running' as const }], streaming: true },
+    ]
+    expect(currentTurnHasTodo(currentTurnTools(withTodo))).toBe(true)
   })
 
   it('currentTurnTools：新问题开始用工具后切回新一轮', () => {
@@ -268,9 +302,7 @@ describe('任务面板：终端 / 智能体聚合', () => {
     expect(currentTurnTools(messages).map((tool) => tool.id)).toEqual(['new-bash'])
   })
 
-  it('currentTurnTools：末轮只有面板不展示的调用时仍回退（用户实测 01a1431e）', () => {
-    // 该会话末轮 18 次调用全是 edit/read/write/eval，零 bash / 零 task，面板三源归零整块消失。
-    // 旧判据看的是「本轮有没有工具调用」——有，于是不回退，面板照样不见。
+  it('末轮只有面板不展示的调用（read/edit）时不显示旧轮次的面板', () => {
     const messages = [
       { id: 'u1', role: 'user' as const, text: '干活', thinking: '', tools: [], streaming: false },
       { id: 'a1', role: 'assistant' as const, text: '', thinking: '', tools: [{ id: 'busy-bash', name: 'bash', argsText: 'ls', output: '', status: 'success' as const }], streaming: false },
@@ -278,11 +310,9 @@ describe('任务面板：终端 / 智能体聚合', () => {
       { id: 'a2', role: 'assistant' as const, text: '', thinking: '', tools: [{ id: 'e1', name: 'edit', argsText: '{}', output: '', status: 'success' as const }], streaming: false },
       { id: 'a3', role: 'assistant' as const, text: '', thinking: '', tools: [{ id: 'r1', name: 'read', argsText: '{}', output: '', status: 'success' as const }], streaming: false },
     ]
-    expect(currentTurnTools(messages).map((tool) => tool.id)).toEqual(['busy-bash'])
-
-    // 面板三个数据源不能同时归零：section 必须还在
+    expect(currentTurnTools(messages).map((tool) => tool.id)).toEqual(['e1', 'r1'])
     const wrapper = mountPanel([], currentTurnTools(messages))
-    expect(wrapper.find('.todo-panel').exists()).toBe(true)
+    expect(wrapper.find('.todo-panel').exists()).toBe(false)
     wrapper.unmount()
   })
 

@@ -11,7 +11,7 @@ import {
 import type { SessionUiState, SideTab } from './session-ui-state'
 import { openSidePanel } from './session-ui-state'
 import type { OpenTask } from './workbench-types'
-import { AGENT_STATE_LABEL_KEYS, currentTurnTools, summarizeTools } from './task-hud'
+import { AGENT_STATE_LABEL_KEYS, currentTurnHasTodo, currentTurnTools, summarizeTools } from './task-hud'
 
 /** 欢迎态能渲染的面板：都不需要会话进程（预览可手输本机 URL 打开） */
 const WELCOME_SIDE_PANELS: Partial<Record<SideTab, true>> = { files: true, git: true, preview: true }
@@ -33,6 +33,8 @@ export function useWorkbenchPanels(options: PanelOptions) {
 
   const allTools = computed(() => (activeSession.value ? activeSession.value.state.messages.flatMap((message) => message.tools) : []))
   const hudTools = computed(() => currentTurnTools(activeSession.value?.state.messages ?? []))
+  // 复用 hudTools，避免每次流式消息更新都对 messages 再扫一遍
+  const hudPhases = computed(() => (currentTurnHasTodo(hudTools.value) ? (activeSession.value?.state.todos ?? []) : []))
   const hudIdle = computed(() => !hasLiveWork(activeSession.value))
   const hudSummary = computed(() =>
     summarizeTools(hudTools.value, { idle: hudIdle.value, subagents: activeSession.value?.state.subagents ?? [] }),
@@ -243,6 +245,7 @@ export function useWorkbenchPanels(options: PanelOptions) {
   return {
     allTools,
     hudTools,
+    hudPhases,
     hudIdle,
     hudSummary,
     hudAgents,

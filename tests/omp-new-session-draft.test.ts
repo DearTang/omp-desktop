@@ -254,4 +254,25 @@ describe('新建任务入口（统一进欢迎态）', () => {
     // 占位符键写错时 vue-i18n 把缺失的命名参数渲染成空串：提示变成「项目「」已重新启用」
     expect(infos).toEqual(['项目「archived2」已重新启用（原归档状态已解除）'])
   })
+
+  it('欢迎态连续拖入两次：依次接在光标后，不因旧光标把第二项插到前面', async () => {
+    localStorage.clear()
+    const { wrapper } = await mountWorkbench()
+    const textarea = wrapper.find('.welcome-input textarea')
+    await textarea.setValue('开头')
+    // 模拟用户在文本末尾落光标（welcomeCursor 同步为 2）
+    const el = textarea.element as HTMLTextAreaElement
+    el.selectionStart = el.selectionEnd = '开头'.length
+    await textarea.trigger('keyup')
+
+    const drop = (path: string) => {
+      window.dispatchEvent(new CustomEvent('omp:insert-draft', { detail: { path } }))
+    }
+    drop('src/a.ts')
+    await flushPromises()
+    drop('src/b.ts')
+    await flushPromises()
+    expect(welcomeText(wrapper)).toBe('开头@src/a.ts @src/b.ts ')
+    wrapper.unmount()
+  })
 })

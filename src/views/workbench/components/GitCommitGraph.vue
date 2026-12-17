@@ -231,7 +231,7 @@ function shortPath(path: string): string {
 .git-meta { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; margin: 0; font-size: $fs-xs; }
 .git-meta dt { color: var(--text-tertiary); }
 .git-meta dd { margin: 0; color: var(--text-secondary); }
-.git-body { margin: 0; padding: 8px 10px; border: 1px solid var(--border-base); border-radius: $radius-md; background: var(--bg-surface); color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; font: $fs-xs var(--font-mono); }
+.git-body { margin: 0; padding: 8px 10px; border: 1px solid var(--glass-border); border-radius: $radius-md; background: var(--glass-bg-float); color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; font: $fs-xs var(--font-mono); }
 .git-file-list { border: 1px solid var(--border-base); border-radius: $radius-md; }
 .git-file { display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-bottom: 1px solid var(--border-base); }
 .git-file:last-child { border-bottom: 0; }
