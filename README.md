@@ -7,7 +7,7 @@
 **为 [oh-my-pi](https://github.com/can1357/oh-my-pi)（`omp`）打造的跨平台 AI 编码代理桌面工作台**
 
 [![Version](https://img.shields.io/badge/version-2.8.1-10b981?style=flat-square)](CHANGELOG.md)
-[![OMP](https://img.shields.io/badge/recommended%20omp-19.7.0-0ea5e9?style=flat-square)](omp-recommended.json)
+[![OMP](https://img.shields.io/badge/recommended%20omp-19.8.0-0ea5e9?style=flat-square)](omp-recommended.json)
 [![Stack](https://img.shields.io/badge/Tauri%20v2-Vue%203%20%C2%B7%20Rust-6366f1?style=flat-square)](package.json)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-64748b?style=flat-square)](#构建与打包)
 [![License](https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square)](LICENSE)
@@ -110,7 +110,7 @@
 | Node.js | `^22.12.0` / `^24.0.0` / `>=26.0.0` | 前端构建与脚本执行 |
 | pnpm | `12.5.1` | 见 `package.json` `packageManager` |
 | Rust | stable（Windows 需 MSVC + WebView2） | `tauri:dev` / `tauri:build` 需要 |
-| `omp` CLI | 建议 **19.7.0+**（见 [`omp-recommended.json`](omp-recommended.json)） | 桌面运行必需；未安装时应用内支持引导安装 |
+| `omp` CLI | 建议 **19.8.0+**（见 [`omp-recommended.json`](omp-recommended.json)） | 桌面运行必需；未安装时应用内支持引导安装 |
 
 ### 本地开发与预览
 

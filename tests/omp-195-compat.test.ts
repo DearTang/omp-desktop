@@ -43,12 +43,12 @@ function editTool(input: string, id = 't-sloppy'): ToolCallView {
 }
 
 describe('omp 19.5.1 桌面适配', () => {
-  it('建议版本同步为 19.7.0 且与远端 JSON 一致', () => {
+  it('建议版本同步为 19.8.0 且与远端 JSON 一致', () => {
     const remote = JSON.parse(readFileSync(resolve(process.cwd(), 'omp-recommended.json'), 'utf8')) as {
       recommendedOmpVersion: string
     }
-    expect(OMP_RECOMMENDED_VERSION).toBe('19.7.0')
-    expect(remote.recommendedOmpVersion).toBe('19.7.0')
+    expect(OMP_RECOMMENDED_VERSION).toBe('19.8.0')
+    expect(remote.recommendedOmpVersion).toBe('19.8.0')
   })
 
   it('sloppy 编辑载荷：解析多文件与引号路径，忽略转义行与 @@:end 之后内容', () => {

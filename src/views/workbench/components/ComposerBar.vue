@@ -727,7 +727,7 @@ const viewActive = useViewActive()
  */
 const turnRunning = computed(() => hasLiveWork(props.session))
 
-/** 手动 /refresh 的禁用口径：与自动路径一致，忙碌、等待自动重试或已退出的会话都跳过 */
+/** 手动 /reload 的禁用口径：与自动路径一致，忙碌、等待自动重试或已退出的会话都跳过 */
 const refreshConfigBlocked = computed(() => {
   const session = props.session
   if (!session || session.isDisposed) return true
@@ -912,14 +912,14 @@ function onMoreAction(key: string): void {
 }
 
 /**
- * 手动应用挂起的设置变更（omp 19.7.0 的 `/refresh`）：命令结果留在消息流里，不静默，
+ * 手动应用挂起的设置变更（omp 19.7.1 的 `/reload`）：命令结果留在消息流里，不静默，
  * 「没有需要应用的变更」也要让用户看见。旧版 omp 不认这条命令，提示而不是报错。
  */
 async function refreshHeldConfig(): Promise<void> {
   const session = props.session
   if (!session || refreshConfigBlocked.value) return
   try {
-    await session.prompt('/refresh', 'followUp')
+    await session.prompt('/reload', 'followUp')
   } catch (error) {
     if (isUnknownCommandError(error)) {
       toast(t('omp.applyHeldConfigUnsupported'), { type: 'warning' })

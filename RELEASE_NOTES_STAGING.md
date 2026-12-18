@@ -11,3 +11,5 @@
 ## 待发布条目
 
 baseline: v2.15.2
+
+- 🛠️ 适配 omp 19.8.0：设置应用链路与命令清单跟随 `/refresh` 更名 `/reload`（插件提示改 `/reload keep`，新增 `/wrapped` 补全），建议版本升至 19.8.0

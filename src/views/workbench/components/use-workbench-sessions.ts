@@ -41,7 +41,7 @@ import { stdinDisconnectNotice } from '@/services/omp/omp-compat'
 import type { useOmpHealth } from '@/composables/useOmpHealth'
 import { fetchLiveMcpReloadMinVersion, isLiveMcpReloadSupported } from '@/services/omp/recommended-version'
 import { compareVersions } from '@/services/omp/omp-version'
-import { OMP_CLEAR_CONTEXT_MIN_VERSION, OMP_REFRESH_MIN_VERSION } from '@/config/ompInstall'
+import { OMP_CLEAR_CONTEXT_MIN_VERSION, OMP_RELOAD_MIN_VERSION } from '@/config/ompInstall'
 import { onConfigRefreshRequested } from '@/services/omp/config-refresh'
 import { acknowledgeTaskFailure, allSessions, bindTaskSession, claimSessionStart, dropTaskBinding, finishSessionStart, getRenderSession, getSession, getTaskSession, isSessionBusy, isSessionFileLive, killTaskSession, markSessionPlansViewed, registerSession, rekeySessionKeepAlive, removeSession, setUiCarrierPreferred, takeStashedTodos } from '@/services/omp/session-registry'
 import { formatDateTime, formatNumber } from '@/utils/format'
@@ -247,15 +247,15 @@ onDeactivated(() => {
 let unlistenMirror: (() => void) | null = null
 let disposed = false
 
-/** 设置保存后的自动应用：只有 omp 19.7.0+ 认 `/refresh`，旧版本保持「下次会话生效」 */
-const refreshSupported = computed(() => compareVersions(health.current.value, OMP_REFRESH_MIN_VERSION) >= 0)
+/** 设置保存后的自动应用：只有 omp 19.7.1+ 认 `/reload`，旧版本保持「下次会话生效」 */
+const refreshSupported = computed(() => compareVersions(health.current.value, OMP_RELOAD_MIN_VERSION) >= 0)
 let unsubscribeConfigRefresh: (() => void) | null = null
 
 /**
  * 设置页刚保存了 omp 配置：让空闲的本地 omp 会话立即应用挂起的变更。
  *
  * omp 19.7.0 起会话中途改提示词 / 工具 / MCP / 技能 / 指令文件会挂起到下一次上下文刷新
- * （保住热的 prompt 缓存），`/refresh` 让它立即生效；没有挂起变更时是空操作，不会白破缓存。
+ * （保住热的 prompt 缓存），`/reload` 让它立即生效；没有挂起变更时是空操作，不会白破缓存。
  * 忙碌会话跳过——命令会排到本轮结束后才执行，用户会以为没生效；远端与镜像会话的
  * 命令归属在发起端，这里不下发。
  */
@@ -273,7 +273,7 @@ async function applyHeldConfig(): Promise<void> {
       continue
     }
     try {
-      await session.prompt('/refresh', 'followUp', undefined, true)
+      await session.prompt('/reload', 'followUp', undefined, true)
       applied += 1
     } catch (error) {
       failed += 1
