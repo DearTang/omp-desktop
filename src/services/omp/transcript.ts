@@ -313,6 +313,22 @@ export interface ToolCallView {
    * undefined，工具卡不渲染这行。
    */
   truncation?: ToolOutputTruncation
+  /**
+   * 仍挂在后台运行的任务（工具结果 `details.async.state === 'running'`）：
+   * 调用返回时任务没结束（bash 自动转后台 / eval / task），终态要等同一
+   * toolCallId 的 tool_execution_update（`partialResult.details.async.state`
+   * 变成 completed / failed / cancelled）。只用于每问小结的「N 个后台任务仍在运行」，
+   * 不参与忙碌判定（那个看引擎的 hasPendingAsyncWork，口径不同源不混用）。
+   */
+  backgroundJob?: BackgroundJobView
+}
+
+/** 后台任务标记（ToolCallView.backgroundJob） */
+export interface BackgroundJobView {
+  /** omp 的 jobId（如 pnpm-exec-5）；老帧缺失时 undefined */
+  jobId?: string
+  /** 从历史 toolResult 恢复而来（非实时帧置位）：保存期内任务可能已结束，快照可清 */
+  restored?: boolean
 }
 
 /** 工具输出的裁剪说明（omp truncation 摘要） */
@@ -676,6 +692,12 @@ export interface AgentStatus {
    */
   retryProduced: boolean
   /**
+   * 桌面层接管引擎重试：清单内错误码归桌面层独占，引擎随后的 auto_retry_start /
+   * auto_retry_end（被中止）都不出文案、不占状态位。由 rpc-client 在失败的
+   * message_end 之后按设置写入；auto_retry_end、agent_start 与 clearRetryState 清零。
+   */
+  retryTakeover: boolean
+  /**
    * 自动重试退避的到期时刻（客户端时钟 ms）：0 = 当前没有在等重试。
    *
    * 退避窗口里 awaitingResponse 必为 false、引擎路径下 streaming 也常年不动，
@@ -839,6 +861,7 @@ export function createTranscriptState(): TranscriptState {
       retryMaxAttempts: 0,
       retryStartedAt: 0,
       retryProduced: false,
+      retryTakeover: false,
       retryDeadline: 0,
     },
     uiRequests: [],
@@ -1851,6 +1874,10 @@ export function applySnapshot(state: TranscriptState, snapshot: unknown): void {
   // 后台任务在途标记：重开会话时靠它复原「这个会话在等子代理」的侧栏提示
   if (typeof snapshot.hasPendingAsyncWork === 'boolean') {
     status.hasPendingAsyncWork = snapshot.hasPendingAsyncWork
+    // 快照说没有在途工作：历史恢复的「仍在运行」标记已陈旧（任务在会话未挂载期间
+    // 结束，结束记录 custom/job_result 不进 get_messages_page），清掉；实时帧置位的
+    // 标记仍由各自的终态 update 帧精确清除，不在这里动。
+    if (!snapshot.hasPendingAsyncWork) clearRestoredBackgroundJobs(state)
   }
   // 用量限制阶段：get_state 是权威全量快照，**键缺失即当前无限制**。
   //
@@ -2201,6 +2228,13 @@ export function mergeHistoryPage(
         const endedAt = timestampOf(raw)
         tool.endedAt = endedAt ?? tool.endedAt
         tool.status = bool(raw, 'isError') ? 'error' : 'success'
+        // 历史恢复：磁盘定格的 async.state=running 说明记录时任务仍在跑；但任务可能在
+        // 会话未挂载期间结束（结束记录 custom/job_result 不在 get_messages_page 里），
+        // 所以只在快照尚未到达、或快照说仍有在途工作时恢复；随后 applySnapshot 的
+        // hasPendingAsyncWork=false 会清掉陈旧的 restored 标记。
+        if (state.status.sessionId === '' || state.status.hasPendingAsyncWork === true) {
+          applyBackgroundJobState(tool, field(raw, 'details'), true)
+        }
         recordFileChange(state, tool)
         // 给恢复出来的条目补**起始**锚点：没有它，hasRunningTool 只能靠会话
         // lastFrameAt 兜底（无关帧也能给它续命），极端情况下两个锚点都缺就判「不忙」
@@ -2570,6 +2604,8 @@ function applyAgentEventGroup(state: TranscriptState, frame: RawFrame, type: str
       if (state.status.retryStartedAt > 0) state.status.retryStartedAt = Date.now()
       state.status.retrying = false
       state.status.retryDeadline = 0
+      // 新回合开始，上一轮失败的「桌面层接管」判定作废
+      state.status.retryTakeover = false
       // 新回合开始：清掉上一回合的失败标记（侧栏红点 → 橙点）
       state.status.lastRunFailed = false
       // agent 已经自己动起来了，不再是「空等后台唤醒」——侧栏提示必须跟着撤，
@@ -2614,6 +2650,43 @@ function applyMessageEventGroup(state: TranscriptState, frame: RawFrame, type: s
     case 'message_end': {
       applyMessageEvent(state, type, frame)
       break
+    }
+  }
+}
+
+/**
+ * 解析工具结果里的后台任务状态（omp 的 `details.async`）：
+ * - `running` = 调用返回时任务仍在后台跑；
+ * - `completed / failed / cancelled` = 任务真正结束（同一 toolCallId 的
+ *   tool_execution_update 的 `partialResult.details.async.state`）。
+ * 普通工具 / 老版本 omp 没有这个结构时返回 undefined（不置位也不清）。
+ */
+function backgroundJobState(details: unknown): 'running' | 'settled' | undefined {
+  if (!isRecord(details)) return undefined
+  const asyncJob = details.async
+  if (!isRecord(asyncJob)) return undefined
+  const state = str(asyncJob, 'state')
+  if (state === 'running') return 'running'
+  if (state === 'completed' || state === 'failed' || state === 'cancelled') return 'settled'
+  return undefined
+}
+
+/** 按工具结果 details 置位 / 清除 backgroundJob（实时帧与历史恢复共用同一判据） */
+function applyBackgroundJobState(tool: ToolCallView, details: unknown, restored = false): void {
+  const state = backgroundJobState(details)
+  if (state === 'running') {
+    const jobId = isRecord(details) && isRecord(details.async) ? str(details.async, 'jobId') : ''
+    tool.backgroundJob = { ...(jobId ? { jobId } : {}), ...(restored ? { restored: true } : {}) }
+  } else if (state === 'settled') {
+    delete tool.backgroundJob
+  }
+}
+
+/** 清掉历史恢复的后台任务标记（快照确认已无在途工作时用；实时标记仍由终态 update 帧清） */
+function clearRestoredBackgroundJobs(state: TranscriptState): void {
+  for (const message of state.messages) {
+    for (const tool of message.tools) {
+      if (tool.backgroundJob?.restored) delete tool.backgroundJob
     }
   }
 }
@@ -2671,6 +2744,9 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
         )
         // 刷新自身活动时刻：存活上界按它判（见 ToolCallView.lastActivityAt）
         tool.lastActivityAt = Date.now()
+        // 后台任务结束走同一 toolCallId 的 update 帧（partialResult.details.async 终态）→ 撤标记
+        const partial = field(frame, 'partialResult')
+        applyBackgroundJobState(tool, isRecord(partial) ? partial.details : undefined)
       }
       break
     }
@@ -2704,6 +2780,8 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
         const truncation = parseToolTruncation(isRecord(result) ? result.details : undefined)
         if (truncation) tool.truncation = truncation
         else delete tool.truncation
+        // 调用返回时任务仍在后台跑（bash 自动转后台 / eval / task）：details.async.state === 'running'
+        applyBackgroundJobState(tool, isRecord(result) ? result.details : undefined)
         // 结束时刻（客户端时钟）：轮计时证据之一（被打断的轮里它常晚于最后一条消息的 completedAt）
         tool.endedAt = Date.now()
         tool.lastActivityAt = tool.endedAt
@@ -2815,6 +2893,8 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       break
     }
     case 'auto_retry_start': {
+      // 桌面层接管：rpc-client 正在中止这次重试，引擎的退避文案与状态位都不该出现
+      if (state.status.retryTakeover) break
       // 退避期间会话既不流式也不结束，界面需要据此提供「取消重试」入口
       state.status.retrying = true
       const attempt = num(frame, 'attempt') ?? 0
@@ -2844,7 +2924,10 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       break
     }
     case 'auto_retry_end': {
+      // 桌面层接管引发的中止不是用户取消：引擎的收尾文案同样静音
+      const takenOver = state.status.retryTakeover
       clearRetryState(state)
+      if (takenOver) break
       // 三态判定：success=true 报成功；success=false 报取消/失败；**字段缺失报中性**。
       // 旧实现无条件中性「重试结束」；上一轮修复把缺失值落进了「成功」分支——
       // 一旦某版本在异常路径上省略 success，失败会被正面误报，方向与本次修复
@@ -3184,6 +3267,7 @@ export function clearRetryState(state: TranscriptState): void {
   status.retryMaxAttempts = 0
   status.retryStartedAt = 0
   status.retryProduced = false
+  status.retryTakeover = false
 }
 
 /**
@@ -3554,6 +3638,8 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
       if (output) tool.output = clampToolText(output)
       const images = toolResultImages(content)
       if (images.length) tool.images = images
+      // toolResult 消息帧也带 details：工具执行可能没等到 tool_execution_end 就先来了结果
+      applyBackgroundJobState(tool, field(message, 'details'))
       // isError **缺键不等于成功**：`bool()` 缺键返回 undefined，直判会把失败
       // 结果翻成 success。此前该分支在 applyMessageEvent 顶部、start/update/end
       // 三相都跑，缺键时更会在流式首帧就把卡钉死。只在 message_end 相位

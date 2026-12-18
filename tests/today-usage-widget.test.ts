@@ -179,6 +179,34 @@ describe('今日用量 · 展示', () => {
     wrapper.unmount()
   })
 
+  it('同一模型走两个渠道时各成一行，渠道与用量不串，比例条与经典环各分两段', async () => {
+    // 真实场景：智谱渠道 49.9M + zhipu-wu 渠道 2M 的 glm-5.4，原先并成一行全挂在 zhipu-wu 名下
+    const stats = statsOf(501_000, 10)
+    stats.buckets = [
+      { ...stats.buckets[0]!, model: 'glm-5.4', provider: 'zhipu-coding-plan', total: 499_000, input: 499_000 },
+      { ...stats.buckets[0]!, model: 'glm-5.4', provider: 'zhipu-wu', total: 2_000, input: 2_000 },
+    ]
+    getUsageStats.mockResolvedValue(stats)
+    const wrapper = await mountWidget()
+
+    const rows = wrapper.findAll('.wb-usage-row.is-model')
+    expect(rows.map((row) => row.get('.wb-usage-provider').text())).toEqual([
+      providerDisplayName('zhipu-coding-plan'),
+      providerDisplayName('zhipu-wu'),
+    ])
+    expect(rows.map((row) => row.get('.wb-usage-value').text())).toEqual(['499K', '2K'])
+    // 几段同名，悬停提示带上渠道才分得清
+    expect(wrapper.findAll('.wb-usage-bar-seg').map((segment) => segment.attributes('title'))).toEqual([
+      `glm-5.4 ${providerDisplayName('zhipu-coding-plan')} 499K tokens · 99.6%`,
+      `glm-5.4 ${providerDisplayName('zhipu-wu')} 2K tokens · 0.4%`,
+    ])
+
+    useOmpSettingsStore().setUsageWidgetTheme('classic')
+    await flushPromises()
+    expect(wrapper.findAll('.wb-usage-ring-seg')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
   it('点「类型」后比例条恢复无文字细分段', async () => {
     const wrapper = await mountWidget()
     await wrapper.get('.wb-usage-tabs button:first-child').trigger('click')

@@ -1,14 +1,17 @@
 /**
  * 错误码自动重试引擎。
  *
- * 与 omp 自身重试的关系（实测 v18.2.7）：
+ * 与 omp 自身重试的关系（实测 v18.2.7 / 19.8.0）：
  * omp 内部已有重试（`retry.enabled` 默认开、`retry.maxRetries` 默认 10、指数退避），
  * 但次数/间隔是全局配置、无法按错误码定制，桌面端也不便去改它（会连带影响用户在
  * CLI/TUI 里的行为；实测 `set_auto_retry{enabled:false}` 也压不住底层重试）。
- * 所以这里在最外层再包一层「按错误码定向重试」——omp 内部重试放弃后由本层接手。
+ * 所以这里另做一层「按错误码定向重试」。开关开启且错误码在清单里时由本层**独占**：
+ * 引擎刚要退避重发（auto_retry_start）就被 abort_retry 中止，回合以失败终态交回本层，
+ * 按用户设定的次数与间隔 /retry —— 否则两层各跑各的，总次数相乘、提示交错。
+ * 清单外的错误码不归本层管，引擎照常按自己的配置重试。
  *
  * 流程：
- *   回合真正失败（agent_end 且该回合以 error 收尾）
+ *   回合真正失败（agent_end 且 isTerminal 不为 false；引擎内部重试的暂停帧不算）
  *     → 读错误码（transcript 从 omp 的 errorStatus 提取，缺省从 errorMessage 解析）
  *     → 命中设置里列出的码才动作，否则留给用户
  *     → 报文命中「拦截规则」（关键字 / 正则）则放弃：这类错误重试也不会成功（如限额耗尽）
@@ -603,11 +606,24 @@ async function maybeRepairMaxTokens(session: OmpSession, detail: string, selecto
 /**
  * 回合结束事件入口（由 OmpSession.onTurnEnd 调用）。
  * 成功回合清空预算；失败回合按错误码与剩余次数安排一次重试。
+ * `terminal === false` 是暂停帧（引擎的 agent_pause），回合并未结束。
  */
-export function handleTurnEnd(session: OmpSession, failed: boolean): void {
+export function handleTurnEnd(session: OmpSession, failed: boolean, terminal = true): void {
   const state = stateOf(session.tabId)
   // 会话引用先落进链条状态：后面 scheduleRetry 写占位、clearTimer 撤占位都要用
   state.session = session
+  const status = session.state.status
+
+  // 暂停帧不是回合结束：引擎内部重试的退避、压缩后续跑都会发它，回合还会接着跑。
+  // 失败也不在本层排程或计数 —— 引擎每退避一轮本层就排一次自己的重试，两条链交错，
+  // 而到点时引擎仍在流式，fireRetry 只能放弃并把计数清零（「429 一直都是第 1/3 次」
+  // 的来历）；不失败也不清预算 —— 这一轮接着跑再失败时，清过的预算等于翻倍。
+  // handledFailureAt 同样不碰：占了的话随后的终态帧会被当成同一失败跳过，链条起不来。
+  if (terminal === false) {
+    // max_tokens 自动修复与重试无关，越早告知越好，不必等到终态
+    if (failed) void maybeRepairMaxTokens(session, status.lastErrorText, status.model).catch(() => undefined)
+    return
+  }
 
   // 回合正常结束（或用户主动打断）：链条到此为止，预算清零
   if (!failed) {
@@ -621,8 +637,7 @@ export function handleTurnEnd(session: OmpSession, failed: boolean): void {
   const settings = useOmpSettingsStore()
   ensureSettingsWatch()
 
-  const status = session.state.status
-  // 同一失败只处理一次（omp 内部重试可能让同一次失败反复收尾）
+  // 同一失败只处理一次
   if (status.lastFailureAt > 0 && status.lastFailureAt === state.handledFailureAt) return
   state.handledFailureAt = status.lastFailureAt
 
@@ -766,6 +781,15 @@ async function fireRetry(session: OmpSession, state: RetryState, gen: number): P
     // 只释放属于自己的锁：新一代的 fireRetry 可能已经把 runningGen 换成自己的代数
     if (state.runningGen === gen) state.runningGen = null
   }
+  // 走到这里说明 /retry 已被引擎接受。接管后失败回合已被引擎移出活动上下文，
+  // 它可能被接受却不起回合：等不到 agent_start 就按换模型续跑的同一套兜底催一次。
+  // 放在锁外等 —— 这期间的下一次失败要照常排程，不能被占着的 runningGen 挡住。
+  // 等待期间链条计数变过（失败再排程 / 成功清零）说明回合其实跑过并收尾了，不催。
+  const attemptsAt = state.attempts
+  const handledAt = state.handledFailureAt
+  if (!(await awaitTurnStart(session, gen)) && state.attempts === attemptsAt && state.handledFailureAt === handledAt) {
+    await nudgeContinue(session, gen)
+  }
 }
 
 /**
@@ -830,7 +854,14 @@ async function continueFailedTurn(session: OmpSession, gen: number): Promise<voi
     return
   }
   if (await awaitTurnStart(session, gen)) return
-  // 引擎接了却没起回合：先收掉「已等待 N 秒」占位，再补一条普通消息真正催动回合。
+  await nudgeContinue(session, gen)
+}
+
+/**
+ * 引擎接受了续跑请求却没起回合时的兜底：先收掉「已等待 N 秒」占位，
+ * 再补一条普通「继续」消息真正催动回合（等价于用户手动催一次）。
+ */
+async function nudgeContinue(session: OmpSession, gen: number): Promise<void> {
   if (stateOf(session.tabId).gen !== gen) return
   if (session.isDisposed || session.state.status.exited || session.state.status.streaming) return
   session.state.status.awaitingResponse = false
@@ -875,11 +906,43 @@ function handleModelSwitched(session: OmpSession): void {
 }
 
 /**
+ * 清单内的错误码归本层独占：引擎刚要退避重发就被中止（rpc-client 发 abort_retry），
+ * 回合以失败终态交回本层，由本层按用户设定的次数与间隔重试。
+ *
+ * 只问「这个码归不归本层管」，不看剩余次数与拦截规则 —— 预算用尽、报文命中拦截规则时
+ * 引擎再退避几轮也是同一个结局，只是让用户多等几分钟。
+ * 镜像 / 远程主机会话不接管：它的重试归发起端或对端那一份负责，本层只中止不重试
+ * 等于把失败吞掉。
+ */
+function ownsEngineRetry(session: OmpSession): boolean {
+  if (session.mirrored || session.remoteHostId) return false
+  const settings = useOmpSettingsStore()
+  if (!settings.autoRetryEnabled) return false
+  return shouldRetryCode(session.state.status.lastErrorStatus, settings.retryErrorCodes)
+}
+
+/**
+ * 用户主动取消了引擎的自动重试：随后的失败终态不得再由本层接手 —— 用户要的是
+ * 「别再试了」，不是「换一层接着试」。把当前失败记为已处理，终态帧靠它去重。
+ * 须在 abort_retry 之前调用：终态帧可能比 RPC 响应先到。
+ */
+export function skipAutoRetryForCurrentFailure(session: OmpSession): void {
+  cancelAutoRetry(session.tabId)
+  const state = stateOf(session.tabId)
+  state.session = session
+  if (session.state.status.lastFailureAt > 0) {
+    state.handledFailureAt = session.state.status.lastFailureAt
+  }
+}
+
+/**
  * 给会话挂上回合结束钩子（会话创建处调用；重复调用只是覆盖同一个回调，无副作用）。
  * 只挂在工作台的用户会话上 —— 提示词优化等内部静默会话不该被重试。
  */
 export function attachAutoRetry(session: OmpSession): void {
-  session.onTurnEnd = (failed: boolean) => handleTurnEnd(session, failed)
+  session.onTurnEnd = (failed: boolean, terminal?: boolean) => handleTurnEnd(session, failed, terminal)
+  // 引擎让路判定：rpc-client 在失败的 message_end 之后问一次
+  session.shouldTakeOverEngineRetry = () => ownsEngineRetry(session)
   // 用户自己发了消息 / 打断 / 插话：撤销等待中的重试与降级链，把控制权让给用户
   session.onUserInput = () => {
     const state = stateOf(session.tabId)

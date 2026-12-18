@@ -28,6 +28,8 @@ export function attachDoneNotice(session: OmpSession): void {
   session.onTurnEnd = (failed: boolean, terminal?: boolean) => {
     prevTurnEnd?.(failed, terminal)
     if (!settings.doneNoticeEnabled) return
+    // 引擎内部重试的暂停帧不是回合结束：回合还在跑，不能每退避一轮就响一声
+    if (terminal === false) return
     // 最小化到托盘时 hasFocus 同为 false，与「被其它窗口盖住」同一分支处理
     if (document.hasFocus()) return
     void notice()

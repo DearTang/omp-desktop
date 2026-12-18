@@ -129,6 +129,25 @@ describe('用量统计：多维度透视', () => {
     expect(rows[1].percent).toBeCloseTo(30, 5)
   })
 
+  /// 同一个模型 id 走两个渠道（智谱 49.9M + zhipu-wu 2M）时，只按模型聚合会把两个渠道的用量
+  /// 并成一行，再只能挂到其中一个渠道名下——另一个渠道的用量看起来凭空消失
+  it('modelProvider 维度：同一模型走两个渠道时各成一行并带上渠道', () => {
+    const rows = pivot(
+      [
+        bucket({ model: 'glm-5.4', provider: 'zhipu-coding-plan', total: 499 }),
+        bucket({ model: 'glm-5.4', provider: 'zhipu-wu', total: 1 }),
+      ],
+      'modelProvider',
+    )
+    expect(rows.map((row) => [row.key, row.provider, row.tokens.total])).toEqual([
+      ['glm-5.4', 'zhipu-coding-plan', 499],
+      ['glm-5.4', 'zhipu-wu', 1],
+    ])
+    expect(rows[0].percent).toBeCloseTo(99.8, 5)
+    // 其余维度不带渠道
+    expect(pivot(buckets, 'model').every((row) => row.provider === '')).toBe(true)
+  })
+
   it('按供应商分组走展示名映射', () => {
     const rows = pivot(buckets, 'provider')
     expect(rows[0].key).toBe('zhipu-coding-plan')

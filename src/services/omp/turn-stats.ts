@@ -31,6 +31,11 @@ export interface TurnSummary {
   tokens: number | null
   /** 该轮是否仍在进行（任一消息 streaming 或任一工具在跑，且会话仍在生成） */
   running: boolean
+  /**
+   * 仍在后台运行的任务数（全会话汇总，只挂在最后一轮的小结上，其余轮为 0）：
+   * 回答已结束、只剩后台任务在途时，靠它解释「为什么状态还是运行中」。
+   */
+  backgroundJobs: number
 }
 
 export type TurnTranslate = (key: string, params?: Record<string, unknown>) => string
@@ -172,6 +177,11 @@ export function computeTurnSummaries(
   const turns: TurnSummary[] = []
   let start: ChatMessage | null = null
   let items: ChatMessage[] = []
+  // 后台任务属于会话不属于某一轮（detached 任务跨轮存活）：总数只挂在最后一轮小结上
+  const backgroundJobs = messages.reduce(
+    (total, message) => total + message.tools.filter((tool) => tool.backgroundJob !== undefined).length,
+    0,
+  )
 
   const flush = (): void => {
     if (!start) return
@@ -205,6 +215,7 @@ export function computeTurnSummaries(
       durationMs: Math.max(0, endAt - startAt),
       tokens,
       running,
+      backgroundJobs: 0,
     })
     start = null
     items = []
@@ -222,7 +233,7 @@ export function computeTurnSummaries(
     if (message.role === 'assistant') items.push(message)
   }
   flush()
-
+  if (turns.length && backgroundJobs > 0) turns[turns.length - 1].backgroundJobs = backgroundJobs
   return turns
 }
 

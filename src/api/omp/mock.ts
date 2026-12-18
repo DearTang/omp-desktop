@@ -10,6 +10,9 @@ type EventHandler = (payload: EventPayload) => void
 const mockHandlers = new Map<string, Set<EventHandler>>()
 const remoteTabs = new Map<string, boolean>()
 const noSessionTabs = new Set<string>()
+/** 「接管重试」剧本：进入接管流程的会话；abort_retry 后登记为「可 /retry 重发」 */
+const takeoverTabs = new Set<string>()
+const retriedTabs = new Set<string>()
 const timers = new Set<ReturnType<typeof setTimeout>>()
 /** 预览里「移除」过的 worktree：让列表在删除后真的少一行（刷新不复活） */
 const previewRemovedWorktrees = new Set<string>()
@@ -47,6 +50,22 @@ function frame(tabId: string, payload: EventPayload): void {
 
 function response(tabId: string, id: unknown, ok: boolean, payload?: EventPayload, error?: string): void {
   frame(tabId, { type: 'response', id, ok, command: '', ...(payload ? { payload } : {}), ...(error ? { error } : {}) })
+}
+
+/** 「接管重试」剧本的第二轮：/retry 之后的成功回合（接管生效时消息流里只应有这一条链） */
+function takeoverAnswer(tabId: string): void {
+  const okId = `m-takeover-ok-${Date.now()}`
+  frame(tabId, { type: 'agent_start', reason: 'manual-retry' })
+  later(150, () => frame(tabId, { type: 'message_start', message: { id: okId, role: 'assistant' } }))
+  later(300, () =>
+    frame(tabId, {
+      type: 'message_update',
+      message: { id: okId, role: 'assistant' },
+      data: { type: 'text_delta', delta: '（预览）桌面层重试成功，回答继续。' },
+    }),
+  )
+  later(500, () => frame(tabId, { type: 'message_end', message: { id: okId, role: 'assistant', stopReason: 'stop' } }))
+  later(600, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
 }
 
 /** 预览用房间。开房成功后是它，关掉远程后置 null。 */
@@ -639,6 +658,30 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string, noSes
     later(10100, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
     return
   }
+  // 「接管重试」剧本：点名「接管重试」→ 429 失败 → 引擎刚要退避（auto_retry_start）就被
+  // 桌面层 abort_retry 中止（见 'abort_retry' 命令分支）→ 回合以失败终态收尾 →
+  // 桌面层按设定间隔 /retry → 第二轮成功。接管生效时引擎那两行（「请求失败，N 秒后
+  // 自动重试（第 a/b 次）」与「已取消引擎的自动重试」）都不该出现。
+  if (message.includes('接管重试')) {
+    takeoverTabs.add(tabId)
+    const failId = `m-takeover-fail-${Date.now()}`
+    frame(tabId, { type: 'agent_start' })
+    later(150, () => frame(tabId, { type: 'message_start', message: { id: failId, role: 'assistant' } }))
+    later(400, () =>
+      frame(tabId, {
+        type: 'message_end',
+        message: {
+          id: failId,
+          role: 'assistant',
+          stopReason: 'error',
+          errorStatus: 429,
+          errorMessage: '429 您的账户已达到速率限制，请您控制请求频率 (type=1302)',
+        },
+      }),
+    )
+    later(600, () => frame(tabId, { type: 'auto_retry_start', attempt: 1, maxAttempts: 10, delayMs: 5000 }))
+    return
+  }
   // 指令块剧本：点名「指令块」→ 流式输出 ::: 提示块 / 折叠块 / diff 围栏，验证块在
   // 未收尾时按原文显示、收尾行到了成块（见 services/omp/markdown.ts 的指令块规则）。
   if (message.includes('指令块')) {
@@ -823,6 +866,31 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string, noSes
           status: 'success',
           durationMs: 638,
           result: { content: [{ type: 'text', text: '✓ 右侧详情窗口 (7)\n✓ 子智能体运行详情面板 (12)\n\n20 passed' }] },
+        }),
+      )
+    })
+    // 自动转后台的 bash（t4）：返回即 success，但 details.async.state=running 且结算帧不来
+    // → 每问小结出现「1 个后台任务仍在运行」胶囊（验证「回答完了状态却仍运行中」的说明）
+    later(1600, () => {
+      frame(tabId, {
+        type: 'tool_execution_start',
+        id: 't4',
+        name: 'bash',
+        args: JSON.stringify({ command: 'pnpm exec vitest run --reporter=dot', i: '跑全量测试' }),
+      })
+      later(250, () =>
+        frame(tabId, {
+          type: 'tool_execution_end',
+          id: 't4',
+          toolName: 'bash',
+          status: 'success',
+          durationMs: 240,
+          result: {
+            content: [
+              { type: 'text', text: '[backgrounded as pnpm-exec-mock, deadline 1200s total; result arrives as follow-up; never poll]' },
+            ],
+            details: { async: { state: 'running', jobId: 'pnpm-exec-mock', type: 'bash' } },
+          },
         }),
       )
     })
@@ -1606,6 +1674,12 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
           const message = String(parsed.message ?? '')
           const name = /^\/(\S+)/.exec(message.trim())?.[1] ?? ''
           if (name) {
+            // 「接管重试」剧本的 /retry：桌面层接管后真的重发回合（第二轮成功）
+            if (name === 'retry' && retriedTabs.delete(tabId)) {
+              later(40, () => response(tabId, id, true, { agentInvoked: true }))
+              later(60, () => takeoverAnswer(tabId))
+              break
+            }
             // 本地斜杠命令：只回 command_output，不起 agent 回合（与 omp 一致）
             later(40, () => frame(tabId, { type: 'command_output', text: `（预览模式）/${name} 的本地输出示例\nSession: mock-session\nCWD: F:\\demo` }))
             later(60, () => response(tabId, id, true, { agentInvoked: false }))
@@ -1816,6 +1890,11 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         case 'abort_retry':
           // 与真实 omp 同形：取消会引来一条 success:false + "Retry cancelled"
           later(40, () => frame(tabId, { type: 'auto_retry_end', success: false, attempt: 1, finalError: 'Retry cancelled' }))
+          // 「接管重试」剧本：接管引发的中止，回合以失败终态交回桌面层（它会 /retry）
+          if (takeoverTabs.delete(tabId)) {
+            retriedTabs.add(tabId)
+            later(80, () => frame(tabId, { type: 'agent_end', isTerminal: true }))
+          }
           later(60, () => response(tabId, id, true))
           break
         case 'abort_and_restore_queue':

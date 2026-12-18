@@ -3066,3 +3066,90 @@ describe('工具文本上限（renderer V8 OOM 回归）', () => {
     expect(tool!.output).not.toContain('已截断')
   })
 })
+
+describe('后台任务标记（backgroundJob）', () => {
+  it('tool_execution_end 带 details.async.state=running 置位，终态 update 清除', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('agent_start'))
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 'bg1', toolName: 'bash', args: { command: 'pnpm test' } }))
+    applyFrame(
+      state,
+      frame('tool_execution_end', {
+        toolCallId: 'bg1',
+        toolName: 'bash',
+        success: true,
+        result: {
+          content: [{ type: 'text', text: '[backgrounded as pnpm-exec-1, deadline 1200s total; result arrives as follow-up; never poll]' }],
+          details: { async: { state: 'running', jobId: 'pnpm-exec-1', type: 'bash' } },
+        },
+      }),
+    )
+    const tool = state.messages.at(-1)!.tools.find((item) => item.id === 'bg1')!
+    expect(tool.backgroundJob).toEqual({ jobId: 'pnpm-exec-1' })
+
+    // 后台任务结束走同一 toolCallId 的 update 帧：partialResult.details.async 终态 → 清除
+    applyFrame(
+      state,
+      frame('tool_execution_update', {
+        toolCallId: 'bg1',
+        toolName: 'bash',
+        partialResult: {
+          content: [{ type: 'text', text: 'passed' }],
+          details: { async: { state: 'completed', jobId: 'pnpm-exec-1', type: 'bash' } },
+        },
+      }),
+    )
+    expect(tool.backgroundJob).toBeUndefined()
+  })
+
+  it('toolResult 消息帧带 details.async.state=running 也置位', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('message_start', { message: { id: 'a1', role: 'assistant' } }))
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 'call_bg', toolName: 'eval', args: {}, messageId: 'a1' }))
+    applyFrame(
+      state,
+      frame('message_end', {
+        message: {
+          role: 'toolResult',
+          toolCallId: 'call_bg',
+          content: [{ type: 'text', text: 'running' }],
+          details: { async: { state: 'running', jobId: 'eval-js-2', type: 'eval' } },
+        },
+      }),
+    )
+    expect(state.messages[0].tools[0].backgroundJob).toEqual({ jobId: 'eval-js-2' })
+  })
+
+  it('历史重开按 details.async.state=running 恢复；快照说无在途任务则清掉陈旧标记', () => {
+    const page = [
+      { role: 'assistant', timestamp: 100, content: [{ type: 'toolCall', id: 'hbg', name: 'bash', arguments: { command: 'pnpm test' } }] },
+      {
+        role: 'toolResult',
+        toolCallId: 'hbg',
+        timestamp: 200,
+        isError: false,
+        content: [{ type: 'text', text: 'backgrounded' }],
+        details: { async: { state: 'running', jobId: 'pnpm-exec-7' } },
+      },
+    ]
+    // 快照未到：先恢复（restored 标记），随后 get_state 说没有在途工作就清掉
+    const state = createTranscriptState()
+    mergeHistoryPage(state, page)
+    const tool = state.messages[0].tools[0]
+    expect(tool.backgroundJob).toEqual({ jobId: 'pnpm-exec-7', restored: true })
+    applySnapshot(state, { sessionId: 's1', hasPendingAsyncWork: false })
+    expect(tool.backgroundJob).toBeUndefined()
+
+    // 快照先到且已说无在途任务：历史恢复不置位
+    const fresh = createTranscriptState()
+    applySnapshot(fresh, { sessionId: 's1', hasPendingAsyncWork: false })
+    mergeHistoryPage(fresh, page)
+    expect(fresh.messages[0].tools[0].backgroundJob).toBeUndefined()
+
+    // 快照说仍有在途工作：保留
+    const busy = createTranscriptState()
+    applySnapshot(busy, { sessionId: 's1', hasPendingAsyncWork: true })
+    mergeHistoryPage(busy, page)
+    expect(busy.messages[0].tools[0].backgroundJob).toEqual({ jobId: 'pnpm-exec-7', restored: true })
+  })
+})

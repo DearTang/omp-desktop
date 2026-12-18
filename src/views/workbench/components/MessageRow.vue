@@ -505,6 +505,14 @@ async function clearNotes(): Promise<void> {
         <MyIcon name="Clock" class="turn-chip-icon" />
         {{ t('omp.turnElapsed', { time: formatDurationLong(summaryElapsedMs, t) }) }}
       </span>
+      <span
+        v-if="props.summary.backgroundJobs > 0"
+        class="turn-chip turn-chip-background"
+        :title="t('omp.turnBackgroundJobsTitle')"
+      >
+        <MyIcon name="Monitor" class="turn-chip-icon" />
+        {{ t('omp.turnBackgroundJobs', { n: props.summary.backgroundJobs }) }}
+      </span>
     </div>
   </div>
 </template>
@@ -840,6 +848,12 @@ async function clearNotes(): Promise<void> {
     border-color: var(--warning);
     color: var(--warning);
   }
+}
+
+/* 后台任务胶囊：恒定 warning 色，即使小结本身是绿色「已完成」也要醒目 */
+.turn-chip-background {
+  border-color: var(--warning);
+  color: var(--warning);
 }
 
 .turn-chip-icon {

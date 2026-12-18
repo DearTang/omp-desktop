@@ -384,3 +384,34 @@ describe('失败「已查看」水位线', () => {
     expect(stops.t1).toBeGreaterThanOrEqual(2000)
   })
 })
+
+describe('引擎内部重试的暂停帧（isTerminal:false）', () => {
+  interface PauseSession {
+    onTurnStart?: () => void
+    onTurnEnd?: (failed: boolean, terminal?: boolean) => void
+    state: { status: { lastErrorStatus: number }; lastError: string }
+    stderrText: string
+  }
+
+  function makeSession(): PauseSession {
+    return { state: { status: { lastErrorStatus: 0 }, lastError: '' }, stderrText: '' }
+  }
+
+  it('暂停帧既不标红也不清记录：回合还在跑，终态才落账', () => {
+    const session = makeSession()
+    attachRunLog(session as unknown as OmpSession, 'pause-1')
+    session.onTurnStart?.()
+    expect(getRunRecord('pause-1')?.status).toBe('running')
+
+    // 引擎内部重试的失败暂停：此刻标红，引擎随后重试成功时记录是错的
+    session.onTurnEnd?.(true, false)
+    expect(getRunRecord('pause-1')?.status).toBe('running')
+
+    // 非失败暂停（自动压缩后续跑等）也不是「跑完了」
+    session.onTurnEnd?.(false, false)
+    expect(getRunRecord('pause-1')?.status).toBe('running')
+
+    session.onTurnEnd?.(false, true)
+    expect(getRunRecord('pause-1')).toBeUndefined()
+  })
+})

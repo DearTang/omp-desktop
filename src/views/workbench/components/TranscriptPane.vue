@@ -21,6 +21,7 @@ import { openHtmlExport, openInApp } from '@/api/omp/commands'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 import { hasLiveWork } from '@/services/omp/session-registry'
+import { skipAutoRetryForCurrentFailure } from '@/services/omp/auto-retry'
 import { resolveSessionMcpAllowed } from '@/services/omp/session-mcp-overrides'
 import { computeContextFill, CONTEXT_ALERT_PERCENT } from '@/services/omp/context-fill'
 import { formatRelativeTime, formatTokenCount } from '@/utils/format'
@@ -1706,8 +1707,11 @@ async function cancelEngineRetry(): Promise<void> {
   if (!session || !retryActive.value || cancellingRetry.value) return
   cancellingRetry.value = true
   try {
-    if (status.value.retrying) await session.abortRetry()
-    else await session.abort()
+    if (status.value.retrying) {
+      // 用户要的是「别再试了」：先记下这次失败已处理，随后的失败终态才不会被桌面层接手再排一次
+      skipAutoRetryForCurrentFailure(session)
+      await session.abortRetry()
+    } else await session.abort()
   } catch (error) {
     toast(`${t('common.actionFailed', { reason: error instanceof Error ? error.message : String(error) })}`, {
       type: 'error',

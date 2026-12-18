@@ -583,6 +583,13 @@ export class OmpSession {
   onModelSwitched?: () => void
 
   /**
+   * 引擎让路判定（失败的 message_end 之后询问）：返回 true 表示这个错误码归桌面层
+   * 独占重试 —— 引擎随后的 auto_retry_start 会被 abort_retry 中止，回合以失败终态
+   * 交回桌面层。只有挂了自动重试的会话才回答 true（镜像会话的重试归发起端）。
+   */
+  shouldTakeOverEngineRetry?: () => boolean
+
+  /**
    * 语音听写帧回调（`dictation_state` / `dictation_transcript` / `dictation_end`）：
    * omp 侧这三类帧绕过事件过滤直达宿主，不进转录，只喂给输入栏的听写状态。
    */
@@ -1147,6 +1154,18 @@ export class OmpSession {
       return
     }
     this.notifyRecovery(String(frame.type))
+    // 桌面层独占清单内错误码的重试：失败的 message_end 先问一次「这个码归不归桌面层管」，
+    // 答案挂在状态上 —— 紧随其到的 auto_retry_start 在 transcript 里只认状态。
+    if (frame.type === 'message_end') {
+      this.state.status.retryTakeover =
+        this.state.status.lastRunFailed && this.shouldTakeOverEngineRetry?.() === true
+    }
+    // 引擎正要退避后重发：立即中止它的重试，回合以失败终态交回桌面层
+    if (frame.type === 'auto_retry_start' && this.state.status.retryTakeover) {
+      this.abortRetry().catch((error: unknown) =>
+        logWarn('session', '接管引擎重试失败', { detail: error instanceof Error ? error.message : String(error) }),
+      )
+    }
     // 以下补拉/自动应答全是为「本端是会话所有者」准备的：镜像会话（手机/浏览器
     // 端经命令代理起的会话）跳过这些会下发 RPC 的动作，由发起端做，两端各挂一份
     // 就是双发——回合结束各补拉一次 get_state、越界各压一次 compact、ask 各答一次。

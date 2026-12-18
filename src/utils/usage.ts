@@ -31,6 +31,8 @@ export interface UsagePivotRow {
   label: string
   /** 次级说明（项目行放完整路径） */
   hint: string
+  /** 该行的供应商 id；只有 `modelProvider` 维度有值，其余维度为空串 */
+  provider: string
   tokens: UsageTokens
   /** 占区间总量的百分比（0-100） */
   percent: number
@@ -38,7 +40,8 @@ export interface UsagePivotRow {
   color: string
 }
 
-export type UsageDimension = 'model' | 'provider' | 'project'
+/** `modelProvider` = 渠道 × 模型：同一个模型 id 走两个渠道时分开成行 */
+export type UsageDimension = 'model' | 'modelProvider' | 'provider' | 'project'
 
 /** 快捷区间：近 1 / 7 / 30 / 90 天、本月、全部 */
 export type UsageQuickRange = '1' | '7' | '30' | '90' | 'month' | 'all'
@@ -159,6 +162,8 @@ export function cacheHitRate(tokens: UsageTokens): number {
 /**
  * 透视到指定维度，按总量降序。
  * 未知取值统一落到 `unknownLabel`；项目行附完整路径作为 hint。
+ * `modelProvider` 的每行带 `provider`：同一个模型 id 走两个渠道时各成一行，
+ * 只按模型并成一行就没法说清用量记在哪个渠道名下。
  *
  * `labelOverrides`：供应商 id → 展示名（models.yml 里的 alias）。
  * 供应商维度统一走 `utils/provider-name.ts` 的口径：alias 优先，其次品牌名，
@@ -170,31 +175,39 @@ export function pivot(
   unknownLabel = '',
   labelOverrides?: Record<string, string>,
 ): UsagePivotRow[] {
-  const groups = new Map<string, UsageTokens>()
-  for (const bucket of buckets) {
-    const raw = dimension === 'model' ? bucket.model : dimension === 'provider' ? bucket.provider : bucket.project
-    const key = isUnknown(raw) ? '' : raw
-    let tokens = groups.get(key)
-    if (!tokens) {
-      tokens = emptyUsageTokens()
-      groups.set(key, tokens)
-    }
-    addBucket(tokens, bucket)
+  const splitProvider = dimension === 'modelProvider'
+  const groups = new Map<string, { key: string; provider: string; tokens: UsageTokens }>()
+  const rawKeyOf = (bucket: UsageBucket): string => {
+    if (dimension === 'provider') return bucket.provider
+    if (dimension === 'project') return bucket.project
+    return bucket.model
   }
-  const total = [...groups.values()].reduce((sum, tokens) => sum + tokens.total, 0)
-  return [...groups.entries()]
-    .map(([key, tokens]) => ({
-      key,
-      label: key === ''
-        ? unknownLabel
-        : dimension === 'provider'
-          ? providerDisplayName(key, labelOverrides)
-          : dimension === 'project'
-            ? (projectLabel(key) || key)
-            : key,
-      hint: dimension === 'project' ? key : '',
-      tokens,
-      percent: total > 0 ? (tokens.total / total) * 100 : 0,
+  const labelOf = (key: string): string => {
+    if (key === '') return unknownLabel
+    if (dimension === 'provider') return providerDisplayName(key, labelOverrides)
+    if (dimension === 'project') return projectLabel(key) || key
+    return key
+  }
+  for (const bucket of buckets) {
+    const raw = rawKeyOf(bucket)
+    const key = isUnknown(raw) ? '' : raw
+    const groupKey = splitProvider ? `${bucket.provider}\u0000${key}` : key
+    let group = groups.get(groupKey)
+    if (!group) {
+      group = { key, provider: splitProvider ? bucket.provider : '', tokens: emptyUsageTokens() }
+      groups.set(groupKey, group)
+    }
+    addBucket(group.tokens, bucket)
+  }
+  const total = [...groups.values()].reduce((sum, group) => sum + group.tokens.total, 0)
+  return [...groups.values()]
+    .map((group) => ({
+      key: group.key,
+      label: labelOf(group.key),
+      hint: dimension === 'project' ? group.key : '',
+      provider: group.provider,
+      tokens: group.tokens,
+      percent: total > 0 ? (group.tokens.total / total) * 100 : 0,
       color: '',
     }))
     .sort((a, b) => b.tokens.total - a.tokens.total)
@@ -227,6 +240,7 @@ export function foldPivotRows(rows: UsagePivotRow[], limit: number, otherLabel: 
       key: OTHER_KEY,
       label: otherLabel,
       hint: '',
+      provider: '',
       tokens,
       percent,
       color: usageColor(head.length),

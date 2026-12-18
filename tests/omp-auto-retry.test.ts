@@ -31,7 +31,7 @@ const { probeMock } = vi.hoisted(() => ({
 vi.mock('@/api/omp/commands', () => ({ probeModelHealth: probeMock }))
 
 import { toast } from '@/components/MyUI'
-import { createTranscriptState, extractErrorStatus } from '@/services/omp/transcript'
+import { applyFrame, createTranscriptState, extractErrorStatus } from '@/services/omp/transcript'
 import { isNetworkFailure } from '@/services/omp/error-explain'
 import {
   attachAutoRetry,
@@ -45,6 +45,7 @@ import {
   normalizeErrorCodes,
   resetAutoRetryForTest,
   shouldRetryCode,
+  skipAutoRetryForCurrentFailure,
   syncModelView,
   validateBlockRule,
 } from '@/services/omp/auto-retry'
@@ -63,12 +64,12 @@ interface FakeSession extends OmpSession {
   abortRetry: Mock<() => Promise<void>>
 }
 
-function fakeSession(tabId = 'tab-1'): FakeSession {
+function fakeSession(tabId = 'tab-1', mirrored = false): FakeSession {
   const state = createTranscriptState()
   return {
     tabId,
     isDisposed: false,
-    mirrored: false,
+    mirrored,
     state,
     retryTurn: vi.fn<(...args: unknown[]) => Promise<boolean>>(async () => true),
     prompt: vi.fn<(...args: unknown[]) => Promise<void>>(async () => undefined),
@@ -512,6 +513,108 @@ describe('自动重试调度', () => {
     handleTurnEnd(session, true)
     await vi.advanceTimersByTimeAsync(1000)
     expect(session.retryTurn).toHaveBeenCalledTimes(1)
+  })
+
+  it('引擎内部重试的暂停帧（非终态）不排程不计数，终态收尾才接管', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 3
+    settings.retryIntervalSeconds = 1
+    const session = fakeSession()
+
+    // 引擎 saga 的每一轮退避都以 isTerminal:false 收尾：本层按兵不动
+    for (const at of [1000, 2000, 3000]) {
+      failTurn(session, 429, at)
+      handleTurnEnd(session, true, false)
+    }
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(session.retryTurn).not.toHaveBeenCalled()
+
+    // 引擎放弃后的终态收尾：此刻才排第 1 次（暂停帧没占「已处理」凭据）
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(session.retryTurn).toHaveBeenCalledTimes(1)
+    const lines = session.state.messages.filter((message) => message.text.includes('自动重试（第'))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]?.text).toContain('第 1/3 次')
+  })
+
+  it('非失败暂停不是回合结束：不清预算，次数接着算', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    settings.retryMaxAttempts = 3
+    settings.retryIntervalSeconds = 1
+    const session = fakeSession()
+
+    failTurn(session, 429, 1000)
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(session.retryTurn).toHaveBeenCalledTimes(1)
+
+    // 回合让出（自动压缩后续跑等）：不是回合结束，预算不能清
+    handleTurnEnd(session, false, false)
+    failTurn(session, 429, 3000)
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(session.retryTurn).toHaveBeenCalledTimes(2)
+    const lines = session.state.messages.filter((message) => message.text.includes('自动重试（第'))
+    expect(lines[lines.length - 1]?.text).toContain('第 2/3 次')
+  })
+
+  it('接管判定：只对清单内错误码、非镜像会话成立', () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    const session = fakeSession()
+    attachAutoRetry(session)
+
+    failTurn(session, 429)
+    expect(session.shouldTakeOverEngineRetry?.()).toBe(true)
+    failTurn(session, 500)
+    expect(session.shouldTakeOverEngineRetry?.()).toBe(false)
+    settings.autoRetryEnabled = false
+    failTurn(session, 429)
+    expect(session.shouldTakeOverEngineRetry?.()).toBe(false)
+
+    // 镜像会话的重试归发起端：桌面端只中止不重试等于把失败吞掉
+    settings.autoRetryEnabled = true
+    const mirrored = fakeSession('tab-m', true)
+    attachAutoRetry(mirrored)
+    failTurn(mirrored, 429)
+    expect(mirrored.shouldTakeOverEngineRetry?.()).toBe(false)
+  })
+
+  it('接管时引擎的退避文案与状态位不出现（auto_retry_start/end 静默）', () => {
+    const state = createTranscriptState()
+    state.status.retryTakeover = true
+    applyFrame(state, { type: 'auto_retry_start', attempt: 1, maxAttempts: 10, delayMs: 500 })
+    expect(state.status.retrying).toBe(false)
+    expect(state.messages.filter((message) => message.text.includes('秒后自动重试'))).toHaveLength(0)
+    applyFrame(state, { type: 'auto_retry_end', success: false, attempt: 1, finalError: 'Retry cancelled' })
+    expect(state.messages.filter((message) => message.text.includes('取消'))).toHaveLength(0)
+    expect(state.status.retryTakeover).toBe(false)
+
+    // 没接管时照常出文案（清单外的错误码仍由引擎重试）
+    applyFrame(state, { type: 'auto_retry_start', attempt: 1, maxAttempts: 10, delayMs: 500 })
+    expect(state.status.retrying).toBe(true)
+  })
+
+  it('用户取消引擎重试后不再接手：终态失败不再排程', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    settings.retryIntervalSeconds = 1
+    const session = fakeSession()
+    attachAutoRetry(session)
+    failTurn(session, 429, 1000)
+
+    // TranscriptPane 的「取消重试」：先记已处理再 abort，随后的失败终态不得再排一次
+    skipAutoRetryForCurrentFailure(session)
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(session.retryTurn).not.toHaveBeenCalled()
   })
 
   it('等待期间会话已退出/已被关闭则放弃重试', async () => {

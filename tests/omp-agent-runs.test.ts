@@ -130,6 +130,39 @@ function mountRow(agents: Array<{ id: string; label: string }> | null) {
   })
 }
 
+describe('消息流：每问小结的后台任务胶囊', () => {
+  it('有后台任务仍在运行时展示数量胶囊，没有时不渲染', () => {
+    const now = Date.now()
+    const messages = [
+      { id: 'q1', role: 'user' as const, text: '跑测试', thinking: '', tools: [], streaming: false, timestamp: now - 30_000, usage: 0 },
+      {
+        id: 'a1',
+        role: 'assistant' as const,
+        text: '好',
+        thinking: '',
+        streaming: false,
+        timestamp: now,
+        usage: 0,
+        tools: [
+          { id: 't1', name: 'bash', argsText: '', output: '', status: 'success' as const, backgroundJob: { jobId: 'pnpm-exec-1' } },
+          { id: 't2', name: 'eval', argsText: '', output: '', status: 'success' as const, backgroundJob: { jobId: 'eval-js-2' } },
+        ],
+      },
+    ]
+    const [summary] = computeTurnSummaries(messages as never, now, { live: true })
+    const wrapper = mount(MessageRow, {
+      props: { message: messages[1] as never, summary: summary ?? null, busy: false, pendingPlanId: null },
+      global: { plugins: [i18n, ElementPlus, createPinia()] },
+    })
+    const chip = wrapper.find('.turn-chip-background')
+    expect(chip.exists()).toBe(true)
+    expect(chip.text()).toMatch(/2/)
+
+    const plain = mountRow([{ id: 'a1', label: 'scout' }])
+    expect(plain.find('.turn-chip-background').exists()).toBe(false)
+  })
+})
+
 describe('消息流：运行中的智能体角标', () => {
   it('消息行不再渲染子智能体角标（计数已搬进输入栏）', () => {
     const wrapper = mountRow([

@@ -520,6 +520,12 @@ export function attachRunLog(session: OmpSession, taskId: string): void {
   }
 
   session.onTurnEnd = (failed: boolean, terminal?: boolean) => {
+    // 引擎内部重试的暂停帧不是回合结束：此刻标红，引擎随后重试成功时记录是错的；
+    // 反过来当「跑完了」清记录也不对 —— 回合还在跑。等终态再写。
+    if (terminal === false) {
+      prevTurnEnd?.(failed, terminal)
+      return
+    }
     if (failed) {
       const status = session.state.status
       // 记录时刻取**真实失败时刻**（lastFailureAt）而不是此刻：回合收尾可能比

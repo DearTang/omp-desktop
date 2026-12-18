@@ -113,6 +113,26 @@ describe('问题级统计：切分与小结', () => {
     expect(turns[0].durationMs).toBe(30_000)
   })
 
+  it('后台任务仍在跑：总数只汇总在最后一轮小结上，历史轮为 0', () => {
+    const withBg = {
+      ...assistant('a1', 10_000),
+      tools: [
+        { id: 't1', name: 'bash', argsText: '', output: '', status: 'success' as const, backgroundJob: { jobId: 'pnpm-exec-1' } },
+        { id: 't2', name: 'read', argsText: '', output: '', status: 'success' as const },
+      ],
+    }
+    const turns = computeTurnSummaries(
+      [user('q1', 0), withBg, user('q2', 20_000), assistant('a2', 30_000)],
+      60_000,
+    )
+    expect(turns[0].backgroundJobs).toBe(0)
+    expect(turns[1].backgroundJobs).toBe(1)
+
+    // 无后台任务 = 0（小结行不渲染该胶囊）
+    const plain = computeTurnSummaries([user('q3', 0), assistant('a3', 5_000)], 60_000)
+    expect(plain[0].backgroundJobs).toBe(0)
+  })
+
   it('实时与历史恢复算出同一耗时（completedAt 是两边共享的持久化证据）', () => {
     const live = computeTurnSummaries(
       [

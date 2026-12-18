@@ -66,11 +66,8 @@ const todayBuckets = computed(() =>
   stats.value ? filterByRange(stats.value.buckets, day.value, day.value) : [],
 )
 const kinds = computed(() => sumBuckets(todayBuckets.value))
-const modelRows = computed(() => pivot(todayBuckets.value, 'model', t('omp.usageUnknownModel')))
-/** 模型 id → 供应商 id：桶里的 provider 才是 omp 记的供应商，model id 里的前缀不一定有 */
-const providerOf = computed(
-  () => new Map(todayBuckets.value.map((bucket) => [bucket.model, bucket.provider])),
-)
+/** 模型档按「渠道 × 模型」分行：桶里的 provider 才是 omp 记的供应商，model id 里的前缀不一定有 */
+const modelRows = computed(() => pivot(todayBuckets.value, 'modelProvider', t('omp.usageUnknownModel')))
 const isEmpty = computed(() => kinds.value.total === 0)
 
 const kindItems = computed(() => {
@@ -86,12 +83,14 @@ const kindItems = computed(() => {
 
 const modelItems = computed(() =>
   modelRows.value.map((row) => ({
-    key: row.key,
+    // 同一个模型走多个渠道时会拆成多行：列表 key 要唯一，悬停提示要带渠道才分得清哪段是哪个渠道
+    key: `${row.provider}/${row.key}`,
+    multiProvider: modelRows.value.some((other) => other !== row && other.key === row.key),
     name: modelShortName(row.label),
     fullId: row.label,
     value: row.tokens.total,
     percent: row.percent,
-    provider: providerDisplayName(providerOf.value.get(row.key) ?? '', settings.providerAliasMap),
+    provider: providerDisplayName(row.provider, settings.providerAliasMap),
   })),
 )
 
@@ -103,7 +102,11 @@ function colorOf(index: number): string {
 const chartItems = computed(() =>
   dim.value === 'kinds'
     ? kindItems.value.map((item) => ({ label: item.label, value: item.value, percent: item.percent }))
-    : modelItems.value.map((item) => ({ label: item.name, value: item.value, percent: item.percent })),
+    : modelItems.value.map((item) => ({
+        label: item.multiProvider ? `${item.name} ${item.provider}` : item.name,
+        value: item.value,
+        percent: item.percent,
+      })),
 )
 
 const chartValues = computed(() => chartItems.value.map((item) => item.value))
