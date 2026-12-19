@@ -28,8 +28,6 @@
 | [13-ui-iteration-workflow.md](./13-ui-iteration-workflow.md) | 界面改动验收：三档看效果（浏览器预览 / tauri dev / 测试包）与选档规则（ompDesktop） |
 | [14-myui-next-actions.md](./14-myui-next-actions.md) | MyUI 独立审计结论与下一步操作：问题分级、升级策略、浏览器验收与回滚清单 |
 | [15-manual-qa.md](./15-manual-qa.md) | 真机测试清单：登记、版本门禁、证据、归档与核心回归复测（ompDesktop） |
-| [16-settings-redesign.md](./16-settings-redesign.md) | 设置中心重设计规范：6 域 / 35 子页、字段级搜索、浮层三类规范、双源收敛（ompDesktop） |
-| [18-home-behavior-baseline.md](./18-home-behavior-baseline.md) | 主页行为基线清单：GPUI 迁移时「功能与结构位置一致」的逐条验收依据（ompDesktop） |
 | [dynamic-workflows.md](./dynamic-workflows.md) | 动态工作流：DAG 编译成脚本、运行记录与产物、内置技能与排障（ompDesktop） |
 | [flow-library.md](./flow-library.md) | 流程库：可复用任务的编目、运行链路、沉淀与回滚（ompDesktop） |
 | [market.md](./market.md) | 技能与 MCP 市场：数据源评估与合规边界、安装审计链路、来源管理（ompDesktop） |
