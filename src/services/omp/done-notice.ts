@@ -32,12 +32,17 @@ export function attachDoneNotice(session: OmpSession): void {
     if (terminal === false) return
     // 最小化到托盘时 hasFocus 同为 false，与「被其它窗口盖住」同一分支处理
     if (document.hasFocus()) return
-    void notice()
+    void alertUnseenWindow()
   }
 }
 
-/** 出声与闪烁分离：其中一个不可用（旧版 omp / 权限缺失）时另一个照常生效 */
-async function notice(): Promise<void> {
+/**
+ * 窗口不在前台时的「错过提醒」：出声 + 任务栏闪烁。
+ *
+ * 完成提醒（受设置开关）与阻塞类提醒（授权/选择/计划，不受开关）共用。
+ * 出声与闪烁分离：其中一个不可用（旧版 omp / 权限缺失）时另一个照常生效。
+ */
+export async function alertUnseenWindow(): Promise<void> {
   try {
     await playDoneSound()
   } catch {

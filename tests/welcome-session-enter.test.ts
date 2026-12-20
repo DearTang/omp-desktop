@@ -1,9 +1,23 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, reactive, ref } from 'vue'
 import { mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { i18n } from '@/languages'
+import { toast } from '@/components/MyUI'
 import { useWorkbenchWelcome } from '@/views/workbench/components/use-workbench-welcome'
+
+const worktreeMocks = vi.hoisted(() => ({
+  gitWorktreeCreate: vi.fn(),
+  listContextFiles: vi.fn(async () => [{ kind: 'agents', scope: 'project', exists: true }]),
+  remoteSetEnabled: vi.fn(),
+}))
+
+vi.mock('@/api/omp/commands', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/api/omp/commands')>(),
+  gitWorktreeCreate: worktreeMocks.gitWorktreeCreate,
+  listContextFiles: worktreeMocks.listContextFiles,
+  remoteSetEnabled: worktreeMocks.remoteSetEnabled,
+}))
 
 vi.mock('@/components/MyUI', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/components/MyUI')>(),
@@ -12,7 +26,7 @@ vi.mock('@/components/MyUI', async (importOriginal) => ({
 
 interface RouteLocation { path?: string; query?: Record<string, string> }
 
-function setup(options: { createError?: Error; promptThrowsSync?: Error } = {}) {
+function setup(options: { createError?: Error; promptThrowsSync?: Error; worktree?: boolean } = {}) {
   const route = reactive({
     path: '/workbench',
     query: { task: 'new' } as Record<string, string>,
@@ -38,6 +52,10 @@ function setup(options: { createError?: Error; promptThrowsSync?: Error } = {}) 
     prompt: promptSpy,
     goal: vi.fn(async () => null),
   } as never
+  const createSession = vi.fn(async () => {
+    if (options.createError) throw options.createError
+    return { session, ready: ready.promise }
+  })
   const welcomeDraft = ref('首条消息')
   const extras = {
     optimizing: ref(false), originalPrompt: ref(''), attachments: ref([]), images: ref([]),
@@ -59,27 +77,43 @@ function setup(options: { createError?: Error; promptThrowsSync?: Error } = {}) 
         welcomeDraft, creating: ref(false), pendingSequence: ref([]),
         handleSlashKeydown: () => false, handleWelcomeFileKeydown: () => false,
         currentProjectHome: ref('F:/demo'), selectedRemoteHostId: ref(''), remoteWorkspace: ref(''),
-        hermesMode: ref(false), newSessionBranch: ref(null), newSessionWorktree: ref(false), newSessionLean: ref(false),
+        hermesMode: ref(false), newSessionBranch: ref(null), newSessionWorktree: ref(options.worktree ?? false), newSessionLean: ref(false),
         composerRef: ref(null), ensureWorkspace: async () => 'F:/demo',
-        createSession: async () => {
-          if (options.createError) throw options.createError
-          return { session, ready: ready.promise }
-        },
+        createSession,
         defaultSessionTitle: () => '新会话', titleFromText: () => '标题',
         autoNameSession: () => undefined, refreshTasksSoon: () => undefined,
-        startFailedToast: () => undefined, restartTaskSession: async () => undefined,
+        startFailedToast: () => undefined, restartTaskSession: () => undefined,
         sessionCommandPending: ref(false), t: (key: string) => key,
       } as never).sendWelcomeMessage
       return () => h('div')
     },
   })
   const wrapper = mount(host, { global: { plugins: [createPinia(), i18n] } })
-  return { route, push, replace, ready, promptSpy, sessionStatus, send, wrapper }
+  return { route, push, replace, ready, promptSpy, sessionStatus, send, wrapper, createSession, welcomeDraft }
 }
 
+beforeEach(() => {
+  localStorage.clear()
+  worktreeMocks.gitWorktreeCreate.mockReset()
+  worktreeMocks.listContextFiles.mockClear()
+  vi.mocked(toast).mockClear()
+})
+
 describe('新会话提前切页', () => {
+  it('worktree 创建失败时中止，不在主目录启动会话', async () => {
+    worktreeMocks.gitWorktreeCreate.mockRejectedValueOnce(new Error('分支已存在'))
+    const state = setup({ worktree: true })
+    await state.send()
+
+    expect(worktreeMocks.gitWorktreeCreate).toHaveBeenCalledWith('F:/demo', undefined)
+    expect(state.createSession).not.toHaveBeenCalled()
+    expect(state.push).not.toHaveBeenCalled()
+    expect(state.welcomeDraft.value).toBe('首条消息')
+    expect(toast).toHaveBeenCalledWith('omp.worktreeCreateAborted', expect.objectContaining({ type: 'error' }))
+    state.wrapper.unmount()
+  })
+
   it('createSession 返回即用临时 taskId 切页，不等 ready；ready 后补成真实 id', async () => {
-    localStorage.clear()
     const state = setup()
     const sending = state.send()
     await vi.waitFor(() => expect(state.push).toHaveBeenCalled())
@@ -99,7 +133,6 @@ describe('新会话提前切页', () => {
   })
 
   it('createSession 失败时不提前切页', async () => {
-    localStorage.clear()
     const state = setup({ createError: new Error('起不来') })
     await state.send()
     expect(state.push).not.toHaveBeenCalled()
@@ -107,7 +140,6 @@ describe('新会话提前切页', () => {
   })
 
   it('切页后启动在 ready 前失败：退回欢迎态，不把用户留在空会话页', async () => {
-    localStorage.clear()
     const state = setup({ promptThrowsSync: new Error('prompt 失败') })
     await state.send()
     expect(state.push).toHaveBeenCalled()

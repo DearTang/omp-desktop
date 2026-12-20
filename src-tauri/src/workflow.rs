@@ -1664,6 +1664,7 @@ fn run_actor(
         AgentStartOptions {
             tab_id: actor_id.to_string(),
             cwd: snapshot.cwd.clone(),
+            project_path: None,
             model: policy.model.clone(),
             resume: None,
             thinking: policy.thinking.clone(),

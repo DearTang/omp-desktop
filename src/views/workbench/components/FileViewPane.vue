@@ -26,7 +26,6 @@ import { readRemoteFile, remoteGitDiff, remoteGitStatus, sameRemoteScope, writeR
 import { ensureFileHighlight, highlightDraft, highlightLanguageOf, highlightLines } from '@/services/omp/file-highlight'
 import { gitDiff, gitDiscard, gitStage, gitStatus, readImageFile } from '@/api/omp/commands'
 import type { GitChangeSection, GitCommandOutput, GitDiffResult, GitStatus } from '@/api/omp/types'
-import { escapeHtml } from '@/utils/html'
 import { inlineDiffOf } from '@/services/omp/diff-lines'
 import {
   GIT_PANEL_OPEN_EVENT,
@@ -606,14 +605,26 @@ interface RenderLine {
 
 const inline = computed(() => (diff.value?.patch ? inlineDiffOf(diff.value.patch) : null))
 
+/** 删除行按锚点分块高亮：同一删除块内跨行 token 连续，与新增行同一套 token 色 */
+const removalHtml = computed(() => {
+  void hljsReady.value
+  const map = new Map<number, string[]>()
+  for (const [anchor, rows] of inline.value?.removals ?? []) {
+    map.set(anchor, highlightLines(rows.map((line) => line.text.slice(1)), language.value))
+  }
+  return map
+})
+
 const renderLines = computed<RenderLine[]>(() => {
   const source = lines.value
   const marks = inline.value
   const out: RenderLine[] = []
   const pushRemovals = (anchor: number): void => {
-    for (const line of marks?.removals.get(anchor) ?? []) {
-      out.push({ kind: 'del', sourceIndex: null, no: line.oldNo, html: escapeHtml(line.text.slice(1)) })
-    }
+    const rows = marks?.removals.get(anchor) ?? []
+    const html = removalHtml.value.get(anchor) ?? []
+    rows.forEach((line, index) => {
+      out.push({ kind: 'del', sourceIndex: null, no: line.oldNo, html: html[index] ?? '' })
+    })
   }
   pushRemovals(0)
   source.forEach((_, index) => {
@@ -1086,7 +1097,7 @@ function rowAttrs(index: number) {
           <MyIcon name="Share" />{{ t('omp.fileViewOpenGit') }}
         </MyButton>
       </div>
-      <GitDiffView v-else :loading="diffLoading && !diff" :diff="diff" :error="diffError" />
+      <GitDiffView v-else :loading="diffLoading && !diff" :diff="diff" :error="diffError" :path="path" />
       <p v-if="diff?.availability === 'empty' && diff?.summary" class="file-view-note">{{ diff.summary }}</p>
     </div>
 

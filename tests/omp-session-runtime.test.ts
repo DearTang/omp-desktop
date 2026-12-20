@@ -50,6 +50,18 @@ function emitFrame(tabId: string, frame: Record<string, unknown>): void {
 }
 
 describe('OmpSession runtime 生命周期', () => {
+  it('源项目配置路径与真实 cwd 分开传递', async () => {
+    const session = new OmpSession('project-config')
+    await session.start({ cwd: 'C:/Users/x/.omp/wt/repo-1', projectPath: 'F:/repo' })
+
+    expect(commands.startAgent).toHaveBeenCalledWith(expect.objectContaining({
+      tabId: 'project-config',
+      cwd: 'C:/Users/x/.omp/wt/repo-1',
+      projectPath: 'F:/repo',
+    }))
+    session.dispose()
+  })
+
   it('maxCost 原样传给 Rust 并保存在本会话对象上', async () => {
     const session = new OmpSession('max-cost')
     await session.start({ cwd: 'C:/work', maxCost: 0.5 })

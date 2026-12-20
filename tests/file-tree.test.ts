@@ -72,14 +72,29 @@ describe('预览语言映射', () => {
     expect(highlightLanguageOf('deploy.sh')).toBe('bash')
     expect(highlightLanguageOf('x.yml')).toBe('yaml')
     expect(highlightLanguageOf('README.md')).toBe('markdown')
+    expect(highlightLanguageOf('main.rs')).toBe('rust')
+    expect(highlightLanguageOf('Cargo.toml')).toBe('ini')
+    expect(highlightLanguageOf('main.go')).toBe('go')
+    expect(highlightLanguageOf('Main.java')).toBe('java')
+    expect(highlightLanguageOf('a.c')).toBe('c')
+    expect(highlightLanguageOf('a.cpp')).toBe('cpp')
+    expect(highlightLanguageOf('a.cs')).toBe('csharp')
+    expect(highlightLanguageOf('a.css')).toBe('css')
+    expect(highlightLanguageOf('a.scss')).toBe('scss')
+    expect(highlightLanguageOf('a.less')).toBe('less')
+    expect(highlightLanguageOf('query.sql')).toBe('sql')
+    expect(highlightLanguageOf('run.ps1')).toBe('powershell')
+    expect(highlightLanguageOf('deploy/Dockerfile')).toBe('dockerfile')
+    expect(highlightLanguageOf('Makefile')).toBe('makefile')
+    expect(highlightLanguageOf('fix.patch')).toBe('diff')
+    // Windows 路径同样取文件名
+    expect(highlightLanguageOf('F:\\repo\\Dockerfile')).toBe('dockerfile')
   })
 
   it('未注册语言与无扩展名返回空串（纯文本渲染，不着色）', () => {
-    // rs / go 等语言包没装：返回空串让调用方走 escapeHtml，
-    // 而不是传一个 hljs 不认识的 language 让 highlight 抛错
-    expect(highlightLanguageOf('main.rs')).toBe('')
     expect(highlightLanguageOf('LICENSE')).toBe('')
     expect(highlightLanguageOf('a.png')).toBe('')
+    expect(highlightLanguageOf('a.unknown')).toBe('')
   })
 })
 

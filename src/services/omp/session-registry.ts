@@ -687,6 +687,20 @@ export function unbindTaskSession(taskId: string): void {
 }
 
 /**
+ * tabId → taskId 反查（提醒跳转用：会话对象只有 tabId，路由要 taskId）。
+ *
+ * 一个 tabId 可能被多个 taskId 指向（会话 id 迁移前后的窗口）：取绑定表里
+ * 最后写入的那个，与 removeSession 的清理口径一致。
+ */
+export function taskIdOfTab(tabId: string): string | undefined {
+  let found: string | undefined
+  for (const [taskId, bound] of Object.entries(taskSessions.value)) {
+    if (bound === tabId) found = taskId
+  }
+  return found
+}
+
+/**
  * 只解除 taskId → tabId 的绑定（不动注册表、不碰进程）：
  * 新建会话把内部 new-<ts> 临时 id 迁到会话文件 id 后，清掉旧键用这个——
  * 误用 unbindTaskSession 会把会话从注册表摘掉，视图立刻失去 activeSession。
@@ -722,7 +736,7 @@ export function isTaskAlive(taskId: string): boolean {
  * - 且该计划**还没被查看过**（见 viewedPlans）：侧栏的用途是「提醒你去看一眼」，
  *   看过了就不该继续催。
  */
-function isPlanAwaitingConfirm(session: OmpSession, taskId: string): boolean {
+export function isPlanAwaitingConfirm(session: OmpSession, taskId: string): boolean {
   const status = session.state.status
   if (session.isDisposed || status.exited || status.exitCode !== null) return false
   if (status.streaming || status.awaitingResponse || status.retrying || status.retryStartedAt > 0) return false

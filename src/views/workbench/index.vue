@@ -28,6 +28,7 @@ import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
 import { useOmpPromptsStore } from '@/stores/modules/omp-prompts'
 import { CHAT_MODE_DOT_COLORS } from '@/config/ompPrompts'
 import { ruleCountFor } from './components/guard-injection'
+import { projectConfigPathOf } from '@/services/omp/worktree-owners'
 import { useOmpHealth } from '@/composables/useOmpHealth'
 
 import AppImageViewer from '@/components/AppImageViewer.vue'
@@ -1007,7 +1008,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
         v-if="!currentProjectRemote"
         v-model="sessionUi.memoriesOpen"
         :session-id="activeTask.taskId"
-        :project-path="activeTask.workspace"
+        :project-path="projectConfigPathOf(activeTask.workspace)"
         @restart="restartSessionForMemories"
       />
     </template>
@@ -1499,7 +1500,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
     </div>
 
     <!-- 会话统计：当前项目的上下文 token 汇总（顶部项目名旁按钮） -->
-    <SessionStatsDialog v-if="!currentProjectRemote" v-model="statsOpen" :project-path="currentProjectPath" :project-name="currentProjectName" />
+    <SessionStatsDialog v-if="!currentProjectRemote" v-model="statsOpen" :project-path="projectConfigPathOf(currentProjectPath)" :project-name="currentProjectName" />
 
     <!-- 启动恢复清单：仅有异常会话时出现，勾选后逐个打开并各发一条「继续」接着跑 -->
     <AbnormalSessionsDialog v-model="abnormalOpen" :items="abnormalItems" @continue="continueAbnormalSessions" />

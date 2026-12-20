@@ -24,6 +24,8 @@ export type {
   NotifyOptions,
   OverlayLabelResolver,
 } from './overlay'
+// 本地包装：把 option value === '' 映射成哨兵值，绕开 reka-ui ComboboxItem 的空串抛错
+export { default as MySelect } from './MySelect.vue'
 
 export {
   // 布局与数据
@@ -52,7 +54,6 @@ export {
   MyNumberField,
   MyToggle,
   MySlider,
-  MySelect,
   MyButton,
   MySpinner,
   MyProgress,

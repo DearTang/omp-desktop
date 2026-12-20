@@ -1,10 +1,13 @@
 /**
- * 桌面操作提示：把 omp 会话里内置技能 `pc` 的调用转成右下角小窗内容。
+ * 桌面操作提示：把 omp 会话里内置技能 `pc` 的调用转成右上角提示。
  *
  * 拦截点在 rpc-client 的工具开始帧；会话标题由 workbench 创建/重命名会话时登记。
  * 只提示有副作用的动作：apps / tree / screenshot 是只读，弹了只会刷屏。
+ * 主窗口可见时走应用内右上角 notify；不可见时才用桌面右上角独立小窗。
  */
 import { invokeCommand } from '@/api/omp/bridge'
+import { notify } from '@/components/MyUI'
+import { isMainWindowForeground } from '@/composables/useWindowVisible'
 
 export interface DesktopActivityNotice {
   session: string
@@ -38,6 +41,11 @@ export function setDesktopActivitySession(tabId: string, title: string): void {
   const trimmed = title.trim()
   if (trimmed) sessionTitles.set(tabId, trimmed)
   else sessionTitles.delete(tabId)
+}
+
+/** 会话标题（提醒卡片与操作提示共用同一份登记；未登记时返回空串） */
+export function desktopActivitySessionTitle(tabId: string): string {
+  return sessionTitles.get(tabId) ?? ''
 }
 
 export function forgetDesktopActivitySession(tabId: string): void {
@@ -145,6 +153,17 @@ export function reportDesktopToolStart(
   if (shouldThrottle(now, lastSent.get(tabId))) return
   lastSent.set(tabId, now)
   const session = sessionTitles.get(tabId) || '当前会话'
+  // 主窗口可见 → 应用内右上角（与提醒卡片同一角落）；不可见才用桌面独立窗
+  if (isMainWindowForeground()) {
+    notify({
+      title: session,
+      message: `${parsed.action} · ${target}`.trim(),
+      type: 'info',
+      duration: 3_500,
+      position: 'top-right',
+    })
+    return
+  }
   void invokeCommand('desktop_activity_show', {
     session,
     action: parsed.action,

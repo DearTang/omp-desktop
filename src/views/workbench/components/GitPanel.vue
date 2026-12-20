@@ -1190,6 +1190,7 @@ watch(
                   :error="diffErrors[diffKey(change.section, change.path)] ?? ''"
                   :workspace="workspace"
                   :section="change.section"
+                  :path="change.path"
                 />
               </div>
             </section>
@@ -1233,6 +1234,7 @@ watch(
                   :error="diffErrors[diffKey('branch', change.path)] ?? ''"
                   :workspace="workspace"
                   section="branch"
+                  :path="change.path"
                 />
               </div>
             </section>

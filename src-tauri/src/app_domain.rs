@@ -721,6 +721,38 @@ async fn projects_delete(app: &AppHandle, args: &Value) -> Result<Value, String>
 
 /* ---------- 会话 ---------- */
 
+/// 打开会话：聚焦主窗口并转发 `notice://open-task`，主窗口工作台按路由 query 打开/恢复。
+///
+/// 与桌面提醒卡片点击走同一条链路；归档会话在这里直接拒绝（工作台对归档会静默
+/// 跳回欢迎页，动作层要给出原因），不存在则不转发（避免工作台尝试 resume 新进程）。
+async fn sessions_open(app: &AppHandle, args: &Value) -> Result<Value, String> {
+    let id = require_str(args, "id")?;
+    let archived = read_state("projects")?
+        .get("archivedSessions")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        })
+        .unwrap_or(false);
+    if archived {
+        return Err("会话已归档：先在回收站恢复再打开".into());
+    }
+    let sessions = scan_sessions().await?;
+    if !sessions.iter().any(|session| session.id == id) {
+        return Err(format!("未找到会话：{id}"));
+    }
+    crate::focus_main_window(app);
+    app.emit_to(
+        "main",
+        "notice://open-task",
+        json!({ "taskId": id, "noticeId": "" }),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(json!({ "opened": true, "id": id }))
+}
+
 async fn sessions_list(args: &Value) -> Result<Value, String> {
     let cwd = opt_str(args, "cwd");
     let query = opt_str(args, "query").map(|q| q.to_lowercase());
@@ -2546,6 +2578,7 @@ pub async fn execute(
         "projects.restore" => projects_restore(app, args),
         "projects.delete" => projects_delete(app, args).await,
         "sessions.list" => sessions_list(args).await,
+        "sessions.open" => sessions_open(app, args).await,
         "sessions.archive" => sessions_archive(app, args).await,
         "sessions.restore" => sessions_restore(app, args),
         "sessions.delete" => sessions_delete(app, args).await,

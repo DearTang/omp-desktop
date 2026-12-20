@@ -28,7 +28,7 @@ import { toast } from '@/components/MyUI'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { filterDisabledModels } from '@/config/ompProviders'
 import { selectorDisplayName } from '@/utils/provider-name'
-import { isNetworkFailure, parseMaxTokensCeiling } from './error-explain'
+import { isNetworkFailure, isTransientFailure, parseMaxTokensCeiling } from './error-explain'
 import { repairMaxTokens } from './max-tokens-repair'
 import { clearRetryState, pushSystemLine } from './transcript'
 import { selectorMatches } from './auto-switch'
@@ -363,6 +363,12 @@ export function shouldRetryCode(code: number, codes: readonly number[] | undefin
   return normalizeErrorCodes(codes).includes(code)
 }
 
+/** 重试入口统一判定：有码按清单，无码只认明确的临时故障。 */
+export function shouldRetryFailure(code: number, detail: string, codes: readonly number[] | undefined): boolean {
+  return shouldRetryCode(code, codes) || (code === 0 && isTransientFailure(detail))
+}
+
+
 /**
  * 拦截规则的录入口径：去空白、丢空串、按大小写不敏感去重、保持录入顺序。
  * 规则文本两种形态 —— 普通关键字（子串匹配）与 `/pattern/flags` 形式的正则。
@@ -637,6 +643,14 @@ export function handleTurnEnd(session: OmpSession, failed: boolean, terminal = t
   const settings = useOmpSettingsStore()
   ensureSettingsWatch()
 
+  if (status.lastErrorFromExtension) {
+    // 扩展失败不属于模型请求：撤销上一条模型失败留下的整条重试 / 降级链。
+    // 必须早于时间去重：两类错误可能在同一毫秒到达，旧标记不能保护旧计时器。
+    // 扩展错误不写 handledFailureAt，避免同毫秒的模型失败被误判为重复。
+    cancelAutoRetry(session.tabId)
+    return
+  }
+
   // 同一失败只处理一次
   if (status.lastFailureAt > 0 && status.lastFailureAt === state.handledFailureAt) return
   state.handledFailureAt = status.lastFailureAt
@@ -658,11 +672,9 @@ export function handleTurnEnd(session: OmpSession, failed: boolean, terminal = t
 
   const code = status.lastErrorStatus
   const detail = status.lastErrorText
-  if (!shouldRetryCode(code, settings.retryErrorCodes)) {
-    // 无 HTTP 码的传输层失败（连接被拒 / 超时 / DNS）按状态码匹配的清单永远命中不了，
-    // 但「换模型」正是这类故障的解：引擎已对同一端点重试到预算耗尽才把回合交出来，
-    // 外层再试同模型没有收益。降级开关开启时直接交给降级链；否则维持原样留给用户。
-    if (code === 0 && settings.autoRetryModelFallback && isNetworkFailure(detail)) {
+  if (!shouldRetryFailure(code, detail, settings.retryErrorCodes)) {
+    // 普通连接失败没有可匹配的 HTTP 码，且同端点重试无收益；直接交给降级链。
+    if (code === 0 && isNetworkFailure(detail)) {
       clearTimer(state)
       state.attempts = 0
       startFallback(session, state)
@@ -676,7 +688,7 @@ export function handleTurnEnd(session: OmpSession, failed: boolean, terminal = t
   if (blockedBy) {
     pushSystemLine(
       session.state,
-      i18n.global.t('omp.autoRetryBlocked', { rule: blockedBy, code }),
+      i18n.global.t('omp.autoRetryBlocked', { rule: blockedBy, code: code === 0 ? '无状态码' : code }),
     )
     clearTimer(state)
     state.attempts = 0
@@ -711,7 +723,12 @@ function scheduleRetry(session: OmpSession, state: RetryState, maxAttempts: numb
 
   pushSystemLine(
     session.state,
-    i18n.global.t('omp.autoRetryScheduled', { attempt, total: maxAttempts, seconds, code }),
+    i18n.global.t('omp.autoRetryScheduled', {
+      attempt,
+      total: maxAttempts,
+      seconds,
+      code: code === 0 ? '无状态码' : code,
+    }),
   )
   // 等待期在消息流末尾挂「正在重试」倒计时占位（与引擎 auto_retry_start 同一状态位）；
   // 到点后由 fireRetry 的各出口收掉，不会残留。
@@ -906,8 +923,8 @@ function handleModelSwitched(session: OmpSession): void {
 }
 
 /**
- * 清单内的错误码归本层独占：引擎刚要退避重发就被中止（rpc-client 发 abort_retry），
- * 回合以失败终态交回本层，由本层按用户设定的次数与间隔重试。
+ * 清单内的错误码与无状态码的明确临时故障归本层独占：引擎刚要退避重发就被中止
+ * （rpc-client 发 abort_retry），回合以失败终态交回本层，由本层按用户设定的次数与间隔重试。
  *
  * 只问「这个码归不归本层管」，不看剩余次数与拦截规则 —— 预算用尽、报文命中拦截规则时
  * 引擎再退避几轮也是同一个结局，只是让用户多等几分钟。
@@ -918,7 +935,9 @@ function ownsEngineRetry(session: OmpSession): boolean {
   if (session.mirrored || session.remoteHostId) return false
   const settings = useOmpSettingsStore()
   if (!settings.autoRetryEnabled) return false
-  return shouldRetryCode(session.state.status.lastErrorStatus, settings.retryErrorCodes)
+  const status = session.state.status
+  return !status.lastErrorFromExtension
+    && shouldRetryFailure(status.lastErrorStatus, status.lastErrorText, settings.retryErrorCodes)
 }
 
 /**

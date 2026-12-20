@@ -10,7 +10,7 @@
  * 与「不猜未知错误」——未命中一律返回 null，调用方透传原文。
  */
 import { describe, expect, it } from 'vitest'
-import { explainError, parseMaxTokensCeiling } from '@/services/omp/error-explain'
+import { explainError, isTransientFailure, parseMaxTokensCeiling } from '@/services/omp/error-explain'
 
 describe('explainError', () => {
   it('图片输入不支持：即使报文带 404 也优先归到能力问题（换模型才有用，重试无效）', () => {
@@ -35,6 +35,14 @@ describe('explainError', () => {
 
   it('5xx 一律按服务不可用兜底（哪怕报文本身没提服务）', () => {
     expect(explainError('something odd happened', 502)?.key).toBe('omp.errServiceUnavailable')
+  })
+
+  it('无状态码的临时网关故障按服务不可用提示', () => {
+    const detail = 'The upstream model service is abnormal or unreachable. Please try again.'
+    expect(explainError(detail, 0)?.key).toBe('omp.errServiceUnavailable')
+    expect(isTransientFailure(detail)).toBe(true)
+    expect(isTransientFailure('')).toBe(false)
+    expect(isTransientFailure('something odd happened')).toBe(false)
   })
 
   it('未识别的错误返回 null —— 不猜，调用方透传原文', () => {

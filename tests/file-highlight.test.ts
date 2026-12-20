@@ -73,6 +73,13 @@ describe('文件高亮拆行', () => {
     expect(highlightLanguageOf('a.txt')).toBe('')
   })
 
+  it('文件查看新增的语言包已注册并着色', () => {
+    expect(highlightLines(['fn main() {', '  // hi', '}'], 'rust')[0]).toContain('hljs-keyword')
+    expect(highlightLines(['[package]', 'name = "x"'], 'ini')[1]).toContain('hljs-string')
+    expect(highlightLines(['.a {', '  color: red;', '}'], 'css')[1]).toContain('hljs-')
+    expect(highlightLines(['FROM node:20'], 'dockerfile')[0]).toContain('hljs-keyword')
+  })
+
   it('大草稿走逐行高亮：仍与草稿等长且照样着色', () => {
     const big = Array.from({ length: EDIT_BLOCK_MAX_LINES + 1 }, (_, index) => `const a${index} = ${index}`)
     const out = highlightDraft(big, 'typescript')

@@ -120,6 +120,12 @@ export const staticRouter: RouteRecordRaw[] = [
     meta: { title: '桌面操作提示' },
   },
   {
+    path: '/desktop-notice',
+    name: 'DesktopNotice',
+    component: () => import('@/views/desktop-notice/index.vue'),
+    meta: { title: '会话提醒' },
+  },
+  {
     path: '/layout',
     name: 'layout',
     component: () => import('@/layouts/index.vue'),

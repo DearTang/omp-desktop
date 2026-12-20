@@ -49,7 +49,7 @@ describe('RemoteGitPanel 路径域', () => {
     await flushPromises()
     expect(remoteGitDiff).toHaveBeenCalledWith(scope, 'new.ts')
     expect(wrapper.find('.remote-git-list button').classes()).toContain('active')
-    expect(wrapper.find('.remote-git-diff').text()).toBe('untracked-patch')
+    expect(wrapper.find('.remote-git-diff').text()).toContain('untracked-patch')
   })
 
   it('workspace 等于仓库根时保持仓库相对路径', async () => {

@@ -1621,6 +1621,19 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
     case 'desktop_activity_show':
     case 'desktop_activity_hide':
       return null as unknown as T
+    case 'desktop_notice_update':
+    case 'desktop_notice_hide':
+    case 'desktop_notice_open':
+    case 'desktop_notice_dismiss':
+      return null as unknown as T
+    case 'desktop_notice_latest':
+      // 浏览器预览没有真实浮窗：返回示例卡片，用于核对样式
+      return [
+        { id: 'preview-approval', taskId: 'preview', title: '预览会话 · 审批', kind: 'approval', detail: 'bash: npm run build' },
+        { id: 'preview-plan', taskId: 'preview-plan', title: '预览会话 · 计划', kind: 'plan', detail: '' },
+        { id: 'preview-done', taskId: 'preview-done', title: '预览会话 · 完成', kind: 'done', detail: '' },
+        { id: 'preview-failed', taskId: 'preview-failed', title: '预览会话 · 失败', kind: 'failed', detail: '' },
+      ] as unknown as T
     case 'agent_start': {
       const remote = args.remoteHostId != null
       remoteTabs.set(tabId, remote)
@@ -2053,6 +2066,9 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       return [
         { id: 'mock-0001', title: '预览历史会话 A', cwd: 'F:\\demo', file: '', timestamp: '2026-09-14T10:00:00Z', modified: 1757900000, size: 1024, owned: true },
         { id: 'mock-0002', title: '预览历史会话 B', cwd: 'F:\\demo', file: '', timestamp: '2026-09-13T09:00:00Z', modified: 1757800000, size: 2048, owned: true },
+        // worktree 列表按 cwd 匹配最近会话：给两个工作树路径各配一条，预览里能看到会话名与「无会话」占位
+        { id: 'mock-0003', title: '预览 worktree 会话', cwd: 'C:\\Users\\preview\\.omp\\wt\\feat-x-0123abcd', file: '', timestamp: '2026-09-14T11:00:00Z', modified: 1757910000, size: 1024, owned: true },
+        { id: 'mock-0004', title: '主检出会话', cwd: 'F:\\projects\\ompDesktop', file: '', timestamp: '2026-09-14T12:00:00Z', modified: 1757920000, size: 1024, owned: true },
       ] as T
     case 'load_session_plan':
       return '' as T
@@ -2994,6 +3010,8 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
           prunable: null,
           isMain: true,
           managed: false,
+          dirty: true,
+          untracked: false,
         },
         {
           path: 'C:/Users/preview/.omp/wt/feat-x-0123abcd',
@@ -3005,6 +3023,8 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
           prunable: null,
           isMain: false,
           managed: true,
+          dirty: true,
+          untracked: true,
         },
       ]
       return list.filter((entry) => !previewRemovedWorktrees.has(entry.path)) as T

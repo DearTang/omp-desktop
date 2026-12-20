@@ -1,0 +1,3530 @@
+{
+  "$schema": "ompDesktop 设置字段元数据表 v1",
+  "version": 1,
+  "note": "由 scripts/gen-settings-fields.mjs 从 Vue 设置页源码生成；字段 id 与 page 归属为人工设计，改归属要同时改脚本与本文件。",
+  "domains": [
+    {
+      "id": "general",
+      "labelKey": "omp.settingsDomainGeneral",
+      "icon": "Setting",
+      "label": {
+        "zh": "通用",
+        "en": "General"
+      }
+    },
+    {
+      "id": "appearance",
+      "labelKey": "omp.settingsDomainAppearance",
+      "icon": "Brush",
+      "label": {
+        "zh": "外观",
+        "en": "Appearance"
+      }
+    },
+    {
+      "id": "model",
+      "labelKey": "omp.settingsDomainModel",
+      "icon": "Cpu",
+      "label": {
+        "zh": "模型与对话",
+        "en": "Model & chat"
+      }
+    },
+    {
+      "id": "extensions",
+      "labelKey": "omp.settingsDomainExtensions",
+      "icon": "Grid",
+      "label": {
+        "zh": "扩展",
+        "en": "Extensions"
+      }
+    },
+    {
+      "id": "workspace",
+      "labelKey": "omp.settingsDomainWorkspace",
+      "icon": "Collection",
+      "label": {
+        "zh": "工作区",
+        "en": "Workspace"
+      }
+    },
+    {
+      "id": "data",
+      "labelKey": "omp.settingsDomainData",
+      "icon": "DataLine",
+      "label": {
+        "zh": "数据与系统",
+        "en": "Data & system"
+      }
+    }
+  ],
+  "pages": [
+    {
+      "id": "general.language",
+      "domain": "general",
+      "labelKey": "omp.pageLanguage",
+      "icon": "FolderOpened",
+      "label": {
+        "zh": "语言与输出",
+        "en": "Language & output"
+      }
+    },
+    {
+      "id": "general.startup",
+      "domain": "general",
+      "labelKey": "omp.pageStartup",
+      "icon": "FolderOpened",
+      "label": {
+        "zh": "启动与窗口",
+        "en": "Startup & window"
+      }
+    },
+    {
+      "id": "general.runtime",
+      "domain": "general",
+      "labelKey": "omp.pageRuntime",
+      "icon": "FolderOpened",
+      "label": {
+        "zh": "会话与并发",
+        "en": "Sessions & concurrency"
+      }
+    },
+    {
+      "id": "general.network",
+      "domain": "general",
+      "labelKey": "omp.pageNetwork",
+      "icon": "FolderOpened",
+      "label": {
+        "zh": "网络与代理",
+        "en": "Network & proxy"
+      }
+    },
+    {
+      "id": "general.notifications",
+      "domain": "general",
+      "labelKey": "omp.pageNotifications",
+      "icon": "FolderOpened",
+      "label": {
+        "zh": "通知与提醒",
+        "en": "Notifications"
+      }
+    },
+    {
+      "id": "general.shortcuts",
+      "domain": "general",
+      "labelKey": "omp.settingsShortcuts",
+      "icon": "Menu",
+      "label": {
+        "zh": "快捷键",
+        "en": "Keyboard shortcuts"
+      }
+    },
+    {
+      "id": "general.privacy",
+      "domain": "general",
+      "labelKey": "omp.pagePrivacy",
+      "icon": "FolderOpened",
+      "label": {
+        "zh": "隐私与遥测",
+        "en": "Privacy & telemetry"
+      }
+    },
+    {
+      "id": "general.diagnostics",
+      "domain": "general",
+      "labelKey": "omp.pageDiagnostics",
+      "icon": "FolderOpened",
+      "label": {
+        "zh": "日志与诊断",
+        "en": "Logs & diagnostics"
+      }
+    },
+    {
+      "id": "appearance.theme",
+      "domain": "appearance",
+      "labelKey": "omp.pageTheme",
+      "icon": "Brush",
+      "label": {
+        "zh": "主题与配色",
+        "en": "Theme & colors"
+      }
+    },
+    {
+      "id": "appearance.typography",
+      "domain": "appearance",
+      "labelKey": "omp.pageTypography",
+      "icon": "Brush",
+      "label": {
+        "zh": "字体与密度",
+        "en": "Typography & density"
+      }
+    },
+    {
+      "id": "appearance.layout",
+      "domain": "appearance",
+      "labelKey": "omp.pageLayout",
+      "icon": "Brush",
+      "label": {
+        "zh": "布局与信息",
+        "en": "Layout & info"
+      }
+    },
+    {
+      "id": "appearance.window",
+      "domain": "appearance",
+      "labelKey": "omp.pageWindow",
+      "icon": "Brush",
+      "label": {
+        "zh": "窗口与背景",
+        "en": "Window & background"
+      }
+    },
+    {
+      "id": "appearance.floating",
+      "domain": "appearance",
+      "labelKey": "omp.pageFloating",
+      "icon": "Brush",
+      "label": {
+        "zh": "悬浮球与桌宠",
+        "en": "Floating ball & pet"
+      }
+    },
+    {
+      "id": "model.providers",
+      "domain": "model",
+      "labelKey": "omp.pageProviders",
+      "icon": "Cpu",
+      "label": {
+        "zh": "提供商与模型",
+        "en": "Providers & models"
+      }
+    },
+    {
+      "id": "model.defaults",
+      "domain": "model",
+      "labelKey": "omp.pageModelDefaults",
+      "icon": "Cpu",
+      "label": {
+        "zh": "默认值",
+        "en": "Defaults"
+      }
+    },
+    {
+      "id": "model.reliability",
+      "domain": "model",
+      "labelKey": "omp.pageReliability",
+      "icon": "Cpu",
+      "label": {
+        "zh": "可靠性",
+        "en": "Reliability"
+      }
+    },
+    {
+      "id": "model.context",
+      "domain": "model",
+      "labelKey": "omp.pageContext",
+      "icon": "Cpu",
+      "label": {
+        "zh": "上下文与记忆",
+        "en": "Context & memory"
+      }
+    },
+    {
+      "id": "model.prompts",
+      "domain": "model",
+      "labelKey": "omp.pagePrompts",
+      "icon": "Cpu",
+      "label": {
+        "zh": "提示词与人格",
+        "en": "Prompts & personas"
+      }
+    },
+    {
+      "id": "model.compaction",
+      "domain": "model",
+      "labelKey": "omp.pageCompaction",
+      "icon": "Cpu",
+      "label": {
+        "zh": "压缩",
+        "en": "Compaction"
+      }
+    },
+    {
+      "id": "extensions.mcp",
+      "domain": "extensions",
+      "labelKey": "omp.settingsMcp",
+      "icon": "Connection",
+      "label": {
+        "zh": "MCP 服务器",
+        "en": "MCP servers"
+      }
+    },
+    {
+      "id": "extensions.skills",
+      "domain": "extensions",
+      "labelKey": "omp.settingsSkills",
+      "icon": "Collection",
+      "label": {
+        "zh": "技能",
+        "en": "Skills"
+      }
+    },
+    {
+      "id": "extensions.plugins",
+      "domain": "extensions",
+      "labelKey": "omp.settingsPlugins",
+      "icon": "Grid",
+      "label": {
+        "zh": "插件",
+        "en": "Plugins"
+      }
+    },
+    {
+      "id": "extensions.commands",
+      "domain": "extensions",
+      "labelKey": "omp.pageCommands",
+      "icon": "Tickets",
+      "label": {
+        "zh": "命令与钩子",
+        "en": "Commands & hooks"
+      }
+    },
+    {
+      "id": "extensions.tools",
+      "domain": "extensions",
+      "labelKey": "omp.settingsTools",
+      "icon": "Tools",
+      "label": {
+        "zh": "工具",
+        "en": "Tools"
+      }
+    },
+    {
+      "id": "extensions.subagents",
+      "domain": "extensions",
+      "labelKey": "omp.settingsSubagents",
+      "icon": "Ai",
+      "label": {
+        "zh": "子智能体",
+        "en": "Subagents"
+      }
+    },
+    {
+      "id": "workspace.projects",
+      "domain": "workspace",
+      "labelKey": "omp.settingsProjects",
+      "icon": "Collection",
+      "label": {
+        "zh": "项目",
+        "en": "Projects"
+      }
+    },
+    {
+      "id": "workspace.terminal",
+      "domain": "workspace",
+      "labelKey": "omp.settingsTerminal",
+      "icon": "Terminal",
+      "label": {
+        "zh": "终端",
+        "en": "Terminal"
+      }
+    },
+    {
+      "id": "workspace.remoteDev",
+      "domain": "workspace",
+      "labelKey": "omp.remoteDev.title",
+      "icon": "Monitor",
+      "label": {
+        "zh": "远程主机",
+        "en": "Remote hosts"
+      }
+    },
+    {
+      "id": "workspace.ompConfig",
+      "domain": "workspace",
+      "labelKey": "omp.settingsOmpConfig",
+      "icon": "Setting",
+      "label": {
+        "zh": "OMP 配置",
+        "en": "OMP config"
+      }
+    },
+    {
+      "id": "workspace.remoteAccess",
+      "domain": "workspace",
+      "labelKey": "omp.settingsRemote",
+      "icon": "Iphone",
+      "label": {
+        "zh": "远程控制",
+        "en": "Remote control"
+      }
+    },
+    {
+      "id": "data.usage",
+      "domain": "data",
+      "labelKey": "omp.settingsUsage",
+      "icon": "DataLine",
+      "label": {
+        "zh": "使用统计",
+        "en": "Usage"
+      }
+    },
+    {
+      "id": "data.recycle",
+      "domain": "data",
+      "labelKey": "omp.pageRecycle",
+      "icon": "TrashRecycle",
+      "label": {
+        "zh": "回收站与保留",
+        "en": "Recycle bin & retention"
+      }
+    },
+    {
+      "id": "data.configDir",
+      "domain": "data",
+      "labelKey": "omp.configDirTitle",
+      "icon": "FolderOpened",
+      "label": {
+        "zh": "omp 配置目录",
+        "en": "omp config directory"
+      }
+    },
+    {
+      "id": "data.appControl",
+      "domain": "data",
+      "labelKey": "omp.settingsAppControl",
+      "icon": "Setting",
+      "label": {
+        "zh": "应用接口",
+        "en": "App control API"
+      }
+    },
+    {
+      "id": "data.about",
+      "domain": "data",
+      "labelKey": "omp.settingsAbout",
+      "icon": "Document",
+      "label": {
+        "zh": "关于",
+        "en": "About"
+      }
+    }
+  ],
+  "fields": [
+    {
+      "id": "general.language.ui",
+      "domain": "general",
+      "page": "general.language",
+      "group": "language",
+      "groupLabel": "语言",
+      "labelKey": "nav.language",
+      "keywords": [
+        "界面语言",
+        "language",
+        "locale",
+        "简体中文"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1026
+        }
+      ]
+    },
+    {
+      "id": "general.language.output",
+      "domain": "general",
+      "page": "general.language",
+      "group": "language",
+      "groupLabel": "语言",
+      "labelKey": "omp.outputLangLabel",
+      "descKey": "omp.outputLangDesc",
+      "keywords": [
+        "输出语言",
+        "output language",
+        "回复语言"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1060
+        }
+      ]
+    },
+    {
+      "id": "general.startup.autostart",
+      "domain": "general",
+      "page": "general.startup",
+      "group": "startup",
+      "groupLabel": "启动",
+      "labelKey": "omp.autostartLabel",
+      "keywords": [
+        "开机自启",
+        "autostart",
+        "开机启动"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1088
+        }
+      ]
+    },
+    {
+      "id": "general.startup.picker",
+      "domain": "general",
+      "page": "general.startup",
+      "group": "startup",
+      "groupLabel": "启动",
+      "labelKey": "omp.startupPickerToggle",
+      "keywords": [
+        "启动时打开哪个会话",
+        "startup picker"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1144
+        }
+      ]
+    },
+    {
+      "id": "general.runtime.desktopOnly",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "sessions",
+      "groupLabel": "会话",
+      "labelKey": "omp.onlyDesktopSessionsToggle",
+      "keywords": [
+        "只显示桌面端会话",
+        "desktop only"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1345
+        }
+      ]
+    },
+    {
+      "id": "general.runtime.idleExit",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "sessions",
+      "groupLabel": "会话",
+      "labelKey": "omp.sessionIdleExitToggle",
+      "keywords": [
+        "会话超时自动退出",
+        "idle exit",
+        "空闲退出"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1359
+        }
+      ]
+    },
+    {
+      "id": "general.runtime.idleExitMinutes",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "sessions",
+      "groupLabel": "会话",
+      "labelKey": "omp.sessionIdleExitLabel",
+      "keywords": [
+        "空闲超时",
+        "idle timeout",
+        "分钟"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1369
+        }
+      ]
+    },
+    {
+      "id": "general.runtime.askTimeout",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "ask",
+      "groupLabel": "提问",
+      "labelKey": "omp.askTimeoutToggle",
+      "keywords": [
+        "提问超时",
+        "ask timeout",
+        "自动作答"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1388
+        }
+      ]
+    },
+    {
+      "id": "general.runtime.askTimeoutMinutes",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "ask",
+      "groupLabel": "提问",
+      "labelKey": "omp.askTimeoutLabel",
+      "keywords": [
+        "超时时长",
+        "timeout minutes"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1395
+        }
+      ]
+    },
+    {
+      "id": "general.runtime.crossSession",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "collaboration",
+      "groupLabel": "跨会话协作",
+      "labelKey": "omp.crossSessionToggle",
+      "keywords": [
+        "跨项目会话协作",
+        "cross session",
+        "跨会话"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1413
+        }
+      ]
+    },
+    {
+      "id": "general.runtime.crossSessionMode",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "collaboration",
+      "groupLabel": "跨会话协作",
+      "labelKey": "omp.crossSessionDefaultModeLabel",
+      "keywords": [
+        "协作会话权限",
+        "collaboration mode"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1419
+        }
+      ]
+    },
+    {
+      "id": "general.runtime.maxSessions",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "limits",
+      "groupLabel": "上限",
+      "labelKey": "omp.maxLiveSessionsLabel",
+      "keywords": [
+        "存活会话数上限",
+        "max live sessions",
+        "并发上限"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1433
+        }
+      ]
+    },
+    {
+      "id": "general.runtime.memoryThreshold",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "limits",
+      "groupLabel": "上限",
+      "labelKey": "omp.maxLiveSessionsMemoryLabel",
+      "keywords": [
+        "内存阈值",
+        "memory threshold"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1450
+        }
+      ]
+    },
+    {
+      "id": "general.network.enabled",
+      "domain": "general",
+      "page": "general.network",
+      "group": "proxy",
+      "groupLabel": "网络代理",
+      "labelKey": "omp.proxyToggle",
+      "keywords": [
+        "代理",
+        "proxy",
+        "网络代理"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1158
+        }
+      ]
+    },
+    {
+      "id": "general.network.scheme",
+      "domain": "general",
+      "page": "general.network",
+      "group": "proxy",
+      "groupLabel": "网络代理",
+      "labelKey": "omp.proxySchemeLabel",
+      "keywords": [
+        "代理协议",
+        "scheme",
+        "http",
+        "socks"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1177
+        }
+      ]
+    },
+    {
+      "id": "general.network.host",
+      "domain": "general",
+      "page": "general.network",
+      "group": "proxy",
+      "groupLabel": "网络代理",
+      "labelKey": "omp.proxyHostLabel",
+      "keywords": [
+        "代理地址",
+        "host",
+        "服务器"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Input",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1189
+        }
+      ]
+    },
+    {
+      "id": "general.network.port",
+      "domain": "general",
+      "page": "general.network",
+      "group": "proxy",
+      "groupLabel": "网络代理",
+      "labelKey": "omp.proxyPortLabel",
+      "keywords": [
+        "代理端口",
+        "port"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Input",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1201
+        }
+      ]
+    },
+    {
+      "id": "general.network.username",
+      "domain": "general",
+      "page": "general.network",
+      "group": "proxy",
+      "groupLabel": "网络代理",
+      "labelKey": "omp.proxyUsernameLabel",
+      "keywords": [
+        "代理账号",
+        "username"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Input",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1213
+        }
+      ]
+    },
+    {
+      "id": "general.network.password",
+      "domain": "general",
+      "page": "general.network",
+      "group": "proxy",
+      "groupLabel": "网络代理",
+      "labelKey": "omp.proxyPasswordLabel",
+      "keywords": [
+        "代理密码",
+        "password"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1224
+        }
+      ]
+    },
+    {
+      "id": "general.network.test",
+      "domain": "general",
+      "page": "general.network",
+      "group": "proxy",
+      "groupLabel": "网络代理",
+      "labelKey": "omp.proxyTest",
+      "keywords": [
+        "测试连接",
+        "test connection",
+        "连通性"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1240
+        }
+      ]
+    },
+    {
+      "id": "general.notifications.done",
+      "domain": "general",
+      "page": "general.notifications",
+      "group": "notice",
+      "groupLabel": "提醒",
+      "labelKey": "omp.doneNoticeLabel",
+      "keywords": [
+        "完成提醒",
+        "done notice",
+        "完成通知"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1129
+        }
+      ]
+    },
+    {
+      "id": "general.shortcuts.search",
+      "domain": "general",
+      "page": "general.shortcuts",
+      "group": "keys",
+      "groupLabel": "快捷键",
+      "labelKey": "omp.shortcutOpenPalette",
+      "keywords": [
+        "搜索",
+        "search",
+        "ctrl+k",
+        "命令面板"
+      ],
+      "storage": "localStorage",
+      "kind": "dynamic"
+    },
+    {
+      "id": "general.shortcuts.newSession",
+      "domain": "general",
+      "page": "general.shortcuts",
+      "group": "keys",
+      "groupLabel": "快捷键",
+      "labelKey": "omp.shortcutNewSession",
+      "keywords": [
+        "新建会话",
+        "new session",
+        "ctrl+n"
+      ],
+      "storage": "localStorage",
+      "kind": "dynamic"
+    },
+    {
+      "id": "general.shortcuts.fontIncrease",
+      "domain": "general",
+      "page": "general.shortcuts",
+      "group": "keys",
+      "groupLabel": "快捷键",
+      "labelKey": "omp.shortcutFontIncrease",
+      "keywords": [
+        "放大字号",
+        "font increase"
+      ],
+      "storage": "localStorage",
+      "kind": "dynamic"
+    },
+    {
+      "id": "general.shortcuts.fontDecrease",
+      "domain": "general",
+      "page": "general.shortcuts",
+      "group": "keys",
+      "groupLabel": "快捷键",
+      "labelKey": "omp.shortcutFontDecrease",
+      "keywords": [
+        "缩小字号",
+        "font decrease"
+      ],
+      "storage": "localStorage",
+      "kind": "dynamic"
+    },
+    {
+      "id": "general.shortcuts.fontReset",
+      "domain": "general",
+      "page": "general.shortcuts",
+      "group": "keys",
+      "groupLabel": "快捷键",
+      "labelKey": "omp.shortcutFontReset",
+      "keywords": [
+        "重置字号",
+        "font reset"
+      ],
+      "storage": "localStorage",
+      "kind": "dynamic"
+    },
+    {
+      "id": "general.privacy.telemetry",
+      "domain": "general",
+      "page": "general.privacy",
+      "group": "telemetry",
+      "groupLabel": "使用统计",
+      "labelKey": "omp.telemetryToggle",
+      "keywords": [
+        "匿名使用统计",
+        "telemetry",
+        "遥测",
+        "隐私"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TelemetrySettings.vue",
+          "line": 30
+        }
+      ]
+    },
+    {
+      "id": "general.diagnostics.logRetention",
+      "domain": "general",
+      "page": "general.diagnostics",
+      "group": "log",
+      "groupLabel": "日志",
+      "labelKey": "omp.logRetentionLabel",
+      "keywords": [
+        "日志保留",
+        "log retention",
+        "保留时长"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1303
+        }
+      ]
+    },
+    {
+      "id": "general.diagnostics.gcScope",
+      "domain": "general",
+      "page": "general.diagnostics",
+      "group": "gc",
+      "groupLabel": "清理",
+      "labelKey": "omp.gcScopeLabel",
+      "keywords": [
+        "清理范围",
+        "gc scope",
+        "垃圾回收"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpGcPanel.vue",
+          "line": 124
+        }
+      ]
+    },
+    {
+      "id": "general.diagnostics.gcPreview",
+      "domain": "general",
+      "page": "general.diagnostics",
+      "group": "gc",
+      "groupLabel": "清理",
+      "labelKey": "omp.gcPreview",
+      "keywords": [
+        "预览",
+        "preview",
+        "清理预览"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpGcPanel.vue",
+          "line": 142
+        }
+      ]
+    },
+    {
+      "id": "appearance.theme.mode",
+      "domain": "appearance",
+      "page": "appearance.theme",
+      "group": "theme",
+      "groupLabel": "主题",
+      "labelKey": "settings.labelThemeMode",
+      "keywords": [
+        "主题模式",
+        "theme mode",
+        "深色",
+        "浅色"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Segmented",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1507
+        }
+      ]
+    },
+    {
+      "id": "appearance.theme.accent",
+      "domain": "appearance",
+      "page": "appearance.theme",
+      "group": "theme",
+      "groupLabel": "主题",
+      "labelKey": "settings.labelAccent",
+      "keywords": [
+        "主题色",
+        "accent",
+        "强调色"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1518
+        }
+      ]
+    },
+    {
+      "id": "appearance.theme.accentHue",
+      "domain": "appearance",
+      "page": "appearance.theme",
+      "group": "theme",
+      "groupLabel": "主题",
+      "labelKey": "settings.labelAccentHue",
+      "keywords": [
+        "色相",
+        "hue"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1539
+        }
+      ]
+    },
+    {
+      "id": "appearance.theme.prose",
+      "domain": "appearance",
+      "page": "appearance.theme",
+      "group": "theme",
+      "groupLabel": "主题",
+      "labelKey": "omp.labelProseTheme",
+      "keywords": [
+        "正文字体风格",
+        "prose theme",
+        "字体风格"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1571
+        }
+      ]
+    },
+    {
+      "id": "appearance.typography.opacity",
+      "domain": "appearance",
+      "page": "appearance.typography",
+      "group": "typography",
+      "groupLabel": "字体与透明度",
+      "labelKey": "settings.labelUiOpacity",
+      "keywords": [
+        "界面不透明度",
+        "opacity",
+        "透明度"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1584
+        }
+      ]
+    },
+    {
+      "id": "appearance.typography.popupOpacity",
+      "domain": "appearance",
+      "page": "appearance.typography",
+      "group": "typography",
+      "groupLabel": "字体与透明度",
+      "labelKey": "settings.labelPopupOpacity",
+      "keywords": [
+        "弹窗不透明度",
+        "popup opacity"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1598
+        }
+      ]
+    },
+    {
+      "id": "appearance.typography.fontSize",
+      "domain": "appearance",
+      "page": "appearance.typography",
+      "group": "typography",
+      "groupLabel": "字体与透明度",
+      "labelKey": "settings.labelUiFontSize",
+      "keywords": [
+        "界面字号",
+        "font size"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1614
+        }
+      ]
+    },
+    {
+      "id": "appearance.typography.motion",
+      "domain": "appearance",
+      "page": "appearance.typography",
+      "group": "typography",
+      "groupLabel": "字体与透明度",
+      "labelKey": "settings.labelMotion",
+      "keywords": [
+        "界面动效",
+        "motion",
+        "动画"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1637
+        }
+      ]
+    },
+    {
+      "id": "appearance.layout.split",
+      "domain": "appearance",
+      "page": "appearance.layout",
+      "group": "layout",
+      "groupLabel": "布局",
+      "labelKey": "settings.labelSideWindowSplit",
+      "keywords": [
+        "主副窗口占比",
+        "split",
+        "分屏"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1647
+        }
+      ]
+    },
+    {
+      "id": "appearance.layout.infoBar",
+      "domain": "appearance",
+      "page": "appearance.layout",
+      "group": "layout",
+      "groupLabel": "布局",
+      "labelKey": "omp.sessionInfoBarLabel",
+      "keywords": [
+        "会话信息栏",
+        "info bar"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1664
+        }
+      ]
+    },
+    {
+      "id": "appearance.layout.usageWidget",
+      "domain": "appearance",
+      "page": "appearance.layout",
+      "group": "usage",
+      "groupLabel": "用量",
+      "labelKey": "omp.todayUsageTitle",
+      "keywords": [
+        "今日用量",
+        "today usage",
+        "用量卡"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1673
+        }
+      ]
+    },
+    {
+      "id": "appearance.layout.usageTheme",
+      "domain": "appearance",
+      "page": "appearance.layout",
+      "group": "usage",
+      "groupLabel": "用量",
+      "labelKey": "omp.todayUsageTheme",
+      "keywords": [
+        "用量主题",
+        "usage theme"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Segmented",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1682
+        }
+      ]
+    },
+    {
+      "id": "appearance.window.material",
+      "domain": "appearance",
+      "page": "appearance.window",
+      "group": "material",
+      "groupLabel": "窗口材质",
+      "labelKey": "settings.labelWindowMaterial",
+      "keywords": [
+        "背景材质",
+        "window material",
+        "mica"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1699
+        }
+      ]
+    },
+    {
+      "id": "appearance.window.frost",
+      "domain": "appearance",
+      "page": "appearance.window",
+      "group": "material",
+      "groupLabel": "窗口材质",
+      "labelKey": "settings.labelWindowFrost",
+      "keywords": [
+        "磨砂强度",
+        "frost",
+        "模糊"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1710
+        }
+      ]
+    },
+    {
+      "id": "appearance.window.backgroundMode",
+      "domain": "appearance",
+      "page": "appearance.window",
+      "group": "background",
+      "groupLabel": "背景",
+      "labelKey": "settings.labelBackgroundMode",
+      "keywords": [
+        "背景模式",
+        "background mode",
+        "壁纸"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1731
+        }
+      ]
+    },
+    {
+      "id": "appearance.window.backgroundUrl",
+      "domain": "appearance",
+      "page": "appearance.window",
+      "group": "background",
+      "groupLabel": "背景",
+      "labelKey": "settings.labelBackgroundUrl",
+      "keywords": [
+        "背景图",
+        "background url",
+        "壁纸图片"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Input",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1742
+        }
+      ]
+    },
+    {
+      "id": "appearance.window.backgroundIntensity",
+      "domain": "appearance",
+      "page": "appearance.window",
+      "group": "background",
+      "groupLabel": "背景",
+      "labelKey": "settings.labelBackgroundIntensity",
+      "keywords": [
+        "背景强度",
+        "background intensity"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1761
+        }
+      ]
+    },
+    {
+      "id": "appearance.floating.ball",
+      "domain": "appearance",
+      "page": "appearance.floating",
+      "group": "floatBall",
+      "groupLabel": "悬浮球",
+      "labelKey": "omp.floatBallLabel",
+      "keywords": [
+        "悬浮球",
+        "floating ball",
+        "桌面悬浮"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1782
+        }
+      ]
+    },
+    {
+      "id": "appearance.floating.quotaDisplay",
+      "domain": "appearance",
+      "page": "appearance.floating",
+      "group": "floatBall",
+      "groupLabel": "悬浮球",
+      "labelKey": "omp.quotaDisplayLabel",
+      "keywords": [
+        "配额展示口径",
+        "quota display"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Segmented",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1795
+        }
+      ]
+    },
+    {
+      "id": "appearance.floating.pet",
+      "domain": "appearance",
+      "page": "appearance.floating",
+      "group": "pet",
+      "groupLabel": "桌宠",
+      "labelKey": "omp.desktopPetLabel",
+      "keywords": [
+        "桌宠",
+        "desktop pet",
+        "宠物"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1811
+        }
+      ]
+    },
+    {
+      "id": "appearance.floating.petPick",
+      "domain": "appearance",
+      "page": "appearance.floating",
+      "group": "pet",
+      "groupLabel": "桌宠",
+      "labelKey": "omp.desktopPetPickLabel",
+      "keywords": [
+        "选择宠物",
+        "pick pet"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1822
+        }
+      ]
+    },
+    {
+      "id": "model.providers.id",
+      "domain": "model",
+      "page": "model.providers",
+      "group": "provider",
+      "groupLabel": "供应商",
+      "labelKey": "omp.providerId",
+      "keywords": [
+        "供应商 ID",
+        "provider id"
+      ],
+      "storage": "models.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/ModelsPanel.vue",
+          "line": 2370
+        }
+      ]
+    },
+    {
+      "id": "model.providers.alias",
+      "domain": "model",
+      "page": "model.providers",
+      "group": "provider",
+      "groupLabel": "供应商",
+      "labelKey": "omp.providerAlias",
+      "keywords": [
+        "别名",
+        "alias"
+      ],
+      "storage": "models.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/ModelsPanel.vue",
+          "line": 2385
+        }
+      ]
+    },
+    {
+      "id": "model.providers.api",
+      "domain": "model",
+      "page": "model.providers",
+      "group": "provider",
+      "groupLabel": "供应商",
+      "labelKey": "omp.providerApi",
+      "keywords": [
+        "线协议",
+        "api protocol"
+      ],
+      "storage": "models.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/ModelsPanel.vue",
+          "line": 2397
+        }
+      ]
+    },
+    {
+      "id": "model.providers.baseUrl",
+      "domain": "model",
+      "page": "model.providers",
+      "group": "provider",
+      "groupLabel": "供应商",
+      "labelKey": "omp.providerBaseUrl",
+      "keywords": [
+        "接口地址",
+        "base url",
+        "endpoint"
+      ],
+      "storage": "models.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/ModelsPanel.vue",
+          "line": 2413
+        }
+      ]
+    },
+    {
+      "id": "model.providers.apiKey",
+      "domain": "model",
+      "page": "model.providers",
+      "group": "provider",
+      "groupLabel": "供应商",
+      "labelKey": "omp.providerApiKey",
+      "keywords": [
+        "api key",
+        "密钥",
+        "token"
+      ],
+      "storage": "models.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/ModelsPanel.vue",
+          "line": 2433
+        }
+      ]
+    },
+    {
+      "id": "model.providers.channel",
+      "domain": "model",
+      "page": "model.providers",
+      "group": "provider",
+      "groupLabel": "供应商",
+      "labelKey": "omp.zcodeChannelLabel",
+      "keywords": [
+        "调用通道",
+        "channel",
+        "线路"
+      ],
+      "storage": "models.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/ModelsPanel.vue",
+          "line": 2448
+        },
+        {
+          "file": "src/views/settings/components/ModelsPanel.vue",
+          "line": 2467
+        }
+      ]
+    },
+    {
+      "id": "model.providers.quota",
+      "domain": "model",
+      "page": "model.providers",
+      "group": "quota",
+      "groupLabel": "配额",
+      "labelKey": "omp.quotaQuery",
+      "keywords": [
+        "配额",
+        "quota",
+        "额度"
+      ],
+      "storage": "native",
+      "kind": "panel",
+      "origins": [
+        {
+          "file": "src/views/settings/components/ModelsPanel.vue",
+          "line": 2129
+        }
+      ]
+    },
+    {
+      "id": "model.defaults.chatMode",
+      "domain": "model",
+      "page": "model.defaults",
+      "group": "defaults",
+      "groupLabel": "默认值",
+      "labelKey": "omp.chatModeLabel",
+      "keywords": [
+        "对话模式",
+        "chat mode",
+        "agent",
+        "plan"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1043
+        }
+      ]
+    },
+    {
+      "id": "model.defaults.smartPlan",
+      "domain": "model",
+      "page": "model.defaults",
+      "group": "defaults",
+      "groupLabel": "默认值",
+      "labelKey": "omp.smartPlanToggle",
+      "keywords": [
+        "智能计划",
+        "smart plan"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1053
+        }
+      ]
+    },
+    {
+      "id": "model.defaults.fastMode",
+      "domain": "model",
+      "page": "model.defaults",
+      "group": "defaults",
+      "groupLabel": "默认值",
+      "labelKey": "omp.fastModeFeatureToggle",
+      "keywords": [
+        "极速模式",
+        "fast mode"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1073
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.retryEnabled",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "retry",
+      "groupLabel": "自动重试",
+      "labelKey": "omp.autoRetryToggle",
+      "keywords": [
+        "自动重试",
+        "auto retry",
+        "重试"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "Toggle",
+      "dualSource": "config.yml retry.*",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoRetryPanel.vue",
+          "line": 210
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.emptyTurn",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "retry",
+      "groupLabel": "自动重试",
+      "labelKey": "omp.emptyTurnToggle",
+      "keywords": [
+        "空回合",
+        "empty turn",
+        "自动催促"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoRetryPanel.vue",
+          "line": 217
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.retryCodes",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "retry",
+      "groupLabel": "自动重试",
+      "labelKey": "omp.autoRetryCodesLabel",
+      "keywords": [
+        "错误码",
+        "error code",
+        "429",
+        "503"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoRetryPanel.vue",
+          "line": 226
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.blockKeywords",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "retry",
+      "groupLabel": "自动重试",
+      "labelKey": "omp.autoRetryBlockLabel",
+      "keywords": [
+        "拦截关键字",
+        "block keyword",
+        "不重试"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoRetryPanel.vue",
+          "line": 282
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.retryAttempts",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "retry",
+      "groupLabel": "自动重试",
+      "labelKey": "omp.autoRetryAttemptsLabel",
+      "keywords": [
+        "最多重试次数",
+        "retry attempts"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoRetryPanel.vue",
+          "line": 338
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.retryInterval",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "retry",
+      "groupLabel": "自动重试",
+      "labelKey": "omp.autoRetryIntervalLabel",
+      "keywords": [
+        "重试间隔",
+        "retry interval"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoRetryPanel.vue",
+          "line": 345
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.fallbackEnabled",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "fallback",
+      "groupLabel": "降级链",
+      "labelKey": "omp.autoRetryFallbackToggle",
+      "keywords": [
+        "自动降级",
+        "fallback",
+        "降级链"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoFallbackSection.vue",
+          "line": 29
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.fallbackMode",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "fallback",
+      "groupLabel": "降级链",
+      "labelKey": "omp.autoRetryFallbackModeLabel",
+      "keywords": [
+        "降级方式",
+        "fallback mode"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoFallbackSection.vue",
+          "line": 37
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.fallbackRecover",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "fallback",
+      "groupLabel": "降级链",
+      "labelKey": "omp.autoRetryRecoverToggle",
+      "keywords": [
+        "降级后自动切回",
+        "recover",
+        "切回原模型"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoFallbackSection.vue",
+          "line": 49
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.switchRuleName",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "switch",
+      "groupLabel": "自动切换",
+      "labelKey": "omp.autoSwitchRuleName",
+      "keywords": [
+        "切换规则",
+        "rule name",
+        "自动切换"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoSwitchPanel.vue",
+          "line": 278
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.switchKind",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "switch",
+      "groupLabel": "自动切换",
+      "labelKey": "omp.autoSwitchKind",
+      "keywords": [
+        "触发方式",
+        "trigger kind"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoSwitchPanel.vue",
+          "line": 282
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.switchTime",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "switch",
+      "groupLabel": "自动切换",
+      "labelKey": "omp.autoSwitchTime",
+      "keywords": [
+        "触发时间",
+        "trigger time"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoSwitchPanel.vue",
+          "line": 292
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.switchWeekdays",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "switch",
+      "groupLabel": "自动切换",
+      "labelKey": "omp.autoSwitchWeekdays",
+      "keywords": [
+        "生效日",
+        "weekdays",
+        "星期"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoSwitchPanel.vue",
+          "line": 296
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.switchFrom",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "switch",
+      "groupLabel": "自动切换",
+      "labelKey": "omp.autoSwitchFrom",
+      "keywords": [
+        "源模型",
+        "from model"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoSwitchPanel.vue",
+          "line": 306
+        }
+      ]
+    },
+    {
+      "id": "model.reliability.switchTo",
+      "domain": "model",
+      "page": "model.reliability",
+      "group": "switch",
+      "groupLabel": "自动切换",
+      "labelKey": "omp.autoSwitchTo",
+      "keywords": [
+        "切换到",
+        "to model"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AutoSwitchPanel.vue",
+          "line": 312
+        }
+      ]
+    },
+    {
+      "id": "model.context.memoryTools",
+      "domain": "model",
+      "page": "model.context",
+      "group": "memory",
+      "groupLabel": "记忆",
+      "labelKey": "omp.memoryToggle",
+      "keywords": [
+        "记忆工具",
+        "memory",
+        "禁用记忆"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "dualSource": "config.yml memory.backend",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1257
+        }
+      ]
+    },
+    {
+      "id": "model.context.files",
+      "domain": "model",
+      "page": "model.context",
+      "group": "files",
+      "groupLabel": "上下文文件",
+      "labelKey": "omp.settingsContextFiles",
+      "keywords": [
+        "上下文文件",
+        "context files",
+        "agents md"
+      ],
+      "storage": "native",
+      "kind": "panel"
+    },
+    {
+      "id": "model.prompts.prompts",
+      "domain": "model",
+      "page": "model.prompts",
+      "group": "prompts",
+      "groupLabel": "提示词",
+      "labelKey": "omp.settingsPrompts",
+      "keywords": [
+        "提示词",
+        "prompts",
+        "prompt 管理"
+      ],
+      "storage": "localStorage",
+      "kind": "panel"
+    },
+    {
+      "id": "model.prompts.personas",
+      "domain": "model",
+      "page": "model.prompts",
+      "group": "personas",
+      "groupLabel": "人格",
+      "labelKey": "omp.personaPanelTitle",
+      "keywords": [
+        "人格",
+        "persona",
+        "角色"
+      ],
+      "storage": "localStorage",
+      "kind": "panel"
+    },
+    {
+      "id": "model.compaction.thresholds",
+      "domain": "model",
+      "page": "model.compaction",
+      "group": "compaction",
+      "groupLabel": "压缩",
+      "labelKey": "omp.compactSettingsLabel",
+      "keywords": [
+        "压缩阈值",
+        "compaction",
+        "context threshold"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "dualSource": "config.yml compaction.modelThresholds",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1469
+        }
+      ]
+    },
+    {
+      "id": "extensions.mcp.servers",
+      "domain": "extensions",
+      "page": "extensions.mcp",
+      "group": "servers",
+      "groupLabel": "MCP 服务器",
+      "labelKey": "omp.settingsMcp",
+      "keywords": [
+        "mcp",
+        "mcp 服务器",
+        "model context protocol"
+      ],
+      "storage": "mcp.json",
+      "kind": "panel",
+      "origins": [
+        {
+          "file": "src/views/settings/components/McpPanel.vue",
+          "line": 258
+        }
+      ]
+    },
+    {
+      "id": "extensions.skills.list",
+      "domain": "extensions",
+      "page": "extensions.skills",
+      "group": "skills",
+      "groupLabel": "技能",
+      "labelKey": "omp.settingsSkills",
+      "keywords": [
+        "技能",
+        "skills",
+        "skill"
+      ],
+      "storage": "native",
+      "kind": "panel",
+      "origins": [
+        {
+          "file": "src/views/settings/components/SkillsPanel.vue",
+          "line": 209
+        }
+      ]
+    },
+    {
+      "id": "extensions.plugins.list",
+      "domain": "extensions",
+      "page": "extensions.plugins",
+      "group": "plugins",
+      "groupLabel": "插件",
+      "labelKey": "omp.settingsPlugins",
+      "keywords": [
+        "插件",
+        "plugins",
+        "扩展"
+      ],
+      "storage": "native",
+      "kind": "panel",
+      "origins": [
+        {
+          "file": "src/views/settings/components/PluginsPanel.vue",
+          "line": 2128
+        }
+      ]
+    },
+    {
+      "id": "extensions.commands.list",
+      "domain": "extensions",
+      "page": "extensions.commands",
+      "group": "commands",
+      "groupLabel": "斜杠命令",
+      "labelKey": "omp.settingsCommands",
+      "keywords": [
+        "斜杠命令",
+        "commands",
+        "命令"
+      ],
+      "storage": "native",
+      "kind": "panel",
+      "origins": [
+        {
+          "file": "src/views/settings/components/CommandsPanel.vue",
+          "line": 128
+        }
+      ]
+    },
+    {
+      "id": "extensions.commands.hooks",
+      "domain": "extensions",
+      "page": "extensions.commands",
+      "group": "hooks",
+      "groupLabel": "钩子",
+      "labelKey": "omp.settingsHooks",
+      "keywords": [
+        "钩子",
+        "hooks",
+        "pre",
+        "post"
+      ],
+      "storage": "native",
+      "kind": "panel",
+      "origins": [
+        {
+          "file": "src/views/settings/components/HooksPanel.vue",
+          "line": 122
+        }
+      ]
+    },
+    {
+      "id": "extensions.tools.list",
+      "domain": "extensions",
+      "page": "extensions.tools",
+      "group": "tools",
+      "groupLabel": "工具",
+      "labelKey": "omp.settingsTools",
+      "keywords": [
+        "自定义工具",
+        "tools",
+        "工具"
+      ],
+      "storage": "native",
+      "kind": "panel",
+      "origins": [
+        {
+          "file": "src/views/settings/components/ToolsPanel.vue",
+          "line": 139
+        }
+      ]
+    },
+    {
+      "id": "extensions.subagents.list",
+      "domain": "extensions",
+      "page": "extensions.subagents",
+      "group": "subagents",
+      "groupLabel": "子智能体",
+      "labelKey": "omp.settingsSubagents",
+      "keywords": [
+        "子智能体",
+        "subagents",
+        "子代理"
+      ],
+      "storage": "native",
+      "kind": "panel",
+      "origins": [
+        {
+          "file": "src/views/settings/components/SubagentsPanel.vue",
+          "line": 325
+        }
+      ]
+    },
+    {
+      "id": "workspace.projects.list",
+      "domain": "workspace",
+      "page": "workspace.projects",
+      "group": "projects",
+      "groupLabel": "项目",
+      "labelKey": "omp.settingsProjects",
+      "keywords": [
+        "项目",
+        "projects",
+        "工程"
+      ],
+      "storage": "state.json",
+      "kind": "panel"
+    },
+    {
+      "id": "workspace.terminal.fontAuto",
+      "domain": "workspace",
+      "page": "workspace.terminal",
+      "group": "font",
+      "groupLabel": "字体",
+      "labelKey": "omp.terminalFontAuto",
+      "keywords": [
+        "自动探测字体",
+        "auto font"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TerminalPanel.vue",
+          "line": 116
+        }
+      ]
+    },
+    {
+      "id": "workspace.terminal.fontFamily",
+      "domain": "workspace",
+      "page": "workspace.terminal",
+      "group": "font",
+      "groupLabel": "字体",
+      "labelKey": "omp.terminalFontFamily",
+      "keywords": [
+        "等宽字体",
+        "monospace font"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TerminalPanel.vue",
+          "line": 130
+        }
+      ]
+    },
+    {
+      "id": "workspace.terminal.fontSize",
+      "domain": "workspace",
+      "page": "workspace.terminal",
+      "group": "font",
+      "groupLabel": "字体",
+      "labelKey": "omp.terminalFontSize",
+      "keywords": [
+        "字号",
+        "font size"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TerminalPanel.vue",
+          "line": 139
+        }
+      ]
+    },
+    {
+      "id": "workspace.terminal.cursorStyle",
+      "domain": "workspace",
+      "page": "workspace.terminal",
+      "group": "cursor",
+      "groupLabel": "光标",
+      "labelKey": "omp.terminalCursorStyle",
+      "keywords": [
+        "光标样式",
+        "cursor style"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Segmented",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TerminalPanel.vue",
+          "line": 156
+        }
+      ]
+    },
+    {
+      "id": "workspace.terminal.cursorBlink",
+      "domain": "workspace",
+      "page": "workspace.terminal",
+      "group": "cursor",
+      "groupLabel": "光标",
+      "labelKey": "omp.terminalCursorBlink",
+      "keywords": [
+        "光标闪烁",
+        "cursor blink"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TerminalPanel.vue",
+          "line": 164
+        }
+      ]
+    },
+    {
+      "id": "workspace.terminal.lineHeight",
+      "domain": "workspace",
+      "page": "workspace.terminal",
+      "group": "layout",
+      "groupLabel": "布局",
+      "labelKey": "omp.terminalLineHeight",
+      "keywords": [
+        "行高",
+        "line height"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TerminalPanel.vue",
+          "line": 174
+        }
+      ]
+    },
+    {
+      "id": "workspace.terminal.letterSpacing",
+      "domain": "workspace",
+      "page": "workspace.terminal",
+      "group": "layout",
+      "groupLabel": "布局",
+      "labelKey": "omp.terminalLetterSpacing",
+      "keywords": [
+        "字间距",
+        "letter spacing"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TerminalPanel.vue",
+          "line": 178
+        }
+      ]
+    },
+    {
+      "id": "workspace.terminal.bgOpacity",
+      "domain": "workspace",
+      "page": "workspace.terminal",
+      "group": "layout",
+      "groupLabel": "布局",
+      "labelKey": "omp.terminalBgOpacity",
+      "keywords": [
+        "背景不透明度",
+        "background opacity"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TerminalPanel.vue",
+          "line": 182
+        }
+      ]
+    },
+    {
+      "id": "workspace.terminal.scrollback",
+      "domain": "workspace",
+      "page": "workspace.terminal",
+      "group": "behavior",
+      "groupLabel": "行为",
+      "labelKey": "omp.terminalScrollbackLabel",
+      "keywords": [
+        "回滚行数",
+        "scrollback"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "NumberField",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TerminalPanel.vue",
+          "line": 192
+        }
+      ]
+    },
+    {
+      "id": "workspace.terminal.shell",
+      "domain": "workspace",
+      "page": "workspace.terminal",
+      "group": "behavior",
+      "groupLabel": "行为",
+      "labelKey": "omp.terminalShellLabel",
+      "keywords": [
+        "shell 路径",
+        "shell path",
+        "终端"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Input",
+      "origins": [
+        {
+          "file": "src/views/settings/components/TerminalPanel.vue",
+          "line": 202
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteDev.host",
+      "domain": "workspace",
+      "page": "workspace.remoteDev",
+      "group": "hosts",
+      "groupLabel": "远程主机",
+      "labelKey": "omp.remoteDev.host",
+      "keywords": [
+        "远程主机",
+        "remote host",
+        "ssh"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteHostsPanel.vue",
+          "line": 215
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteDev.importSsh",
+      "domain": "workspace",
+      "page": "workspace.remoteDev",
+      "group": "hosts",
+      "groupLabel": "远程主机",
+      "labelKey": "omp.remoteDev.importSsh",
+      "keywords": [
+        "从 ssh 配置导入",
+        "import ssh"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteHostsPanel.vue",
+          "line": 230
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteDev.name",
+      "domain": "workspace",
+      "page": "workspace.remoteDev",
+      "group": "editor",
+      "groupLabel": "主机信息",
+      "labelKey": "omp.remoteDev.name",
+      "keywords": [
+        "主机名称",
+        "host name"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Input",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteHostsPanel.vue",
+          "line": 233
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteDev.address",
+      "domain": "workspace",
+      "page": "workspace.remoteDev",
+      "group": "editor",
+      "groupLabel": "主机信息",
+      "labelKey": "omp.remoteDev.address",
+      "keywords": [
+        "主机地址",
+        "host address"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Input",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteHostsPanel.vue",
+          "line": 234
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteDev.port",
+      "domain": "workspace",
+      "page": "workspace.remoteDev",
+      "group": "editor",
+      "groupLabel": "主机信息",
+      "labelKey": "omp.remoteDev.port",
+      "keywords": [
+        "端口",
+        "port"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Input",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteHostsPanel.vue",
+          "line": 235
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteDev.user",
+      "domain": "workspace",
+      "page": "workspace.remoteDev",
+      "group": "editor",
+      "groupLabel": "主机信息",
+      "labelKey": "omp.remoteDev.user",
+      "keywords": [
+        "用户名",
+        "user"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Input",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteHostsPanel.vue",
+          "line": 236
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteDev.key",
+      "domain": "workspace",
+      "page": "workspace.remoteDev",
+      "group": "editor",
+      "groupLabel": "主机信息",
+      "labelKey": "omp.remoteDev.key",
+      "keywords": [
+        "私钥路径",
+        "private key"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteHostsPanel.vue",
+          "line": 237
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.file",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "file",
+      "groupLabel": "配置文件",
+      "labelKey": "omp.configFileLabel",
+      "keywords": [
+        "配置文件",
+        "config file",
+        "config.yml"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 354
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.project",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "file",
+      "groupLabel": "配置文件",
+      "labelKey": "omp.configProjectLabel",
+      "keywords": [
+        "项目配置",
+        "project config"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 370
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.roleStorage",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "file",
+      "groupLabel": "配置文件",
+      "labelKey": "omp.configRoleStorage",
+      "keywords": [
+        "角色写入位置",
+        "role storage"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 384
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.themeDark",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "theme",
+      "groupLabel": "主题",
+      "labelKey": "omp.configThemeDark",
+      "keywords": [
+        "暗色主题",
+        "dark theme"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 421
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.themeLight",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "theme",
+      "groupLabel": "主题",
+      "labelKey": "omp.configThemeLight",
+      "keywords": [
+        "亮色主题",
+        "light theme"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 427
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.symbolPreset",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "theme",
+      "groupLabel": "主题",
+      "labelKey": "omp.configSymbolPreset",
+      "keywords": [
+        "图标预设",
+        "symbol preset"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 433
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.memoryBackend",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "memory",
+      "groupLabel": "记忆",
+      "labelKey": "omp.configMemoryBackend",
+      "keywords": [
+        "记忆后端",
+        "memory backend"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 445
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.approvalMode",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "approval",
+      "groupLabel": "工具审批",
+      "labelKey": "omp.configApprovalMode",
+      "keywords": [
+        "工具审批",
+        "approval mode",
+        "权限"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "dualSource": "config.yml approvalMode",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 453
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.marketAutoUpdate",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "update",
+      "groupLabel": "更新",
+      "labelKey": "omp.configMarketAutoUpdate",
+      "keywords": [
+        "插件自动更新",
+        "market auto update"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 464
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.startupQuiet",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "startup",
+      "groupLabel": "启动",
+      "labelKey": "omp.configStartupQuiet",
+      "keywords": [
+        "静默启动",
+        "quiet startup"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 478
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.startupSplash",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "startup",
+      "groupLabel": "启动",
+      "labelKey": "omp.configStartupSplash",
+      "keywords": [
+        "启动动画",
+        "startup splash"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 484
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.updateAuto",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "update",
+      "groupLabel": "更新",
+      "labelKey": "omp.configUpdateAuto",
+      "keywords": [
+        "omp 后台自动更新",
+        "auto update"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 492
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.taskConcurrency",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "tasks",
+      "groupLabel": "子智能体",
+      "labelKey": "omp.configTaskConcurrency",
+      "keywords": [
+        "子智能体并发",
+        "task concurrency"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "NumberField",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 505
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.taskPerCallModel",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "tasks",
+      "groupLabel": "子智能体",
+      "labelKey": "omp.configTaskPerCallModel",
+      "keywords": [
+        "子智能体单模型",
+        "per call model"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 521
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.taskMaxEffort",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "tasks",
+      "groupLabel": "子智能体",
+      "labelKey": "omp.configTaskMaxEffort",
+      "keywords": [
+        "思考档位上限",
+        "max effort"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 531
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.hindsightScope",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "memory",
+      "groupLabel": "记忆",
+      "labelKey": "omp.configHindsightGlobalScope",
+      "keywords": [
+        "记忆全局作用域",
+        "global scope"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 542
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.btwInject",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "tools",
+      "groupLabel": "工具",
+      "labelKey": "omp.configBtwInject",
+      "keywords": [
+        "侧问可注入主会话",
+        "btw inject"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 550
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.predictionAlternatives",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "tools",
+      "groupLabel": "工具",
+      "labelKey": "omp.configPredictionAlternatives",
+      "keywords": [
+        "输入预测多候选",
+        "prediction alternatives"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 558
+        }
+      ]
+    },
+    {
+      "id": "workspace.ompConfig.webSearch",
+      "domain": "workspace",
+      "page": "workspace.ompConfig",
+      "group": "tools",
+      "groupLabel": "工具",
+      "labelKey": "omp.configWebSearchEnabled",
+      "keywords": [
+        "网页搜索工具",
+        "web search"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 572
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.relayUrl",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "relay",
+      "groupLabel": "远程服务",
+      "labelKey": "omp.remoteRelayUrl",
+      "keywords": [
+        "远程服务地址",
+        "relay url",
+        "远程地址"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 563
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.secret",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "relay",
+      "groupLabel": "远程服务",
+      "labelKey": "omp.remoteDeviceSecret",
+      "keywords": [
+        "注册码",
+        "registration code"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 584
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.enroll",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "relay",
+      "groupLabel": "远程服务",
+      "labelKey": "omp.remoteEnrollment",
+      "keywords": [
+        "设备登记",
+        "enrollment"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 623
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.codeMode",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "relay",
+      "groupLabel": "远程服务",
+      "labelKey": "omp.remoteCodeMode",
+      "keywords": [
+        "验证码",
+        "verification code"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 640
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.roomOptions",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "relay",
+      "groupLabel": "远程服务",
+      "labelKey": "omp.remoteRoomOptions",
+      "keywords": [
+        "房间选项",
+        "room options"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 670
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.modelsSync",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "sync",
+      "groupLabel": "同步",
+      "labelKey": "omp.remoteModelsSyncEnabled",
+      "keywords": [
+        "模型同步",
+        "models sync"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 716
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.modelsSyncKey",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "sync",
+      "groupLabel": "同步",
+      "labelKey": "omp.remoteModelsSyncKey",
+      "keywords": [
+        "同步密钥",
+        "sync key"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 735
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.modelsSyncLast",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "sync",
+      "groupLabel": "同步",
+      "labelKey": "omp.remoteModelsSyncLast",
+      "keywords": [
+        "上次同步",
+        "last sync"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 769
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.sessionSync",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "sync",
+      "groupLabel": "同步",
+      "labelKey": "omp.sessionSyncEnabled",
+      "keywords": [
+        "会话同步",
+        "session sync"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 792
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.sessionSyncKey",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "sync",
+      "groupLabel": "同步",
+      "labelKey": "omp.sessionSyncKey",
+      "keywords": [
+        "同步密钥",
+        "sync key"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 810
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.sessionSyncAuto",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "sync",
+      "groupLabel": "同步",
+      "labelKey": "omp.sessionSyncAuto",
+      "keywords": [
+        "自动同步",
+        "auto sync"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 843
+        }
+      ]
+    },
+    {
+      "id": "workspace.remoteAccess.sessionSyncNow",
+      "domain": "workspace",
+      "page": "workspace.remoteAccess",
+      "group": "sync",
+      "groupLabel": "同步",
+      "labelKey": "omp.sessionSyncAction",
+      "keywords": [
+        "手动同步",
+        "sync now"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/components/RemoteControlPanel.vue",
+          "line": 868
+        }
+      ]
+    },
+    {
+      "id": "data.usage.overview",
+      "domain": "data",
+      "page": "data.usage",
+      "group": "usage",
+      "groupLabel": "用量",
+      "labelKey": "omp.settingsUsage",
+      "keywords": [
+        "用量统计",
+        "usage",
+        "token 统计",
+        "今日用量"
+      ],
+      "storage": "native",
+      "kind": "panel"
+    },
+    {
+      "id": "data.recycle.enabled",
+      "domain": "data",
+      "page": "data.recycle",
+      "group": "recycle",
+      "groupLabel": "回收站",
+      "labelKey": "omp.recycleBinEnabledLabel",
+      "keywords": [
+        "回收站",
+        "recycle bin",
+        "归档"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1268
+        }
+      ]
+    },
+    {
+      "id": "data.recycle.retention",
+      "domain": "data",
+      "page": "data.recycle",
+      "group": "recycle",
+      "groupLabel": "回收站",
+      "labelKey": "omp.recycleRetentionLabel",
+      "keywords": [
+        "保留时长",
+        "retention"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1277
+        }
+      ]
+    },
+    {
+      "id": "data.recycle.autoArchive",
+      "domain": "data",
+      "page": "data.recycle",
+      "group": "recycle",
+      "groupLabel": "回收站",
+      "labelKey": "omp.autoArchiveToggle",
+      "keywords": [
+        "自动归档",
+        "auto archive"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1320
+        }
+      ]
+    },
+    {
+      "id": "data.recycle.autoArchiveIdle",
+      "domain": "data",
+      "page": "data.recycle",
+      "group": "recycle",
+      "groupLabel": "回收站",
+      "labelKey": "omp.autoArchiveIdleLabel",
+      "keywords": [
+        "闲置周期",
+        "idle period"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1329
+        }
+      ]
+    },
+    {
+      "id": "data.recycle.promptHistory",
+      "domain": "data",
+      "page": "data.recycle",
+      "group": "recycle",
+      "groupLabel": "回收站",
+      "labelKey": "omp.promptHistoryLabel",
+      "keywords": [
+        "提问历史",
+        "prompt history",
+        "历史条数"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1479
+        }
+      ]
+    },
+    {
+      "id": "data.configDir.location",
+      "domain": "data",
+      "page": "data.configDir",
+      "group": "configDir",
+      "groupLabel": "配置目录",
+      "labelKey": "omp.configDirLabel",
+      "keywords": [
+        "存储位置",
+        "config dir",
+        "配置目录"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Button",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1105
+        }
+      ]
+    },
+    {
+      "id": "data.appControl.enabled",
+      "domain": "data",
+      "page": "data.appControl",
+      "group": "control",
+      "groupLabel": "接口开关",
+      "labelKey": "omp.appControlEnabled",
+      "keywords": [
+        "应用控制接口",
+        "app control"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AppControlPanel.vue",
+          "line": 132
+        }
+      ]
+    },
+    {
+      "id": "data.appControl.write",
+      "domain": "data",
+      "page": "data.appControl",
+      "group": "control",
+      "groupLabel": "接口开关",
+      "labelKey": "omp.appControlWrite",
+      "keywords": [
+        "允许写操作",
+        "write permission"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AppControlPanel.vue",
+          "line": 145
+        }
+      ]
+    },
+    {
+      "id": "data.appControl.admin",
+      "domain": "data",
+      "page": "data.appControl",
+      "group": "control",
+      "groupLabel": "接口开关",
+      "labelKey": "omp.appControlAdmin",
+      "keywords": [
+        "允许系统级动作",
+        "admin action"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AppControlPanel.vue",
+          "line": 159
+        }
+      ]
+    },
+    {
+      "id": "data.appControl.source",
+      "domain": "data",
+      "page": "data.appControl",
+      "group": "state",
+      "groupLabel": "运行状态",
+      "labelKey": "omp.appControlSource",
+      "keywords": [
+        "真相来源",
+        "source of truth"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AppControlPanel.vue",
+          "line": 178
+        }
+      ]
+    },
+    {
+      "id": "data.appControl.dir",
+      "domain": "data",
+      "page": "data.appControl",
+      "group": "state",
+      "groupLabel": "运行状态",
+      "labelKey": "omp.appControlDir",
+      "keywords": [
+        "状态目录",
+        "state dir"
+      ],
+      "storage": "state.json",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/components/AppControlPanel.vue",
+          "line": 182
+        }
+      ]
+    },
+    {
+      "id": "data.about.framework",
+      "domain": "data",
+      "page": "data.about",
+      "group": "about",
+      "groupLabel": "关于",
+      "labelKey": "omp.frameworkLabel",
+      "keywords": [
+        "界面框架",
+        "framework",
+        "myui"
+      ],
+      "storage": "native",
+      "kind": "field",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1947
+        }
+      ]
+    }
+  ]
+}

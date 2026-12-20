@@ -23,6 +23,7 @@ mod context_files;
 mod crash_marker;
 mod cross_session;
 mod desktop_activity;
+mod desktop_notice;
 mod desktop_sessions;
 mod engine_caps;
 mod evolution;
@@ -51,6 +52,7 @@ mod omp_config;
 mod omp_config_dir;
 mod omp_env;
 mod omp_session_timeline;
+mod overlay_window;
 mod openrouter;
 mod path_guard;
 mod perf;
@@ -201,6 +203,15 @@ pub fn run() {
                     visibility::hide(window.app_handle(), "main");
                 }
             }
+            // 主窗口跨屏移动 / DPI 变化：记住它所在显示器，供最小化后的桌面提醒窗定位
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+                )
+            {
+                overlay_window::record_main_monitor(window.app_handle());
+            }
         })
         .setup(|app| {
             // 日志设置先加载：保留天数要在下面的首轮巡检之前生效
@@ -308,6 +319,8 @@ pub fn run() {
                     log::info!("屏幕小于 {MAIN_WINDOW_WIDTH}×{MAIN_WINDOW_HEIGHT}：窗口最大化铺满");
                     let _ = window.maximize();
                 }
+                // 记住主窗口所在显示器：桌面提醒窗跟随主窗口所在屏
+                overlay_window::record_main_monitor(app.handle());
             }
 
             // 系统托盘：配额菜单 + tooltip（数据由前端轮询后广播，见 broadcast_quota）
@@ -628,6 +641,11 @@ pub fn run() {
                 desktop_activity::desktop_activity_show,
                 desktop_activity::desktop_activity_latest,
                 desktop_activity::desktop_activity_hide,
+                desktop_notice::desktop_notice_update,
+                desktop_notice::desktop_notice_latest,
+                desktop_notice::desktop_notice_hide,
+                desktop_notice::desktop_notice_open,
+                desktop_notice::desktop_notice_dismiss,
                 float::float_ball_set,
                 pet::pet_set,
                 pet::pet_open_menu,

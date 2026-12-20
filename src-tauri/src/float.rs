@@ -80,7 +80,7 @@ pub(crate) fn watch_dpi(window: &tauri::WebviewWindow, width: f64, height: f64) 
 }
 
 /// 见 build_window 注释：WS_POPUP 化 + 按逻辑尺寸精确重设窗口
-fn compact_style(window: &tauri::WebviewWindow, width: f64, height: f64) {
+pub(crate) fn compact_style(window: &tauri::WebviewWindow, width: f64, height: f64) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::HWND;
@@ -222,7 +222,8 @@ fn watch_transparency(window: &tauri::WebviewWindow) {
             0,
         ) == 0
         {
-            log::warn!("float: 透明窗口子类化挂载失败");
+            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            log::warn!("float: 透明窗口子类化挂载失败（GetLastError={code}）");
         }
     }
 }

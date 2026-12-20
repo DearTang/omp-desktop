@@ -45,6 +45,7 @@ import {
   normalizeErrorCodes,
   resetAutoRetryForTest,
   shouldRetryCode,
+  shouldRetryFailure,
   skipAutoRetryForCurrentFailure,
   syncModelView,
   validateBlockRule,
@@ -102,6 +103,7 @@ function fallbackSession(current: string, ids: string[], provider = 'p'): FakeSe
 function failTurn(session: FakeSession, code: number, at = Date.now(), detail = '') {
   session.state.status.lastRunFailed = true
   session.state.status.lastErrorStatus = code
+  session.state.status.lastErrorFromExtension = false
   session.state.status.lastFailureAt = at
   session.state.status.lastErrorText = detail
   session.state.lastError = detail
@@ -563,6 +565,130 @@ describe('自动重试调度', () => {
     expect(lines[lines.length - 1]?.text).toContain('第 2/3 次')
   })
 
+  it('无状态码的临时网关故障按设定间隔重试', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    settings.retryIntervalSeconds = 2
+    const session = fakeSession()
+    failTurn(session, 0, Date.now(), 'The upstream model service is abnormal or unreachable. Please try again.')
+
+    handleTurnEnd(session, true)
+    expect(session.retryTurn).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(session.retryTurn).toHaveBeenCalledTimes(1)
+    expect(session.state.messages.some((message) => message.text.includes('无状态码'))).toBe(true)
+  })
+
+  it('无状态码的未知错误不重试', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    const session = fakeSession()
+    failTurn(session, 0, Date.now(), 'something odd happened')
+
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(session.retryTurn).not.toHaveBeenCalled()
+  })
+
+  it('无状态码临时故障仍受开关与拦截规则约束', async () => {
+    const settings = useOmpSettingsStore()
+    const detail = 'The upstream model service is abnormal or unreachable. Please try again.'
+    const session = fakeSession()
+    failTurn(session, 0, Date.now(), detail)
+
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(session.retryTurn).not.toHaveBeenCalled()
+
+    settings.autoRetryEnabled = true
+    settings.retryBlockRules = ['abnormal or unreachable']
+    const blocked = fakeSession('tab-2')
+    failTurn(blocked, 0, Date.now(), detail)
+    handleTurnEnd(blocked, true)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(blocked.retryTurn).not.toHaveBeenCalled()
+    expect(blocked.state.messages.some((message) => message.text.includes('无状态码'))).toBe(true)
+  })
+
+  it('统一判定：有码按清单，无码只认临时故障', () => {
+    expect(shouldRetryFailure(429, '', [429])).toBe(true)
+    expect(shouldRetryFailure(500, 'server error', [429])).toBe(false)
+    expect(shouldRetryFailure(0, 'The upstream model service is abnormal or unreachable. Please try again.', [429])).toBe(true)
+    expect(shouldRetryFailure(0, 'connect ECONNREFUSED 127.0.0.1', [429])).toBe(false)
+    expect(shouldRetryFailure(0, 'something odd happened', [429])).toBe(false)
+  })
+
+  it('扩展错误即使命中临时故障文案也不重试、不接管', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    settings.retryIntervalSeconds = 1
+    const detail = 'The upstream model service is abnormal or unreachable. Please try again.'
+    const session = fakeSession()
+    attachAutoRetry(session)
+
+    applyFrame(session.state, { type: 'extension_error', message: detail })
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(session.retryTurn).not.toHaveBeenCalled()
+    expect(session.shouldTakeOverEngineRetry?.()).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(1)
+    applyFrame(session.state, {
+      type: 'message_end',
+      message: {
+        id: 'model-failure',
+        role: 'assistant',
+        content: [],
+        stopReason: 'error',
+        errorStatus: 0,
+        errorMessage: detail,
+      },
+    })
+    expect(session.state.status.lastErrorFromExtension).toBe(false)
+    expect(session.shouldTakeOverEngineRetry?.()).toBe(true)
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(session.retryTurn).toHaveBeenCalledTimes(1)
+  })
+
+  it('扩展错误撤销上一轮待执行重试，随后模型失败从新预算开始', async () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    settings.retryIntervalSeconds = 1
+    const session = fakeSession()
+    attachAutoRetry(session)
+
+    failTurn(session, 429, Date.now(), 'rate limited')
+    handleTurnEnd(session, true)
+    applyFrame(session.state, { type: 'extension_error', message: 'upstream model service is abnormal or unreachable' })
+    session.state.status.lastFailureAt = 2_000
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(session.retryTurn).not.toHaveBeenCalled()
+
+    failTurn(session, 0, 2_000, 'The upstream model service is abnormal or unreachable. Please try again.')
+    handleTurnEnd(session, true)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(session.retryTurn).toHaveBeenCalledTimes(1)
+  })
+
+  it('无状态码临时网关故障与清单内错误码一样接管引擎重试', () => {
+    const settings = useOmpSettingsStore()
+    settings.autoRetryEnabled = true
+    settings.retryErrorCodes = [429]
+    const session = fakeSession()
+    attachAutoRetry(session)
+
+    failTurn(session, 0, Date.now(), 'The upstream model service is abnormal or unreachable. Please try again.')
+    expect(session.shouldTakeOverEngineRetry?.()).toBe(true)
+    failTurn(session, 0, Date.now(), 'something odd happened')
+    expect(session.shouldTakeOverEngineRetry?.()).toBe(false)
+  })
+
   it('接管判定：只对清单内错误码、非镜像会话成立', () => {
     const settings = useOmpSettingsStore()
     settings.autoRetryEnabled = true
@@ -1014,16 +1140,14 @@ describe('自动降级到偏好模型', () => {
     attachAutoRetry(session)
     session.retryTurn.mockResolvedValue(false)
 
-    failTurn(
-      session,
-      0,
-      1000,
-      "Couldn't connect to 127.0.0.1:3425 (connection refused). Check that the server is running and reachable.",
-    )
+    const detail = "Couldn't connect to 127.0.0.1:3425 (connection refused). Check that the server is running and reachable."
+    failTurn(session, 0, 1000, detail)
     handleTurnEnd(session, true)
     await vi.advanceTimersByTimeAsync(60)
 
     expect(session.setModel).toHaveBeenCalledWith('p/b')
+    // 降级后的续跑会调用 retryTurn，但原模型不应先排自动重试
+    expect(session.state.messages.some((message) => message.text.includes('自动重试（第'))).toBe(false)
   })
 
   it('网络失败但降级开关关闭：不切模型也不排重试', async () => {
@@ -1031,11 +1155,7 @@ describe('自动降级到偏好模型', () => {
     settings.autoRetryEnabled = true
     settings.autoRetryModelFallback = false
     settings.retryErrorCodes = [429]
-    settings.modelChoiceStats = {
-      'p/a': { count: 5, lastAt: 1 },
-      'p/b': { count: 1, lastAt: 1 },
-    }
-    const session = fallbackSession('p/a', ['a', 'b'])
+    const session = fakeSession()
 
     failTurn(session, 0, 1000, 'connect ECONNREFUSED 127.0.0.1:3425')
     handleTurnEnd(session, true)

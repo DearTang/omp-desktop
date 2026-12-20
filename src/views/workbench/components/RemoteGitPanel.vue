@@ -3,8 +3,10 @@
 import { computed, ref, watch } from 'vue'
 import { MyAlert, MyButton, MyIcon } from '@/components/MyUI'
 import { useLocale } from '@/composables/useLocale'
+import type { GitDiffResult } from '@/api/omp/types'
 import { remoteGitDiff, remoteGitStatus, sameRemoteScope, type RemoteFileScope } from '@/services/omp/remote-dev'
 import { toRepoRelativePath, toWorkspaceRelative } from '@/services/omp/git-workspace'
+import GitDiffView from './GitDiffView.vue'
 
 const props = defineProps<{ scope: RemoteFileScope; preselectPath?: string }>()
 const { t } = useLocale()
@@ -12,10 +14,18 @@ const status = ref<Awaited<ReturnType<typeof remoteGitStatus>> | null>(null)
 const diff = ref('')
 const selected = ref('')
 const loading = ref(false)
+const diffLoading = ref(false)
 const error = ref('')
 const truncated = ref(false)
 let statusSeq = 0
 let diffSeq = 0
+
+/** 远程 diff 与本地共用 GitDiffView 渲染（行号 + 行级着色 + 语法高亮） */
+const diffResult = computed<GitDiffResult | null>(() =>
+  diff.value
+    ? { path: selected.value, availability: 'patch', patch: diff.value, added: 0, removed: 0, summary: '' }
+    : null,
+)
 
 async function refresh(): Promise<void> {
   const scope = props.scope
@@ -51,6 +61,7 @@ async function openDiff(path: string): Promise<void> {
   diff.value = ''
   truncated.value = false
   error.value = ''
+  diffLoading.value = true
   try {
     const repoPath = status.value ? toRepoRelativePath(status.value.repoRoot, scope.workspace, path) : path
     // 未跟踪文件也必须请求：后端会为它补 untracked 内容为 patch。
@@ -60,6 +71,8 @@ async function openDiff(path: string): Promise<void> {
     truncated.value = result.truncated
   } catch (cause) {
     if (seq === diffSeq && sameRemoteScope(scope, props.scope)) error.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (seq === diffSeq) diffLoading.value = false
   }
 }
 
@@ -100,7 +113,9 @@ watch(
         </li>
         <li v-if="!changes.length && !loading" class="remote-git-empty">{{ t('omp.gitNoChanges') }}</li>
       </ul>
-      <pre v-if="diff" class="remote-git-diff">{{ diff }}</pre>
+      <div v-if="selected" class="remote-git-diff">
+        <GitDiffView :loading="diffLoading" :diff="diffResult" error="" :path="selected" :read-only="true" />
+      </div>
       <p v-if="truncated" class="remote-git-note">{{ t('omp.fileViewTruncated') }}</p>
     </div>
   </div>
@@ -113,7 +128,7 @@ watch(
 .remote-git-body { display: grid; grid-template-columns: minmax(140px, 35%) 1fr; gap: $space-2; min-height: 0; flex: 1; }
 .remote-git-list { list-style: none; margin: 0; padding: 0; overflow: auto; border: 1px solid var(--border-color); border-radius: $radius-md; }
 .remote-git-list button { display: flex; flex-direction: column; gap: 2px; width: 100%; padding: $space-2; border: 0; background: transparent; color: var(--text-primary); text-align: left; cursor: pointer; span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } small { color: var(--text-secondary); } &.active { background: var(--fill-hover); } }
-.remote-git-diff { margin: 0; padding: $space-2; overflow: auto; border: 1px solid var(--glass-border); border-radius: $radius-md; background: rgb(13 17 23 / 0.82); color: #d1d5da; font: $fs-xs/1.6 $font-mono; white-space: pre; }
+.remote-git-diff { min-height: 0; overflow: auto; }
 .remote-git-empty { padding: $space-4; text-align: center; color: var(--text-secondary); }
 .remote-git-note { color: var(--text-secondary); font-size: $fs-xs; }
 </style>

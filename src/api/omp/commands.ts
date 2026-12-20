@@ -129,6 +129,8 @@ import type {
 export interface AgentStartOptions {
   tabId: string
   cwd: string
+  /** 源项目配置发现路径；仅用于项目级配置，不改变实际工作目录 */
+  projectPath?: string
   model?: string
   resume?: string
   thinking?: string
@@ -1803,8 +1805,8 @@ export function gitWorktreeCreate(
 }
 
 /** 删除 worktree（路径必须在 ~/.omp/wt 内，Rust 侧强校验） */
-export function gitWorktreeRemove(cwd: string | undefined, path: string): Promise<GitCommandOutput> {
-  return invokeCommand<GitCommandOutput>('git_worktree_remove', { cwd: cwd || null, path })
+export function gitWorktreeRemove(cwd: string | undefined, path: string, force = false): Promise<GitCommandOutput> {
+  return invokeCommand<GitCommandOutput>('git_worktree_remove', { cwd: cwd || null, path, force })
 }
 
 /** 合并 / 变基 / 冲突续作的动作；continue 与 abort 由 Rust 依据仓库标记决定走 merge 还是 rebase */

@@ -591,6 +591,8 @@ export interface AgentStatus {
   lastRunFailed: boolean
   /** 失败回合的错误码（omp errorStatus，缺省从 errorMessage 解析）：自动重试的匹配依据，0 = 未识别 */
   lastErrorStatus: number
+  /** 扩展错误的错误码为 0，但临时故障文本判定只适用于模型请求 */
+  lastErrorFromExtension: boolean
   /** 失败发生在哪个回合结束（客户端时钟 ms）：自动重试据此判定「这条失败是否已处理过」，0 = 未失败过 */
   lastFailureAt: number
   /**
@@ -842,6 +844,7 @@ export function createTranscriptState(): TranscriptState {
       sessionStatsReady: false,
       lastRunFailed: false,
       lastErrorStatus: 0,
+      lastErrorFromExtension: false,
       lastFailureAt: 0,
       lastErrorText: '',
       queuedMessageCount: 0,
@@ -3076,10 +3079,12 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
     case 'extension_error': {
       state.lastError = str(frame, 'error', 'message', 'content') || '扩展执行出错'
       state.status.lastRunFailed = true
-      // 失败三件套同批刷新：extension_error 帧不带结构化错误码（置 0，自动重试对 0 不动作），
+      // 失败三件套同批刷新：extension_error 帧不带结构化错误码，
+      // 扩展错误不属于模型请求，即使报文命中临时故障特征也不应重试（统一判定只用于模型失败），
       // 但时刻与原文必须属于本次失败——否则 agent_end 收尾时会沿用上一轮模型失败的
       // 旧码与旧报文，拦截规则拿旧文本误判、错误码命中时还会对扩展错误回合安排 /retry
       state.status.lastErrorStatus = 0
+      state.status.lastErrorFromExtension = true
       state.status.lastFailureAt = Date.now()
       state.status.lastErrorText = state.lastError
       pushSystem(state, `扩展错误：${state.lastError}`)
@@ -3759,6 +3764,7 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
     state.status.lastRunFailed = true
     // 失败回合的错误码与原文：自动重试按码判定是否重试，并据此组装系统行
     state.status.lastErrorStatus = extractErrorStatus(message)
+    state.status.lastErrorFromExtension = false
     state.status.lastFailureAt = Date.now()
     // 报文先瘦身再落状态：限流类报文内嵌每次都不同的 request_id / retry-after，
     // 不剥掉的话 lastError 每次都「变」，上层按文去重失效 → 同一故障连弹一串 toast
@@ -3790,7 +3796,7 @@ function applyMessageEvent(state: TranscriptState, phase: string, frame: RawFram
 /**
  * 失败回合的错误码：omp 在 assistant message 上直接给 errorStatus（实测 429/402 等为数值 HTTP 码），
  * 拿不到时从 errorMessage 文本兜底解析（形如 "429 Rate limit…" / "(status 429)" / "status 429"）。
- * 返回 0 表示未识别 —— 自动重试对 0 一律不动作，避免把无码错误误当命中。
+ * 返回 0 表示未识别；自动重试另对状态码为 0 的明确传输层/临时网关故障作文本判定。
  */
 export function extractErrorStatus(message: Record<string, unknown>): number {
   const raw = num(message, 'errorStatus', 'error_status', 'statusCode')

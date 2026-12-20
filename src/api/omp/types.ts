@@ -567,7 +567,7 @@ export type TelemetryErrorType =
   | 'TypeError' | 'ReferenceError' | 'SyntaxError' | 'RangeError'
   | 'DOMException' | 'AbortError' | 'Error' | 'unknown'
 export type TelemetryWindowLabel =
-  | 'main' | 'float-panel' | 'float-ball' | 'desktop-pet' | 'desktop-activity' | 'unknown'
+  | 'main' | 'float-panel' | 'float-ball' | 'desktop-pet' | 'desktop-activity' | 'desktop-notice' | 'unknown'
 export type TelemetryResourceKind =
   | 'img' | 'script' | 'link' | 'font' | 'style' | 'media' | 'other' | 'unknown'
 export type TelemetryResourceScheme =
@@ -2220,6 +2220,10 @@ export interface GitBranchEntry {
 /** 一个工作树（Rust git_worktree_list） */
 export interface GitWorktreeEntry {
   path: string
+  /** 有已暂存、未暂存、冲突或未跟踪改动 */
+  dirty: boolean
+  /** 有未跟踪文件；包含在 dirty 中，单独展示避免误删产物 */
+  untracked: boolean
   head: string | null
   /** 检出的本地分支短名；detached / 裸仓库为 null */
   branch: string | null
@@ -2231,7 +2235,7 @@ export interface GitWorktreeEntry {
   prunable: string | null
   /** 主工作树（用户平时打开的检出） */
   isMain: boolean
-  /** 路径在 omp 管理的 ~/.omp/wt 下，允许从这里移除 */
+  /** Git 已登记且路径在 omp 管理的 ~/.omp/wt 下；目录缺失的残留也允许清理 */
   managed: boolean
 }
 

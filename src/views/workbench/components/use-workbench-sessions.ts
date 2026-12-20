@@ -10,7 +10,7 @@ import { projectNameOf, useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { useOmpAutoswitchStore } from '@/stores/modules/omp-autoswitch'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
-import { worktreeOwnerOf } from '@/services/omp/worktree-owners'
+import { projectConfigPathOf } from '@/services/omp/worktree-owners'
 import {
   askToolAppendPrompt,
   challengeGateAppendPrompt,
@@ -55,6 +55,7 @@ import { startAutoCompact, stopAutoCompact } from '@/composables/useAutoCompact'
 import { attachAutoRetry } from '@/services/omp/auto-retry'
 import { attachEmptyTurnResume } from '@/services/omp/empty-turn'
 import { attachDoneNotice } from '@/services/omp/done-notice'
+import { attachSessionNotice } from '@/services/omp/session-notice'
 import { forgetDesktopActivitySession, setDesktopActivitySession } from '@/services/omp/desktop-activity'
 import { attachRunLog, failedRunRecords, INTERRUPTED_REASON, reconcileOnStart, reconcileUnfinishedSessions, rekeyRunLog } from '@/services/omp/session-run-log'
 import { SessionRecovery, awaitTurnStart, type RecoveryRequest } from '@/services/omp/session-recovery'
@@ -751,6 +752,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
   attachEmptyTurnResume(session)
   // 完成提醒：窗口不在前台时出声 + 任务栏闪烁（同样链式包装，保留上面的回调）
   attachDoneNotice(session)
+  // 会话提醒：完成/失败与计划待确认（须在 attachDoneNotice 之后，链式保留它的回调）
+  attachSessionNotice(session)
   // 运行记录：回合开始/结束与异常退出落盘（须在 attachAutoRetry 之后，链式保留它的回调）
   attachRunLog(session, options.taskId)
   if (session instanceof OmpSession && !session.mirrored && !options.remoteHostId) {
@@ -835,6 +838,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 名称快照（侧栏徽标/会话详情）由 store 一并写好，两处同源。
     const persona = options.remoteHostId ? null : resolveSessionPersona(options.taskId, !options.resumeId)
     if (persona) setSessionPersona(options.taskId, persona.id)
+    // worktree 的实际 cwd 不变，但项目级配置与规则归属源项目。
+    const projectPath = projectConfigPathOf(options.workspace)
     // 输出语言偏好 + 本会话挂载的记忆/护栏，都走 omp 的 system prompt 追加通道：
     // 静默注入、每轮持续生效、用户消息零污染。全空时 start 会省掉该 flag。
     // Rust 侧把这段落进文件、命令行只传路径（2026-10-29 起，修 cmd /C 回落
@@ -860,8 +865,8 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
           ['verificationLoop', verificationLoopAppendPrompt(settings.outputLanguage)],
           ['communication', communicationAppendPrompt(settings.outputLanguage)],
           ['richBlocks', richBlocksAppendPrompt(settings.outputLanguage)],
-          ['sessionMemory', sessionMemoryPromptFor(options.taskId, options.workspace, memoryLabel.value)],
-          ['sessionGuard', sessionGuardPromptFor(options.taskId, options.workspace)],
+          ['sessionMemory', sessionMemoryPromptFor(options.taskId, projectPath, memoryLabel.value)],
+          ['sessionGuard', sessionGuardPromptFor(options.taskId, projectPath)],
           // 人格（角色覆盖）：人格整段进系统提示词，只对新会话生效
           ['persona', composePersonaPromptFor(persona, settings.outputLanguage)],
         ]
@@ -888,12 +893,13 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     //
     // 默认集要 await：它读一次 mcp.json（含项目级），拿不到时回落空集
     // （一个都不加载）——静默拉起一堆服务器比不加载危险，见 useMcpDefaultSet。
-    if (!options.remoteHostId && !lean) await mcpDefaultSet.load(options.workspace)
+    if (!options.remoteHostId && !lean) await mcpDefaultSet.load(projectPath)
     if (!options.remoteHostId && !lean && mcpDefaultSet.error.value) {
       toast(t('omp.mcpDefaultSetFailed'), { type: 'warning' })
     }
     await session.start({
       cwd: options.workspace,
+      projectPath,
       remoteHostId: options.remoteHostId,
       remoteWorkspace: options.remoteWorkspace,
       remoteForce: options.remoteForce,
@@ -910,17 +916,17 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       // 项目的附加工作区目录 → omp --add-dir（多根）。只对**新**会话下发：
       // resume 的历史会话根集由 omp 会话文件自己还原，重复下发会让同名目录
       // 在 /dirs 里出现两次。
-      extraDirs: options.resumeId || options.remoteHostId ? undefined : projectsStore.projectExtraDirsOf(options.workspace),
+      extraDirs: options.resumeId || options.remoteHostId ? undefined : projectsStore.projectExtraDirsOf(projectPath),
       // 项目绑定的专家团（白名单 → Rust 反算 `task.disabledAgents`）。
       // 工作树会话按源项目算：绑定记在项目根上，worktree 目录本身不是项目。
       // resume 的会话也要带：overlay 每次启动都重写，不传等于绑定失效。
-      expertAgents: options.remoteHostId ? undefined : projectsStore.projectExpertAgentsOf(worktreeOwnerOf(options.workspace) || options.workspace),
-      mcpAllowed: options.remoteHostId ? undefined : leanArgs ? leanArgs.mcpAllowed : resolveSessionMcpAllowed(options.resumeId ?? '', mcpDefaultSet.defaultSetFor(options.workspace)),
+      expertAgents: options.remoteHostId ? undefined : projectsStore.projectExpertAgentsOf(projectPath),
+      mcpAllowed: options.remoteHostId ? undefined : leanArgs ? leanArgs.mcpAllowed : resolveSessionMcpAllowed(options.resumeId ?? '', mcpDefaultSet.defaultSetFor(projectPath)),
       appendSystemPrompt: injectText,
       // 护栏允许列表：非空时 Rust 把护栏扩展挂进这个进程，越界写入会被真拦下。
       // 文案语言随界面语言走（扩展只输出一种语言的弹窗/拦截原因）。
       // 远程会话不读取本机项目 MCP 名单，也不挂本机路径护栏扩展。
-      guardPaths: options.remoteHostId ? undefined : guardSpawnArg(options.taskId, options.workspace),
+      guardPaths: options.remoteHostId ? undefined : guardSpawnArg(options.taskId, projectPath),
       guardLocale: options.remoteHostId ? undefined : locale.value,
       // 引擎级审批档位：与上面按当前对话模式求的是同一个值（Rust 端写 overlay 并下发 --config）
       approvalMode: options.remoteHostId ? undefined : spawnApprovalMode,
@@ -1478,8 +1484,8 @@ async function applySessionMcpChange(
   if (await canLiveReloadMcp()) {
     try {
       // 与 spawn 时同一口径：默认集 ∪ 本会话打开 − 本会话关闭
-      const allowedSet = resolveSessionMcpAllowed(sessionId, mcpDefaultSet.defaultSetFor(task.workspace))
-      await setSessionMcpOverlay(task.tabId, allowedSet, task.workspace)
+      const allowedSet = resolveSessionMcpAllowed(sessionId, mcpDefaultSet.defaultSetFor(projectConfigPathOf(task.workspace)))
+      await setSessionMcpOverlay(task.tabId, allowedSet, projectConfigPathOf(task.workspace))
       // omp 的 settings 轮询（500ms）+ debounce（200ms）：等新名单落进引擎再触发重连
       await new Promise((resolve) => setTimeout(resolve, MCP_OVERLAY_SETTLE_MS))
       await session.prompt('/mcp reload', 'followUp', undefined, true)

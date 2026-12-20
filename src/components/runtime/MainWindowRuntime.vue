@@ -25,6 +25,12 @@ import AppControlDialog from '@/components/AppControlDialog.vue'
 import OmpInstallGuideDialog from '@/components/OmpInstallGuideDialog/index.vue'
 import TelemetryConsentDialog from '@/components/TelemetryConsentDialog.vue'
 import { uiCarrierSession } from '@/services/omp/session-registry'
+import {
+  dismissSessionNotice,
+  installSessionNoticePresenter,
+  openTaskFromNotice,
+  setNoticeOpenHandler,
+} from '@/services/omp/session-notice'
 
 defineOptions({ name: 'MainWindowRuntime' })
 
@@ -249,6 +255,20 @@ async function installTauriListeners(): Promise<void> {
   )
   // 悬浮面板点星标设主供应商：真源在主窗口的 settings store，面板只回传意图。
   // 改完必须 broadcast()——托盘菜单与悬浮球/面板都只吃广播载荷，不广播就只有设置页变。
+  // 桌面提醒窗（卡片/操作提示）点击与关闭：桌面窗只做显示，队列与路由都在主窗口
+  addRuntimeDisposer(
+    await listen<{ taskId?: unknown; noticeId?: unknown }>('notice://open-task', (event) => {
+      const { taskId, noticeId } = event.payload ?? {}
+      if (typeof noticeId === 'string' && noticeId) dismissSessionNotice(noticeId)
+      if (typeof taskId === 'string' && taskId) openTaskFromNotice(taskId)
+    }),
+  )
+  addRuntimeDisposer(
+    await listen<{ noticeId?: unknown }>('notice://dismiss', (event) => {
+      const noticeId = event.payload?.noticeId
+      if (typeof noticeId === 'string' && noticeId) dismissSessionNotice(noticeId)
+    }),
+  )
   addRuntimeDisposer(
     await listenChannel('quota://set-primary-requested', (payload) => {
       const providerId = (payload as { providerId?: unknown } | null)?.providerId
@@ -411,6 +431,11 @@ async function autoInstallOmpUpdate(): Promise<void> {
 }
 
 onMounted(() => {
+  // 会话提醒：队列 → 应用内右上角 / 桌面右上角卡片窗；点击回到对应会话
+  setNoticeOpenHandler((taskId) => {
+    void router.push({ path: '/workbench', query: { task: taskId, t: String(Date.now()) } })
+  })
+  installSessionNoticePresenter()
   if (isTauriRuntime() || import.meta.env.DEV) run('telemetry-status', telemetry.load())
   if (authStore.token) run('auth-fetch-me', authStore.fetchMe())
   run('omp-health', health.ensureNotified())

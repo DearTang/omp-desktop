@@ -14,12 +14,14 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tauri::Manager;
 
+use crate::agent::AgentRegistry;
 use crate::omp_bin::kill_process_tree;
 
 #[cfg(target_os = "windows")]
@@ -178,7 +180,7 @@ pub struct GitLogPage {
 }
 
 /// 写操作的统一结果：命令失败不抛错，交前端展示 git 自己的报错
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitCommandOutput {
     pub ok: bool,
@@ -1176,10 +1178,14 @@ fn git_status_impl(cwd: Option<String>) -> Result<GitStatus, String> {
 }
 
 #[tauri::command]
-pub async fn git_status(cwd: Option<String>) -> Result<GitStatus, crate::command_error::CommandError> {
+pub async fn git_status(
+    cwd: Option<String>,
+) -> Result<GitStatus, crate::command_error::CommandError> {
     tauri::async_runtime::spawn_blocking(move || git_status_impl(cwd))
         .await
-        .map_err(|e| crate::command_error::CommandError::git(format!("读取 git 状态任务异常：{e}")))?
+        .map_err(|e| {
+            crate::command_error::CommandError::git(format!("读取 git 状态任务异常：{e}"))
+        })?
         .map_err(crate::command_error::CommandError::git)
 }
 
@@ -1219,7 +1225,9 @@ pub async fn git_branches(
     let include_remote = include_remote.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || git_branches_impl(cwd, include_remote))
         .await
-        .map_err(|e| crate::command_error::CommandError::git(format!("读取 git 分支任务异常：{e}")))?
+        .map_err(|e| {
+            crate::command_error::CommandError::git(format!("读取 git 分支任务异常：{e}"))
+        })?
         .map_err(crate::command_error::CommandError::git)
 }
 
@@ -1931,7 +1939,9 @@ fn git_branch_changes_impl(cwd: Option<String>) -> Result<Vec<GitFileChange>, St
 }
 
 #[tauri::command]
-pub async fn git_branch_changes(cwd: Option<String>) -> Result<Vec<GitFileChange>, crate::command_error::CommandError> {
+pub async fn git_branch_changes(
+    cwd: Option<String>,
+) -> Result<Vec<GitFileChange>, crate::command_error::CommandError> {
     tauri::async_runtime::spawn_blocking(move || git_branch_changes_impl(cwd))
         .await
         .map_err(|e| crate::command_error::CommandError::git(format!("读取分支对比任务异常：{e}")))?
@@ -1972,7 +1982,11 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// 「没有 HEAD」会切到空树源，把已暂存的修改从 index 抹掉——失败要关闭，不能
 /// 静默换一个更具破坏性的还原基线。
 fn repo_has_head(root: &Path) -> Result<bool, String> {
-    let out = run_git(&args_of(&["rev-parse", "--verify", "HEAD"]), root, READ_TIMEOUT)?;
+    let out = run_git(
+        &args_of(&["rev-parse", "--verify", "HEAD"]),
+        root,
+        READ_TIMEOUT,
+    )?;
     Ok(out.code == Some(0))
 }
 
@@ -1995,7 +2009,13 @@ fn restore_args(
     };
     let mut args = if staged {
         let source = if has_head { "HEAD" } else { EMPTY_TREE };
-        args_of(&["restore", &format!("--source={source}"), "--staged", "--worktree", "--"])
+        args_of(&[
+            "restore",
+            &format!("--source={source}"),
+            "--staged",
+            "--worktree",
+            "--",
+        ])
     } else {
         args_of(&["restore", "--worktree", "--"])
     };
@@ -2075,9 +2095,11 @@ pub async fn git_discard(
 ) -> Result<GitCommandOutput, String> {
     let staged = staged.unwrap_or(false);
     let originals = originals.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || git_discard_impl(cwd, paths, untracked, staged, originals))
-        .await
-        .map_err(|e| format!("git 丢弃改动任务异常：{e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        git_discard_impl(cwd, paths, untracked, staged, originals)
+    })
+    .await
+    .map_err(|e| format!("git 丢弃改动任务异常：{e}"))?
 }
 
 // ---------------------------------------------------------------- 会话检查点（撤销文件改动）
@@ -2364,7 +2386,12 @@ fn git_checkpoint_snapshot_with_kind(
         if add.code != Some(0) {
             return Err(git_failure(&args_of(&["add", "-A"]), &add));
         }
-        let tree = run_git_env(&args_of(&["write-tree"]), &repo.root, CHECKPOINT_TIMEOUT, &envs)?;
+        let tree = run_git_env(
+            &args_of(&["write-tree"]),
+            &repo.root,
+            CHECKPOINT_TIMEOUT,
+            &envs,
+        )?;
         if tree.code != Some(0) {
             return Err(git_failure(&args_of(&["write-tree"]), &tree));
         }
@@ -2456,7 +2483,9 @@ pub async fn git_checkpoint_chain(
         })
     })
     .await
-    .map_err(|error| crate::command_error::CommandError::git(format!("读取检查点任务异常：{error}")))?
+    .map_err(|error| {
+        crate::command_error::CommandError::git(format!("读取检查点任务异常：{error}"))
+    })?
     .map_err(crate::command_error::CommandError::git)
 }
 
@@ -3077,9 +3106,15 @@ fn worktree_base_in(
     Ok(home.join(".omp").join("wt"))
 }
 
-/// 默认分支名：wt/<yyyymmdd-hhmmss>，与 omp `defaultSessionWorktreeBranch` 同口径
+/// 默认分支名：wt/<yyyymmdd-hhmmss>-<纳秒>-<序号>，避免同秒创建互相冲突
 fn session_worktree_branch_name(now: chrono::DateTime<chrono::Local>) -> String {
-    format!("wt/{}", now.format("%Y%m%d-%H%M%S"))
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "wt/{}-{}-{}",
+        now.format("%Y%m%d-%H%M%S"),
+        now.timestamp_subsec_nanos(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 #[derive(Serialize)]
@@ -3173,8 +3208,90 @@ pub struct GitWorktreeEntry {
     pub prunable: Option<String>,
     /// 第一条记录 = 主工作树（用户平时打开的检出）
     pub is_main: bool,
-    /// 路径是否在 omp 管理的 ~/.omp/wt 下：只有这些允许从这里移除
+    /// 路径是否在 omp 管理的 ~/.omp/wt 下：目录缺失的登记记录仍可管理
     pub managed: bool,
+    /// 已暂存、未暂存、冲突或未跟踪；目录缺失时为 false
+    pub dirty: bool,
+    /// 存在未跟踪文件；目录缺失时为 false
+    pub untracked: bool,
+}
+
+fn managed_worktree_target(base_canonical: &Path, target: &Path) -> bool {
+    target
+        .canonicalize()
+        .or_else(|_| {
+            target
+                .parent()
+                .unwrap_or(target)
+                .canonicalize()
+                .map(|parent| parent.join(target.file_name().unwrap_or_default()))
+        })
+        .is_ok_and(|real| {
+            if real == base_canonical {
+                return false;
+            }
+            let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            base_canonical.join(name) == real
+                || target
+                    .canonicalize()
+                    .is_ok_and(|canonical| canonical.starts_with(base_canonical))
+        })
+}
+
+fn worktree_dirty_flags(path: &Path) -> Result<Option<(bool, bool)>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = run_git_text(
+        &args_of(&["status", "--porcelain=v2", "-z", "--untracked-files=all"]),
+        path,
+        READ_TIMEOUT,
+    )?;
+    let parsed = parse_status(&raw);
+    Ok(Some((
+        !parsed.entries.is_empty(),
+        parsed.entries.iter().any(|entry| entry.tag == '?'),
+    )))
+}
+
+/// 单个工作树损坏不应让整个列表失败；探测失败按脏处理，避免界面误报干净。
+fn worktree_list_dirty_flags(path: &Path) -> Option<(bool, bool)> {
+    match worktree_dirty_flags(path) {
+        Ok(flags) => flags,
+        Err(error) => {
+            log::warn!("worktree 状态探测失败（{}）：{error}", path.display());
+            Some((true, false))
+        }
+    }
+}
+
+fn worktree_entry_from_raw(
+    item: RawWorktree,
+    index: usize,
+    base_canonical: Option<&Path>,
+) -> GitWorktreeEntry {
+    let managed =
+        base_canonical.is_some_and(|base| managed_worktree_target(base, Path::new(&item.path)));
+    let (dirty, untracked) = if item.bare || item.prunable.is_some() {
+        (false, false)
+    } else {
+        worktree_list_dirty_flags(Path::new(&item.path)).unwrap_or((false, false))
+    };
+    GitWorktreeEntry {
+        path: item.path,
+        head: item.head,
+        branch: item.branch,
+        detached: item.detached,
+        bare: item.bare,
+        locked: item.locked,
+        prunable: item.prunable,
+        is_main: index == 0,
+        managed,
+        dirty,
+        untracked,
+    }
 }
 
 fn git_worktree_list_impl(cwd: Option<String>) -> Result<Vec<GitWorktreeEntry>, String> {
@@ -3191,28 +3308,7 @@ fn git_worktree_list_impl(cwd: Option<String>) -> Result<Vec<GitWorktreeEntry>, 
     Ok(parse_worktree_list(&raw)
         .into_iter()
         .enumerate()
-        .map(|(index, item)| {
-            let managed = base
-                .as_ref()
-                .and_then(|base| {
-                    PathBuf::from(&item.path)
-                        .canonicalize()
-                        .ok()
-                        .map(|target| target.starts_with(base))
-                })
-                .unwrap_or(false);
-            GitWorktreeEntry {
-                path: item.path,
-                head: item.head,
-                branch: item.branch,
-                detached: item.detached,
-                bare: item.bare,
-                locked: item.locked,
-                prunable: item.prunable,
-                is_main: index == 0,
-                managed,
-            }
-        })
+        .map(|(index, item)| worktree_entry_from_raw(item, index, base.as_deref()))
         .collect())
 }
 
@@ -3223,6 +3319,230 @@ pub async fn git_worktree_list(cwd: Option<String>) -> Result<Vec<GitWorktreeEnt
     tauri::async_runtime::spawn_blocking(move || git_worktree_list_impl(cwd))
         .await
         .map_err(|e| format!("git worktree 列表任务异常：{e}"))?
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorktreeBranchMode {
+    Create,
+    Checkout,
+}
+
+#[derive(Debug)]
+struct CreatedWorktree {
+    path: String,
+    branch: String,
+    base_commit: String,
+}
+
+/// 未登记的空目录与同基准提交的悬空分支，是上次 `worktree add` 失败留下的残骸。
+/// 只恢复这两种状态；非空目录、已登记工作树与有新提交的分支一律拒绝。
+fn create_worktree_at(
+    repo: &RepoLocation,
+    worktree_path: &Path,
+    branch: &str,
+    mode: WorktreeBranchMode,
+) -> Result<CreatedWorktree, String> {
+    let base_commit = run_git_text(
+        &args_of(&["rev-parse", "--verify", "HEAD"]),
+        &repo.root,
+        READ_TIMEOUT,
+    )
+    .map_err(|e| format!("无法读取 HEAD（若仓库还没有任何提交则无法分叉）：{e}"))?
+    .trim()
+    .to_string();
+    let branch_ref = format!("refs/heads/{branch}");
+    let raw = run_git_text(
+        &args_of(&["worktree", "list", "--porcelain"]),
+        &repo.root,
+        READ_TIMEOUT,
+    )?;
+    let worktrees = parse_worktree_list(&raw);
+    // ~/.omp/wt 可能是目录联接：比较时先解析目标，避免把已登记工作树误判为新路径。
+    let comparison_path = worktree_path.canonicalize().unwrap_or_else(|_| {
+        worktree_path
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .map(|parent| parent.join(worktree_path.file_name().unwrap_or_default()))
+            .unwrap_or_else(|| worktree_path.to_path_buf())
+    });
+    let path_key = worktree_path_key(&comparison_path.to_string_lossy());
+    let registered = worktrees
+        .iter()
+        .any(|entry| worktree_entry_matches(&entry.path, &path_key));
+    if registered {
+        return Err(format!("worktree 路径已登记：{}", worktree_path.display()));
+    }
+    let occupied = worktrees
+        .iter()
+        .any(|entry| entry.branch.as_deref() == Some(branch));
+    if occupied {
+        return Err(format!("分支已被其他工作树检出：{branch}"));
+    }
+
+    let existing = run_git(
+        &args_of(&["rev-parse", "--verify", "--quiet", &branch_ref]),
+        &repo.root,
+        READ_TIMEOUT,
+    )?;
+    let existing_commit = match existing.code {
+        Some(0) => Some(existing.stdout.trim().to_string()),
+        Some(1) => None,
+        _ => return Err(git_failure(&args_of(&["rev-parse"]), &existing)),
+    };
+    let branch_created = match (mode, existing_commit.as_deref()) {
+        (WorktreeBranchMode::Create, Some(commit)) => {
+            if commit != base_commit {
+                return Err(format!(
+                    "分支 {branch} 已存在且 HEAD 与基准提交不同（{commit} ≠ {base_commit}），未重置分支"
+                ));
+            }
+            false
+        }
+        (WorktreeBranchMode::Checkout, None) => {
+            return Err(format!("分支不存在：{branch}"));
+        }
+        _ => existing_commit.is_none(),
+    };
+
+    if worktree_path.exists() {
+        let metadata = std::fs::symlink_metadata(worktree_path)
+            .map_err(|e| format!("读取 worktree 路径失败（{}）：{e}", worktree_path.display()))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(format!(
+                "worktree 路径不是目录：{}",
+                worktree_path.display()
+            ));
+        }
+        let mut entries = std::fs::read_dir(worktree_path)
+            .map_err(|e| format!("读取 worktree 目录失败（{}）：{e}", worktree_path.display()))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "worktree 路径已存在且不为空，拒绝覆盖：{}",
+                worktree_path.display()
+            ));
+        }
+        std::fs::remove_dir(worktree_path).map_err(|e| {
+            format!(
+                "清理空 worktree 残留失败（{}）：{e}",
+                worktree_path.display()
+            )
+        })?;
+    }
+    // 先原子占用空目录再交给 git：既避免检查与创建之间的并发窗口，
+    // 也保证失败回滚只会删本次调用亲手创建的目录。
+    std::fs::create_dir(worktree_path)
+        .map_err(|e| format!("创建 worktree 目录失败（{}）：{e}", worktree_path.display()))?;
+    if branch_created {
+        let result = run_git_mutation(
+            &args_of(&["branch", branch, base_commit.as_str()]),
+            &repo.root,
+            WRITE_TIMEOUT,
+        )?;
+        if !result.ok {
+            let _ = std::fs::remove_dir(worktree_path);
+            return Err(format!("git branch 创建失败：{}", result.output));
+        }
+    }
+    let path_str = worktree_path.to_string_lossy().to_string();
+    let args = args_of(&["worktree", "add", &path_str, branch]);
+    let result = run_git_mutation(&args, &repo.root, WRITE_TIMEOUT);
+    match result {
+        Ok(result) if result.ok => Ok(CreatedWorktree {
+            path: path_str,
+            branch: branch.to_string(),
+            base_commit: base_commit.to_string(),
+        }),
+        failure => {
+            // git 可能已登记目标后才在 hook 阶段失败；目标目录由本次调用独占创建，
+            // 先移除登记。已有分支本身不删，只有本次新建且状态未变的分支才回收。
+            let latest = run_git_text(
+                &args_of(&["worktree", "list", "--porcelain"]),
+                &repo.root,
+                READ_TIMEOUT,
+            )
+            .unwrap_or_default();
+            let latest_entries = parse_worktree_list(&latest);
+            let mut still_checked_out = latest_entries
+                .iter()
+                .any(|entry| entry.branch.as_deref() == Some(branch));
+            if latest_entries
+                .iter()
+                .any(|entry| worktree_entry_matches(&entry.path, &path_key))
+            {
+                let dirty = run_git_text(
+                    &args_of(&["status", "--porcelain"]),
+                    worktree_path,
+                    READ_TIMEOUT,
+                )
+                .map(|status| !status.trim().is_empty())
+                .unwrap_or(true);
+                if dirty {
+                    log::warn!(
+                        "保留 worktree（{}）：创建失败但目录内有改动，不自动删除",
+                        worktree_path.display()
+                    );
+                } else if let Err(error) = run_git_mutation(
+                    &args_of(&["worktree", "remove", "--force", &path_str]),
+                    &repo.root,
+                    WRITE_TIMEOUT,
+                ) {
+                    log::warn!(
+                        "回滚 worktree 登记失败（{}）：{error}",
+                        worktree_path.display()
+                    );
+                } else {
+                    still_checked_out = run_git_text(
+                        &args_of(&["worktree", "list", "--porcelain"]),
+                        &repo.root,
+                        READ_TIMEOUT,
+                    )
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|line| line.strip_prefix("branch ") == Some(branch_ref.as_str()));
+                }
+            }
+            if branch_created {
+                let branch_head = run_git_text(
+                    &args_of(&["rev-parse", "--verify", &branch_ref]),
+                    &repo.root,
+                    READ_TIMEOUT,
+                )
+                .ok();
+                let branch_unchanged = branch_head
+                    .as_deref()
+                    .map(|head| head.trim() == base_commit)
+                    .unwrap_or(false);
+                if branch_unchanged && !still_checked_out {
+                    if let Err(error) = run_git_mutation(
+                        &args_of(&["branch", "-D", branch]),
+                        &repo.root,
+                        WRITE_TIMEOUT,
+                    ) {
+                        log::warn!("回滚 worktree 新分支 {branch} 失败：{error}");
+                    }
+                } else {
+                    log::warn!("保留 worktree 分支 {branch}：创建后状态已变化，不自动删除");
+                }
+            }
+            if worktree_path.exists() {
+                let empty = std::fs::read_dir(worktree_path)
+                    .map(|mut entries| entries.next().is_none())
+                    .unwrap_or(false);
+                if empty {
+                    if let Err(error) = std::fs::remove_dir(worktree_path) {
+                        log::warn!(
+                            "回滚空 worktree 目录失败（{}）：{error}",
+                            worktree_path.display()
+                        );
+                    }
+                }
+            }
+            match failure {
+                Ok(result) => Err(format!("git worktree add 失败：{}", result.output)),
+                Err(error) => Err(format!("git worktree add 失败：{error}")),
+            }
+        }
+    }
 }
 
 fn git_worktree_create_impl(
@@ -3244,18 +3564,6 @@ fn git_worktree_create_impl(
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
 
-    // rev-parse HEAD 在空仓库里 exit 128。错误原因可能有多种（git 未安装、超时、
-    // .git 损坏、索引锁……），不能全吞成「没有提交」——那会把用户引去 commit 而不是
-    // 排查仓库。保留原始报错并追加空仓库提示，高频场景可读，其余场景不失真。
-    let base_commit = run_git_text(
-        &args_of(&["rev-parse", "--verify", "HEAD"]),
-        &repo.root,
-        READ_TIMEOUT,
-    )
-    .map_err(|e| format!("无法读取 HEAD（若仓库还没有任何提交则无法分叉）：{e}"))?
-    .trim()
-    .to_string();
-
     // 路径 = ~/.omp/wt/<branch slug>-<主仓库路径 hash>，与 omp 命名规则一致；
     // 主仓库路径 hash 用同样截断的简单指纹即可——只求唯一性，不求与 omp 逐位相同
     let slug: String = branch
@@ -3275,29 +3583,276 @@ fn git_worktree_create_impl(
     let base = omp_worktree_base()?;
     // slug 生成时已把非 [A-Za-z0-9.\-_] 全映射成 '-'，'/' 不可能残留，无需再 replace
     let worktree_path = base.join(format!("{}-{:016x}", slug, hash));
-    if worktree_path.exists() {
-        return Err(format!("worktree 路径已存在：{}", worktree_path.display()));
-    }
     std::fs::create_dir_all(&base).map_err(|e| format!("创建 worktree 基目录失败：{e}"))?;
 
-    // worktree add 在源仓库上执行：检出已有分支（不加 -b，会话直接跑在该分支上）；
-    // 新建分支（含默认 wt/<时间戳>）走 -b。两种形态的分支名都已本地校验
-    let path_str = worktree_path.to_string_lossy().to_string();
-    let args = if checkout_existing {
-        args_of(&["worktree", "add", &path_str, &branch])
-    } else {
-        args_of(&["worktree", "add", "-b", &branch, &path_str])
-    };
-    let result = run_git_mutation(&args, &repo.root, WRITE_TIMEOUT)?;
-    if !result.ok {
-        return Err(format!("git worktree add 失败：{}", result.output));
+    let created = create_worktree_at(
+        &repo,
+        &worktree_path,
+        &branch,
+        if checkout_existing {
+            WorktreeBranchMode::Checkout
+        } else {
+            WorktreeBranchMode::Create
+        },
+    )?;
+    if let Err(error) = copy_project_config(&repo.root, std::path::Path::new(&created.path)) {
+        // 钩子可能已产出文件，强删会丢用户数据；保留现场供检查或手动清理。
+        return Err(format!("{error}；工作树保留在 {}", created.path));
     }
     Ok(SessionWorktreeCreated {
-        path: worktree_path.to_string_lossy().to_string(),
-        branch,
+        path: created.path,
+        branch: created.branch,
         source_cwd: repo.root.to_string_lossy().to_string(),
-        base_commit,
+        base_commit: created.base_commit,
     })
+}
+
+/// omp 只从会话 cwd 发现项目配置；worktree 不在主检出内部，因此复制源项目配置。
+/// 只复制指令文件与 mcp.json / .mcp.json，不复制 .env 或其他 ignored 文件；已有配置不覆盖。
+fn copy_project_config(source: &std::path::Path, worktree: &std::path::Path) -> Result<(), String> {
+    let source_dir = source.join(".omp");
+    let target_dir = worktree.join(".omp");
+    let worktree_real = worktree
+        .canonicalize()
+        .map_err(|error| format!("读取 worktree 失败（{}）：{error}", worktree.display()))?;
+    let mut files = Vec::new();
+    for filename in [
+        "AGENTS.md",
+        "AGENTS.evolved.md",
+        "RULES.md",
+        "SYSTEM.md",
+        "APPEND_SYSTEM.md",
+        "mcp.json",
+        ".mcp.json",
+    ] {
+        let from = source_dir.join(filename);
+        if from.is_file() {
+            if std::fs::symlink_metadata(&from).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(format!(
+                    "拒绝复制项目配置：源文件是符号链接（{}）",
+                    from.display()
+                ));
+            }
+            files.push((
+                from,
+                target_dir.join(filename),
+                format!("/.omp/{filename}\n"),
+            ));
+        }
+    }
+    // 根目录 AGENTS.md 是 omp 的兼容入口；.omp/AGENTS.md 存在时优先，避免复制被遮蔽的文件。
+    let root_agents = source.join("AGENTS.md");
+    if !source_dir.join("AGENTS.md").is_file() && root_agents.is_file() {
+        if std::fs::symlink_metadata(&root_agents).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!(
+                "拒绝复制项目配置：源文件是符号链接（{}）",
+                root_agents.display()
+            ));
+        }
+        files.push((
+            root_agents,
+            worktree.join("AGENTS.md"),
+            "/AGENTS.md\n".to_string(),
+        ));
+    }
+    let mut copied = Vec::new();
+    for (from, to, ignore) in files {
+        if std::fs::symlink_metadata(&to).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!("拒绝复制项目配置：{} 是符号链接", to.display()));
+        }
+        if to.exists() {
+            if !to.is_file() {
+                return Err(format!(
+                    "拒绝复制项目配置：目标不是普通文件（{}）",
+                    to.display()
+                ));
+            }
+            continue;
+        }
+        let parent = to
+            .parent()
+            .ok_or_else(|| "项目配置目标路径无效".to_string())?;
+        match std::fs::symlink_metadata(parent) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    format!(
+                        "创建 worktree 配置目录失败（{}）：{error}",
+                        parent.display()
+                    )
+                })?;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "读取 worktree 配置目录失败（{}）：{error}",
+                    parent.display()
+                ));
+            }
+        }
+        let expected = worktree_real.join(parent.strip_prefix(worktree).unwrap_or(parent));
+        let real = parent.canonicalize().map_err(|error| {
+            format!(
+                "读取 worktree 配置目录失败（{}）：{error}",
+                parent.display()
+            )
+        })?;
+        if worktree_path_key(&real.to_string_lossy())
+            != worktree_path_key(&expected.to_string_lossy())
+        {
+            return Err(format!(
+                "拒绝复制项目配置：{} 是符号链接或目录联接",
+                parent.display()
+            ));
+        }
+        std::fs::copy(&from, &to).map_err(|error| {
+            format!(
+                "worktree 已创建，但复制项目配置失败（{}）：{error}",
+                from.display()
+            )
+        })?;
+        copied.push(ignore);
+    }
+    if !copied.is_empty() {
+        append_worktree_excludes(worktree, &copied)?;
+    }
+    Ok(())
+}
+
+/// 复制进来的配置只对当前工作树隐藏。默认 `info/exclude` 是仓库公共文件，
+/// 直接追加会让主检出同名文件也消失；用 worktreeConfig 指向各自 admin 目录下的文件。
+fn append_worktree_excludes(worktree: &Path, copied: &[String]) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let configured = run_git_text(
+        &args_of(&["config", "--path", "--get", "core.excludesFile"]),
+        worktree,
+        READ_TIMEOUT,
+    )
+    .ok()
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
+    let result = run_git_mutation(
+        &args_of(&["config", "extensions.worktreeConfig", "true"]),
+        worktree,
+        WRITE_TIMEOUT,
+    )?;
+    if !result.ok {
+        return Err(format!("启用 worktreeConfig 失败：{}", result.output));
+    }
+    let exclude = std::path::Path::new(
+        run_git_text(
+            &args_of(&["rev-parse", "--absolute-git-dir"]),
+            worktree,
+            READ_TIMEOUT,
+        )?
+        .trim(),
+    )
+    .join("info/exclude");
+    // 默认 info/exclude 是公共文件；worktreeConfig 启用后才能读取已有 worktree 级配置。
+    let local_configured = run_git_text(
+        &args_of(&["config", "--worktree", "--path", "--get", "core.excludesFile"]),
+        worktree,
+        READ_TIMEOUT,
+    )
+    .ok()
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
+    let exclude = if let Some(original) = local_configured {
+        // 用户已为这个工作树指定独立排除文件：保留其选择，只追加，不改指向。
+        std::path::PathBuf::from(original)
+    } else {
+        let common = run_git_text(
+            &args_of(&["rev-parse", "--git-path", "info/exclude"]),
+            worktree,
+            READ_TIMEOUT,
+        )?;
+        let common = std::path::Path::new(common.trim());
+        // 首次接管：公共规则与用户全局规则都保留，维持原有过滤行为。
+        let mut previous = match std::fs::read(common) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                return Err(format!("读取公共忽略规则失败（{}）：{error}", common.display()))
+            }
+        };
+        if let Some(global) = &configured {
+            match std::fs::read(global) {
+                Ok(bytes) => {
+                    if !previous.is_empty() && !previous.ends_with(b"\n") {
+                        previous.push(b'\n');
+                    }
+                    previous.extend(bytes);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!("读取全局忽略规则失败（{}）：{error}", global))
+                }
+            }
+        }
+        if let Some(parent) = exclude.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!("创建 worktree 忽略规则目录失败（{}）：{error}", parent.display())
+            })?;
+        }
+        // 首次接管时原子种子写入；已存在就保留现状，绝不截断用户或并发写入的内容。
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&exclude)
+        {
+            Ok(mut file) => file.write_all(&previous).map_err(|error| {
+                format!("写入 worktree 忽略规则失败（{}）：{error}", exclude.display())
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!(
+                    "创建 worktree 忽略规则失败（{}）：{error}",
+                    exclude.display()
+                ))
+            }
+        }
+        exclude
+    };
+    let result = run_git_mutation(
+        &args_of(&[
+            "config",
+            "--worktree",
+            "core.excludesFile",
+            &exclude.to_string_lossy(),
+        ]),
+        worktree,
+        WRITE_TIMEOUT,
+    )?;
+    if !result.ok {
+        return Err(format!("配置 worktree 忽略规则失败：{}", result.output));
+    }
+    let current = std::fs::read(&exclude).map_err(|error| {
+        format!("读取 worktree 忽略规则失败（{}）：{error}", exclude.display())
+    })?;
+    let current_text = String::from_utf8_lossy(&current);
+    let additions: Vec<&str> = copied
+        .iter()
+        .map(String::as_str)
+        .filter(|line| !current_text.lines().any(|existing| existing == *line))
+        .collect();
+    if additions.is_empty() {
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&exclude)
+        .map_err(|error| {
+            format!("打开 worktree 忽略规则失败（{}）：{error}", exclude.display())
+        })?;
+    if !current.is_empty() && !current.ends_with(b"\n") {
+        file.write_all(b"\n").map_err(|error| {
+            format!("写入 worktree 忽略规则失败（{}）：{error}", exclude.display())
+        })?;
+    }
+    file.write_all(additions.join("").as_bytes())
+        .map_err(|error| {
+            format!("写入 worktree 配置忽略规则失败（{}）：{error}", exclude.display())
+        })
 }
 
 /// 为当前项目创建会话级 worktree：默认 wt/<时间戳> 新分支（对齐 omp /wt）；
@@ -3319,8 +3874,13 @@ pub async fn git_worktree_create(
 /// 删除会话级 worktree：目录先原子改名到同卷的 `.trash-*`，再 `git worktree prune`
 /// 清元数据，最后在后台线程里慢慢删目录。git 自己在 Windows 上逐文件递归删
 /// node_modules 这类工作树会拖到十几秒，改名则是常数时间。
-/// 校验只放行 omp worktree 基目录下的路径——防止误删任意目录。
-fn git_worktree_remove_impl(cwd: Option<String>, path: String) -> Result<GitCommandOutput, String> {
+/// 校验只放行 omp worktree 基目录下的已登记路径——防止误删任意目录。
+fn git_worktree_remove_impl(
+    cwd: Option<String>,
+    path: String,
+    force: Option<bool>,
+    registry: &AgentRegistry,
+) -> Result<GitCommandOutput, String> {
     let workspace = project_root(cwd.as_deref())?;
     let repo = locate_repo(&workspace)?;
     let target = PathBuf::from(path.trim());
@@ -3349,23 +3909,52 @@ fn git_worktree_remove_impl(cwd: Option<String>, path: String) -> Result<GitComm
         &repo.root,
         READ_TIMEOUT,
     )?;
-    if parse_worktree_list(&raw)
+    let worktrees = parse_worktree_list(&raw);
+    let Some((index, registered)) = worktrees
         .iter()
-        .any(|item| item.locked.is_some() && worktree_entry_matches(&item.path, &path_key))
-    {
+        .enumerate()
+        .find(|(_, item)| worktree_entry_matches(&item.path, &path_key))
+    else {
+        return Err("拒绝删除：该目录不是当前仓库已登记的 worktree".to_string());
+    };
+    if index == 0 {
+        return Err("拒绝删除：主工作树不能移除".to_string());
+    }
+    if registered.locked.is_some() {
         return Err("worktree 已锁定，请先在终端执行 git worktree unlock".to_string());
     }
-
-    // 目录已经不在了（用户手工删过）：只清元数据，不再报「路径无效」
+    if let Some(tab_id) = registry.running_session_in(&canonical) {
+        return Err(format!("拒绝删除：会话 {tab_id} 正在使用该 worktree"));
+    }
+    let force = force.unwrap_or(false);
+    // 目录已经不在了（用户手工删过）：只清元数据，不再报「路径无效」。
+    // 这条判断独立于 force，强制删除缺失目录同样只能 prune。
     if !canonical.exists() {
-        return run_git_mutation(&args_of(&["worktree", "prune"]), &repo.root, WRITE_TIMEOUT);
+        return run_git_mutation(
+            &args_of(&["worktree", "prune", "--expire=now"]),
+            &repo.root,
+            WRITE_TIMEOUT,
+        );
+    }
+    // 强制删除不再依赖 status 探测：索引锁 / 超大未跟踪目录都不能挡住用户明确授权。
+    let dirty = if force {
+        Some(true)
+    } else {
+        worktree_dirty_flags(&canonical)?.map(|(dirty, _)| dirty)
+    };
+    if !force && dirty == Some(true) {
+        return Err("worktree 有未提交改动，请先清理或使用强制删除".to_string());
     }
 
     sweep_worktree_trash(&base_canonical);
     let trash = worktree_trash_path(&base_canonical);
     match std::fs::rename(&canonical, &trash) {
         Ok(()) => {
-            match run_git_mutation(&args_of(&["worktree", "prune"]), &repo.root, WRITE_TIMEOUT) {
+            match run_git_mutation(
+                &args_of(&["worktree", "prune", "--expire=now"]),
+                &repo.root,
+                WRITE_TIMEOUT,
+            ) {
                 Ok(result) if result.ok => {
                     spawn_trash_cleanup(trash);
                     Ok(GitCommandOutput {
@@ -3393,14 +3982,21 @@ fn git_worktree_remove_impl(cwd: Option<String>, path: String) -> Result<GitComm
             }
         }
         Err(rename_error) => {
-            // 被会话占用 / 权限不足：回退 git 自己的删除（慢，但保持原语义）
+            // 已通过脏检查或调用方明确 force 时才允许 --force；默认删除不得吞掉改动。
             log::warn!("worktree 目录改名失败，回退 git worktree remove：{rename_error}");
-            // --force：会话结束后残留的未跟踪产物（构建缓存等）不应挡住清理
-            run_git_mutation(
-                &args_of(&["worktree", "remove", "--force", &path_str]),
-                &repo.root,
-                WRITE_TIMEOUT,
-            )
+            if force || dirty == Some(false) {
+                run_git_mutation(
+                    &args_of(&["worktree", "remove", "--force", &path_str]),
+                    &repo.root,
+                    WRITE_TIMEOUT,
+                )
+            } else {
+                Ok(GitCommandOutput {
+                    ok: false,
+                    output: format!("worktree 状态检查失败，拒绝删除：{rename_error}"),
+                    exit_code: None,
+                })
+            }
         }
     }
 }
@@ -3429,6 +4025,7 @@ fn canonical_worktree_target(base_canonical: &Path, target: &Path) -> Result<Pat
         }
         return Ok(canonical);
     }
+
     let parent = target
         .parent()
         .ok_or_else(|| "worktree 路径无效".to_string())?;
@@ -3439,6 +4036,9 @@ fn canonical_worktree_target(base_canonical: &Path, target: &Path) -> Result<Pat
     let parent_canonical = parent
         .canonicalize()
         .map_err(|e| format!("worktree 路径无效：{e}"))?;
+    if parent_canonical == base_canonical {
+        return Ok(base_canonical.join(name));
+    }
     if !parent_canonical.starts_with(base_canonical) {
         return Err(format!(
             "拒绝删除：{} 不在 omp worktree 基目录（{}）内",
@@ -3500,12 +4100,17 @@ fn sweep_worktree_trash(base: &Path) {
 /// 删除指定 worktree（路径必须在 ~/.omp/wt 内）；分支是否删除由 git 的分支状态决定由前端另行处理。
 #[tauri::command]
 pub async fn git_worktree_remove(
+    app: tauri::AppHandle,
     cwd: Option<String>,
     path: String,
+    force: Option<bool>,
 ) -> Result<GitCommandOutput, String> {
-    tauri::async_runtime::spawn_blocking(move || git_worktree_remove_impl(cwd, path))
-        .await
-        .map_err(|e| format!("git worktree 删除任务异常：{e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let registry = app.state::<AgentRegistry>();
+        git_worktree_remove_impl(cwd, path, force, registry.inner())
+    })
+    .await
+    .map_err(|e| format!("git worktree 删除任务异常：{e}"))?
 }
 
 // ---------------------------------------------------------------- 单测
@@ -3513,6 +4118,9 @@ pub async fn git_worktree_remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::AgentProcess;
+    use crate::lock_util::lock;
+    use std::sync::Mutex;
 
     #[test]
     fn verify_oid_treats_git_failures_as_unknown() {
@@ -3594,11 +4202,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args[0], "restore");
+        assert!(!args.iter().any(|arg| arg.contains("old.rs")), "{args:?}");
         assert!(
-            !args.iter().any(|arg| arg.contains("old.rs")),
+            args.iter().any(|arg| arg == ":(literal)src/new.rs"),
             "{args:?}"
         );
-        assert!(args.iter().any(|arg| arg == ":(literal)src/new.rs"), "{args:?}");
     }
 
     #[test]
@@ -3651,23 +4259,27 @@ mod tests {
     }
 
     fn ckpt_git(dir: &Path, args: &[&str]) {
-        let mut command = std::process::Command::new("git");
-        // 提交钩子可能注入 GIT_DIR/GIT_INDEX_FILE；测试仓库必须完全隔离，
-        // 否则 git init/add 会操作真实仓库并递归触发 pre-commit。
-        for name in GIT_LOCAL_ENV_VARS {
-            command.env_remove(name);
-        }
-        let output = command
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .expect("spawn git");
+        let output = ckpt_git_output(dir, args);
         assert!(
             output.status.success(),
             "git {:?} failed: {}",
             args,
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    fn ckpt_git_output(dir: &Path, args: &[&str]) -> std::process::Output {
+        let mut command = std::process::Command::new("git");
+        // 提交钩子可能注入 GIT_DIR/GIT_INDEX_FILE；测试仓库必须完全隔离，
+        // 否则 git init/add 会操作真实仓库并递归触发 pre-commit。
+        for name in GIT_LOCAL_ENV_VARS {
+            command.env_remove(name);
+        }
+        command
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git")
     }
 
     #[test]
@@ -3678,7 +4290,10 @@ mod tests {
             stderr: "warning: in the working copy of 'AGENTS.md', LF will be replaced by CRLF the next time Git touches it\nerror: invalid path 'nul'\nerror: unable to add 'nul' to index\nfatal: adding files failed".to_string(),
             truncated: false,
         };
-        assert_eq!(invalid_paths_in_git_output(&output), vec!["nul".to_string()]);
+        assert_eq!(
+            invalid_paths_in_git_output(&output),
+            vec!["nul".to_string()]
+        );
         let clean = GitOutput {
             code: Some(128),
             stdout: String::new(),
@@ -4106,13 +4721,26 @@ mod tests {
     // ------------------------------------------------------------ 会话级 worktree
 
     #[test]
-    fn worktree_branch_name_matches_omp_format() {
-        // 与 omp defaultSessionWorktreeBranch 同口径：wt/<yyyymmdd-hhmmss>
+    fn worktree_branch_name_has_timestamp_prefix() {
+        // 时间戳前缀兼容 omp 口径，后缀用于避免同秒创建冲突。
         use chrono::TimeZone;
         let now = chrono::Local
             .with_ymd_and_hms(2026, 10, 9, 15, 4, 7)
             .unwrap();
-        assert_eq!(session_worktree_branch_name(now), "wt/20261009-150407");
+        assert!(session_worktree_branch_name(now).starts_with("wt/20261009-150407-"));
+    }
+
+    #[test]
+    fn worktree_branch_name_is_unique_for_same_timestamp() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 10, 9, 15, 4, 7)
+            .unwrap();
+        let names: std::collections::HashSet<_> = (0..100)
+            .map(|_| std::thread::spawn(move || session_worktree_branch_name(now)))
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert_eq!(names.len(), 100);
     }
 
     #[test]
@@ -4187,6 +4815,911 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("non-existent"));
+    }
+
+    fn with_worktree_base<T>(home: &Path, test: impl FnOnce() -> T) -> T {
+        // 基目录来自进程环境，不能与其他 worktree 用例并行修改；改用全局测试锁串行化。
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(value) = &self.0 {
+                    std::env::set_var("USERPROFILE", value);
+                } else {
+                    std::env::remove_var("USERPROFILE");
+                }
+            }
+        }
+        let base = home.join(".omp").join("wt");
+        std::fs::create_dir_all(&base).unwrap();
+        let _restore = Restore(std::env::var_os("USERPROFILE"));
+        std::env::set_var("USERPROFILE", home);
+        test()
+    }
+
+    struct WorktreeFixture {
+        root: PathBuf,
+        repo: PathBuf,
+        worktrees: PathBuf,
+    }
+
+    impl WorktreeFixture {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "ompdesktop-wt-create-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|value| value.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let repo = root.join("repo");
+            let worktrees = root.join(".omp").join("wt");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::create_dir_all(&worktrees).unwrap();
+            ckpt_git(&repo, &["init", "-q"]);
+            ckpt_git(&repo, &["config", "user.email", "wt@test.local"]);
+            ckpt_git(&repo, &["config", "user.name", "wt-test"]);
+            std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+            ckpt_git(&repo, &["add", "base.txt"]);
+            ckpt_git(&repo, &["commit", "-qm", "base"]);
+            Self {
+                root,
+                repo,
+                worktrees,
+            }
+        }
+
+        fn cwd(&self) -> Option<String> {
+            Some(self.repo.to_string_lossy().to_string())
+        }
+
+        fn location(&self) -> RepoLocation {
+            locate_repo(&self.repo).unwrap()
+        }
+
+        fn branch_exists(&self, branch: &str) -> bool {
+            run_git(
+                &args_of(&[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ]),
+                &self.repo,
+                READ_TIMEOUT,
+            )
+            .unwrap()
+            .code
+                == Some(0)
+        }
+    }
+
+    impl Drop for WorktreeFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn add_fixture_worktree(fixture: &WorktreeFixture, label: &str) -> PathBuf {
+        let target = fixture.worktrees.join(label);
+        ckpt_git(
+            &fixture.repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &format!("feat/{label}"),
+                &target.to_string_lossy(),
+            ],
+        );
+        target
+    }
+
+    fn entry_for<'a>(entries: &'a [GitWorktreeEntry], path: &Path) -> &'a GitWorktreeEntry {
+        entries
+            .iter()
+            .find(|entry| {
+                worktree_entry_matches(&entry.path, &worktree_path_key(&path.to_string_lossy()))
+            })
+            .expect("目标 worktree 应出现在列表中")
+    }
+
+    fn remove_fixture_worktree(
+        fixture: &WorktreeFixture,
+        path: &Path,
+        force: Option<bool>,
+        registry: &AgentRegistry,
+    ) -> Result<GitCommandOutput, String> {
+        git_worktree_remove_impl(
+            fixture.cwd(),
+            path.to_string_lossy().to_string(),
+            force,
+            registry,
+        )
+    }
+
+    #[test]
+    fn worktree_list_reports_dirty_and_untracked_states() {
+        let fixture = WorktreeFixture::new("list-flags");
+        with_worktree_base(&fixture.root, || {
+            let clean = add_fixture_worktree(&fixture, "clean");
+            let staged = add_fixture_worktree(&fixture, "staged");
+            let unstaged = add_fixture_worktree(&fixture, "unstaged");
+            let untracked = add_fixture_worktree(&fixture, "untracked");
+            let conflicted = add_fixture_worktree(&fixture, "conflicted");
+            let missing = add_fixture_worktree(&fixture, "missing");
+
+            std::fs::write(staged.join("new.txt"), "new\n").unwrap();
+            ckpt_git(&staged, &["add", "new.txt"]);
+            std::fs::write(unstaged.join("base.txt"), "changed\n").unwrap();
+            std::fs::write(untracked.join("cache.bin"), "cache\n").unwrap();
+            ckpt_git(
+                &conflicted,
+                &["checkout", "-q", "-b", "conflict-side", "feat/conflicted"],
+            );
+            std::fs::write(conflicted.join("base.txt"), "side\n").unwrap();
+            ckpt_git(&conflicted, &["commit", "-qam", "side"]);
+            ckpt_git(&conflicted, &["checkout", "-q", "feat/conflicted"]);
+            std::fs::write(conflicted.join("base.txt"), "main\n").unwrap();
+            ckpt_git(&conflicted, &["commit", "-qam", "main"]);
+            let merge = ckpt_git_output(&conflicted, &["merge", "--no-edit", "conflict-side"]);
+            assert!(!merge.status.success(), "应制造冲突");
+            std::fs::remove_dir_all(&missing).unwrap();
+
+            let entries = git_worktree_list_impl(fixture.cwd()).unwrap();
+            assert!(!entry_for(&entries, &clean).dirty);
+            for dirty in [&staged, &unstaged, &conflicted, &untracked] {
+                assert!(entry_for(&entries, dirty).dirty, "{dirty:?} 应为 dirty");
+            }
+            assert!(!entry_for(&entries, &staged).untracked);
+            assert!(!entry_for(&entries, &unstaged).untracked);
+            assert!(!entry_for(&entries, &conflicted).untracked);
+            assert!(entry_for(&entries, &untracked).untracked);
+            assert!(entry_for(&entries, &missing).managed);
+            assert!(!entry_for(&entries, &missing).dirty);
+            assert!(!entry_for(&entries, &missing).untracked);
+        });
+    }
+
+    #[test]
+    fn worktree_list_survives_broken_worktree_status() {
+        let fixture = WorktreeFixture::new("list-broken");
+        with_worktree_base(&fixture.root, || {
+            let target = add_fixture_worktree(&fixture, "broken");
+            std::fs::write(target.join(".git"), "gitdir: F:/missing/admin\n").unwrap();
+
+            let entries = git_worktree_list_impl(fixture.cwd()).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(entry_for(&entries, &target).dirty, "探测失败必须按脏展示");
+        });
+    }
+
+    #[test]
+    fn worktree_remove_force_bypasses_broken_status_probe() {
+        let fixture = WorktreeFixture::new("remove-broken");
+        with_worktree_base(&fixture.root, || {
+            let target = add_fixture_worktree(&fixture, "broken");
+            std::fs::write(target.join(".git"), "gitdir: F:/missing/admin\n").unwrap();
+
+            let result = remove_fixture_worktree(
+                &fixture,
+                &target,
+                Some(true),
+                &AgentRegistry::default(),
+            )
+            .unwrap();
+            assert!(result.ok, "{}", result.output);
+            assert!(!target.exists());
+        });
+    }
+
+    #[test]
+    fn worktree_remove_rejects_unregistered_directory_and_main_worktree() {
+        let fixture = WorktreeFixture::new("remove-guards");
+        with_worktree_base(&fixture.root, || {
+            let target = fixture.worktrees.join("ordinary");
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("keep.txt"), "keep\n").unwrap();
+            let registry = AgentRegistry::default();
+            for candidate in [&target, &fixture.repo] {
+                let error = remove_fixture_worktree(&fixture, candidate, Some(true), &registry)
+                    .unwrap_err();
+                assert!(
+                    error.contains("主工作树")
+                        || error.contains("已登记")
+                        || error.contains("不在 omp worktree 基目录"),
+                    "{error}"
+                );
+            }
+            assert!(target.join("keep.txt").exists());
+            assert!(fixture.repo.join(".git").exists());
+        });
+    }
+
+    #[test]
+    fn worktree_remove_prunes_missing_directory_metadata() {
+        let fixture = WorktreeFixture::new("remove-missing");
+        with_worktree_base(&fixture.root, || {
+            let target = add_fixture_worktree(&fixture, "missing");
+            std::fs::remove_dir_all(&target).unwrap();
+            let registry = AgentRegistry::default();
+            let result = remove_fixture_worktree(&fixture, &target, None, &registry).unwrap();
+            assert!(result.ok, "{}", result.output);
+            let entries = git_worktree_list_impl(fixture.cwd()).unwrap();
+            assert!(!entries
+                .iter()
+                .any(|entry| entry.branch.as_deref() == Some("feat/missing")));
+        });
+    }
+
+    #[test]
+    fn worktree_remove_force_prunes_missing_directory() {
+        let fixture = WorktreeFixture::new("remove-missing-force");
+        with_worktree_base(&fixture.root, || {
+            let target = add_fixture_worktree(&fixture, "missing-force");
+            std::fs::remove_dir_all(&target).unwrap();
+            let result = remove_fixture_worktree(
+                &fixture,
+                &target,
+                Some(true),
+                &AgentRegistry::default(),
+            )
+            .unwrap();
+            assert!(result.ok, "{}", result.output);
+            assert!(!git_worktree_list_impl(fixture.cwd())
+                .unwrap()
+                .iter()
+                .any(|entry| entry.branch.as_deref() == Some("feat/missing-force")));
+        });
+    }
+
+    #[test]
+    fn worktree_remove_dirty_requires_force_and_keeps_file_on_default() {
+        let fixture = WorktreeFixture::new("remove-dirty");
+        with_worktree_base(&fixture.root, || {
+            let target = add_fixture_worktree(&fixture, "dirty");
+            std::fs::write(target.join("keep.txt"), "keep\n").unwrap();
+            let registry = AgentRegistry::default();
+            let error = remove_fixture_worktree(&fixture, &target, None, &registry).unwrap_err();
+            assert!(error.contains("未提交改动"), "{error}");
+            assert_eq!(
+                std::fs::read_to_string(target.join("keep.txt")).unwrap(),
+                "keep\n"
+            );
+            assert!(target.join(".git").exists());
+            let result = remove_fixture_worktree(&fixture, &target, Some(true), &registry).unwrap();
+            assert!(result.ok, "{}", result.output);
+            assert!(!target.exists());
+            assert!(!git_worktree_list_impl(fixture.cwd())
+                .unwrap()
+                .iter()
+                .any(|entry| entry.branch.as_deref() == Some("feat/dirty")));
+        });
+    }
+
+    #[test]
+    fn worktree_remove_locked_worktree_is_rejected_even_with_force() {
+        let fixture = WorktreeFixture::new("remove-locked");
+        with_worktree_base(&fixture.root, || {
+            let target = add_fixture_worktree(&fixture, "locked");
+            ckpt_git(
+                &fixture.repo,
+                &["worktree", "lock", &target.to_string_lossy()],
+            );
+            let error =
+                remove_fixture_worktree(&fixture, &target, Some(true), &AgentRegistry::default())
+                    .unwrap_err();
+            assert!(error.contains("锁定"), "{error}");
+            assert!(target.exists());
+        });
+    }
+
+    fn wait_until(
+        pid: u32,
+        timeout: Duration,
+        mut done: impl FnMut() -> bool,
+        target: &str,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = (pid, target);
+        false
+    }
+
+    #[test]
+    fn worktree_remove_rejects_running_session_even_with_force() {
+        let fixture = WorktreeFixture::new("remove-session");
+        with_worktree_base(&fixture.root, || {
+            let target = add_fixture_worktree(&fixture, "running");
+            let spawned = crate::session_process::spawn_session_command(
+                {
+                    let mut command = std::process::Command::new("node");
+                    command.args(["-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0)); setInterval(() => {}, 1000)"]);
+                    command
+                },
+                "worktree 会话保护测试",
+            )
+            .unwrap();
+            let process = Arc::new(Mutex::new(spawned.process));
+            let stdin = Arc::new(Mutex::new(Some(spawned.stdin)));
+            let pid = lock(&process).id();
+            let registry = AgentRegistry::default();
+            lock(&registry.0).insert(
+                "running-tab".to_string(),
+                AgentProcess {
+                    child: Arc::clone(&process),
+                    stdin: Arc::clone(&stdin),
+                    job: spawned.job,
+                    exit_notified: Arc::new(AtomicBool::new(false)),
+                    on_exit: None,
+                    pid,
+                    cwd: Some(target.canonicalize().unwrap()),
+                    remote: None,
+                },
+            );
+            assert!(registry.running_session_in(&target).as_deref() == Some("running-tab"));
+            let error =
+                remove_fixture_worktree(&fixture, &target, Some(true), &registry).unwrap_err();
+            assert!(error.contains("running-tab"), "{error}");
+            assert!(target.join(".git").exists());
+            drop(registry);
+            assert!(wait_until(
+                pid,
+                Duration::from_secs(5),
+                || lock(&process).try_wait().unwrap().is_some(),
+                "测试会话退出",
+            ));
+        });
+    }
+
+    #[test]
+    fn worktree_mcp_config_is_copied_without_overwriting_worktree_config() {
+        let fixture = WorktreeFixture::new("mcp-config");
+        with_worktree_base(&fixture.root, || {
+            let source_dir = fixture.repo.join(".omp");
+            let worktree = add_fixture_worktree(&fixture, "mcp-config");
+            let target_dir = worktree.join(".omp");
+            std::fs::create_dir_all(&source_dir).unwrap();
+            std::fs::create_dir_all(&target_dir).unwrap();
+            std::fs::write(source_dir.join("mcp.json"), "source").unwrap();
+            std::fs::write(source_dir.join(".mcp.json"), "fallback").unwrap();
+            std::fs::write(source_dir.join(".env"), "secret").unwrap();
+            std::fs::write(target_dir.join("mcp.json"), "target").unwrap();
+
+            copy_project_config(&fixture.repo, &worktree).unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(target_dir.join("mcp.json")).unwrap(),
+                "target"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target_dir.join(".mcp.json")).unwrap(),
+                "fallback"
+            );
+            assert!(!worktree.join(".env").exists());
+            let status = run_git_text(
+                &args_of(&["status", "--porcelain", "--untracked-files=all"]),
+                &worktree,
+                READ_TIMEOUT,
+            )
+            .unwrap();
+            // 工作树原有 mcp.json 是用户改动；复制进来的 .mcp.json 必须已被忽略。
+            assert_eq!(status, "?? .omp/mcp.json\n");
+        });
+    }
+
+    #[test]
+    fn worktree_config_excludes_are_private_and_preserve_common_bytes() {
+        let fixture = WorktreeFixture::new("exclude-scope");
+        with_worktree_base(&fixture.root, || {
+            let source_dir = fixture.repo.join(".omp");
+            let worktree = add_fixture_worktree(&fixture, "exclude-scope");
+            std::fs::create_dir_all(&source_dir).unwrap();
+            std::fs::write(source_dir.join("mcp.json"), "{}").unwrap();
+            let common = fixture.repo.join(".git/info/exclude");
+            let original = b"keep-without-newline\n# raw:\xff";
+            std::fs::write(&common, original).unwrap();
+
+            copy_project_config(&fixture.repo, &worktree).unwrap();
+
+            assert_eq!(std::fs::read(&common).unwrap(), original);
+            assert_eq!(
+                run_git_text(
+                    &args_of(&["status", "--porcelain", "--untracked-files=all"]),
+                    &worktree,
+                    READ_TIMEOUT,
+                )
+                .unwrap(),
+                ""
+            );
+            assert!(run_git_text(
+                &args_of(&["status", "--porcelain", "--untracked-files=all"]),
+                &fixture.repo,
+                READ_TIMEOUT,
+            )
+            .unwrap()
+            .contains(".omp/mcp.json"));
+        });
+    }
+
+    #[test]
+    fn worktree_config_preserves_existing_private_excludes_file() {
+        let fixture = WorktreeFixture::new("exclude-existing");
+        with_worktree_base(&fixture.root, || {
+            let source_dir = fixture.repo.join(".omp");
+            let worktree = add_fixture_worktree(&fixture, "exclude-existing");
+            std::fs::create_dir_all(&source_dir).unwrap();
+            std::fs::write(source_dir.join("mcp.json"), "{}").unwrap();
+            let private = fixture.root.join("private-excludes");
+            std::fs::write(&private, "keep\n").unwrap();
+            ckpt_git(&worktree, &["config", "extensions.worktreeConfig", "true"]);
+            ckpt_git(
+                &worktree,
+                &["config", "--worktree", "core.excludesFile", &private.to_string_lossy()],
+            );
+
+            copy_project_config(&fixture.repo, &worktree).unwrap();
+
+            assert_eq!(std::fs::read_to_string(&private).unwrap(), "keep\n/.omp/mcp.json\n");
+            assert!(run_git_text(
+                &args_of(&["config", "--worktree", "--get", "core.excludesFile"]),
+                &worktree,
+                READ_TIMEOUT,
+            )
+            .unwrap()
+            .trim()
+            .ends_with("private-excludes"));
+        });
+    }
+
+    #[test]
+    fn worktree_mcp_config_rejects_symlinked_target_directory() {
+        let fixture = WorktreeFixture::new("mcp-symlink");
+        with_worktree_base(&fixture.root, || {
+            let source_dir = fixture.repo.join(".omp");
+            let worktree = fixture.worktrees.join("target");
+            let outside = fixture.root.join("outside");
+            std::fs::create_dir_all(&source_dir).unwrap();
+            std::fs::create_dir_all(&worktree).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(source_dir.join("mcp.json"), "source").unwrap();
+            assert!(make_junction(&worktree.join(".omp"), &outside));
+
+            let error = copy_project_config(&fixture.repo, &worktree).unwrap_err();
+
+            assert!(error.contains("符号链接"), "{error}");
+            assert!(!outside.join("mcp.json").exists());
+        });
+    }
+
+    #[test]
+    fn worktree_list_skips_bare_repository_status_probe() {
+        let fixture = WorktreeFixture::new("bare-list");
+        let bare = fixture.root.join("bare.git");
+        let linked = fixture.worktrees.join("bare-linked");
+        ckpt_git(
+            &fixture.repo,
+            &[
+                "clone",
+                "--bare",
+                "-q",
+                &fixture.repo.to_string_lossy(),
+                &bare.to_string_lossy(),
+            ],
+        );
+        ckpt_git(
+            &fixture.repo,
+            &[
+                "--git-dir",
+                &bare.to_string_lossy(),
+                "worktree",
+                "add",
+                "-b",
+                "feat/bare-linked",
+                &linked.to_string_lossy(),
+                "refs/heads/master",
+            ],
+        );
+
+        with_worktree_base(&fixture.root, || {
+            let entries =
+                git_worktree_list_impl(Some(linked.to_string_lossy().to_string())).unwrap();
+
+            assert_eq!(entries.len(), 2);
+            assert!(entries[0].bare);
+            assert!(!entries[0].dirty);
+            assert!(!entries[0].untracked);
+            assert!(!entries[1].bare);
+        });
+    }
+
+    #[test]
+    fn worktree_mcp_config_rejects_symlinked_target_file() {
+        let fixture = WorktreeFixture::new("mcp-file-symlink");
+        with_worktree_base(&fixture.root, || {
+            let worktree = add_fixture_worktree(&fixture, "file-link");
+            let source_dir = fixture.repo.join(".omp");
+            let target_dir = worktree.join(".omp");
+            let outside_file = fixture.root.join("outside-mcp.json");
+            std::fs::create_dir_all(&source_dir).unwrap();
+            std::fs::create_dir_all(&target_dir).unwrap();
+            std::fs::write(source_dir.join("mcp.json"), "source").unwrap();
+            if std::os::windows::fs::symlink_file(&outside_file, target_dir.join("mcp.json"))
+                .is_err()
+            {
+                eprintln!("跳过符号链接用例：本机没有创建链接的权限");
+                return;
+            }
+
+            let error = copy_project_config(&fixture.repo, &worktree).unwrap_err();
+
+            assert!(error.contains("符号链接"), "{error}");
+            assert!(!outside_file.exists());
+        });
+    }
+
+    #[test]
+    fn worktree_config_copy_failure_preserves_hook_output() {
+        let fixture = WorktreeFixture::new("copy-failure");
+        let hooks = fixture.root.join("hooks");
+        std::fs::create_dir_all(fixture.repo.join(".omp")).unwrap();
+        std::fs::create_dir_all(&hooks).unwrap();
+        ckpt_git(
+            &fixture.repo,
+            &["config", "core.hooksPath", &hooks.to_string_lossy()],
+        );
+        // 源配置未提交，新工作树中的同名配置被 checkout hook 写成目录，复制必须失败。
+        std::fs::write(fixture.repo.join(".omp/mcp.json"), "{}").unwrap();
+        std::fs::write(hooks.join("post-checkout"), "#!/bin/sh\nmkdir -p .omp/mcp.json\nprintf 'hook output\\n' > hook-output.txt\nexit 0\n").unwrap();
+
+        with_worktree_base(&fixture.root, || {
+            let error = git_worktree_create_impl(
+                fixture.cwd(),
+                Some("feat/copy-failure".to_string()),
+                None,
+            )
+            .err()
+            .expect("配置复制失败必须返回错误");
+
+            assert!(error.contains("目标不是普通文件"), "{error}");
+            assert!(error.contains("工作树保留在"), "{error}");
+            let listed = git_worktree_list_impl(fixture.cwd()).unwrap();
+            let target = listed
+                .iter()
+                .find(|entry| entry.branch.as_deref() == Some("feat/copy-failure"))
+                .map(|entry| std::path::PathBuf::from(&entry.path))
+                .expect("配置复制失败后必须保留工作树登记");
+            assert_eq!(
+                std::fs::read_to_string(target.join("hook-output.txt")).unwrap(),
+                "hook output\n"
+            );
+            assert!(target.join(".omp/mcp.json").is_dir());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worktree_creation_copies_project_context_without_secrets() {
+        let fixture = WorktreeFixture::new("context-copy");
+        with_worktree_base(&fixture.root, || {
+            std::fs::create_dir_all(fixture.repo.join(".omp")).unwrap();
+            std::fs::write(fixture.repo.join("AGENTS.md"), "project agents\n").unwrap();
+            std::fs::write(fixture.repo.join(".omp/AGENTS.md"), "preferred agents\n").unwrap();
+            std::fs::write(fixture.repo.join(".omp/RULES.md"), "project rules\n").unwrap();
+            std::fs::write(fixture.repo.join(".omp/SYSTEM.md"), "project system\n").unwrap();
+            std::fs::write(
+                fixture.repo.join(".omp/APPEND_SYSTEM.md"),
+                "project append\n",
+            )
+            .unwrap();
+            std::fs::write(fixture.repo.join(".omp/AGENTS.evolved.md"), "evolved\n").unwrap();
+            std::fs::write(fixture.repo.join(".omp/.env"), "secret").unwrap();
+
+            let created =
+                git_worktree_create_impl(fixture.cwd(), Some("feat/context".to_string()), None)
+                    .unwrap();
+            let target = std::path::PathBuf::from(created.path);
+
+            assert_eq!(
+                std::fs::read_to_string(target.join(".omp/AGENTS.md")).unwrap(),
+                "preferred agents\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target.join(".omp/RULES.md")).unwrap(),
+                "project rules\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target.join(".omp/SYSTEM.md")).unwrap(),
+                "project system\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target.join(".omp/APPEND_SYSTEM.md")).unwrap(),
+                "project append\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target.join(".omp/AGENTS.evolved.md")).unwrap(),
+                "evolved\n"
+            );
+            assert!(!target.join(".omp/.env").exists());
+
+            std::fs::remove_file(fixture.repo.join(".omp/AGENTS.md")).unwrap();
+            let root_created = git_worktree_create_impl(
+                fixture.cwd(),
+                Some("feat/root-context".to_string()),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(
+                    std::path::PathBuf::from(root_created.path).join("AGENTS.md")
+                )
+                .unwrap(),
+                "project agents\n"
+            );
+        });
+    }
+
+    #[test]
+    fn worktree_create_recovers_empty_directory_and_dangling_branch() {
+        let fixture = WorktreeFixture::new("resume");
+        let target = fixture.worktrees.join("feat-resume");
+        std::fs::create_dir(&target).unwrap();
+        ckpt_git(&fixture.repo, &["branch", "feat/resume"]);
+
+        let created = create_worktree_at(
+            &fixture.location(),
+            &target,
+            "feat/resume",
+            WorktreeBranchMode::Create,
+        )
+        .unwrap();
+        assert_eq!(created.branch, "feat/resume");
+        assert!(target.join(".git").exists());
+        let listed = git_worktree_list_impl(fixture.cwd()).unwrap();
+        assert!(listed.iter().any(|entry| {
+            worktree_entry_matches(&entry.path, &worktree_path_key(&target.to_string_lossy()))
+                && entry.branch.as_deref() == Some("feat/resume")
+        }));
+    }
+
+    #[test]
+    fn worktree_create_preserves_nonempty_unregistered_directory() {
+        let fixture = WorktreeFixture::new("nonempty");
+        let target = fixture.worktrees.join("feat-keep");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "user data\n").unwrap();
+
+        let error = create_worktree_at(
+            &fixture.location(),
+            &target,
+            "feat/keep",
+            WorktreeBranchMode::Create,
+        )
+        .unwrap_err();
+        assert!(error.contains("不为空"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(target.join("keep.txt")).unwrap(),
+            "user data\n"
+        );
+        assert!(!fixture.branch_exists("feat/keep"));
+    }
+
+    #[test]
+    fn worktree_create_rejects_registered_directory_without_removing_it() {
+        let fixture = WorktreeFixture::new("registered");
+        let target = fixture.worktrees.join("used");
+        ckpt_git(
+            &fixture.repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/used",
+                &target.to_string_lossy(),
+            ],
+        );
+
+        let error = create_worktree_at(
+            &fixture.location(),
+            &target,
+            "feat/used",
+            WorktreeBranchMode::Create,
+        )
+        .unwrap_err();
+        assert!(error.contains("已登记"), "{error}");
+        assert!(target.join(".git").exists());
+    }
+
+    #[test]
+    fn worktree_create_reuses_only_dangling_branch_at_base_commit() {
+        let fixture = WorktreeFixture::new("moved");
+        ckpt_git(&fixture.repo, &["checkout", "-qb", "feat/moved"]);
+        std::fs::write(fixture.repo.join("later.txt"), "later\n").unwrap();
+        ckpt_git(&fixture.repo, &["add", "later.txt"]);
+        ckpt_git(&fixture.repo, &["commit", "-qm", "later"]);
+        ckpt_git(&fixture.repo, &["checkout", "-q", "-"]);
+        let branch_before = run_git_text(
+            &args_of(&["rev-parse", "refs/heads/feat/moved"]),
+            &fixture.repo,
+            READ_TIMEOUT,
+        )
+        .unwrap();
+
+        let error = create_worktree_at(
+            &fixture.location(),
+            &fixture.worktrees.join("moved"),
+            "feat/moved",
+            WorktreeBranchMode::Create,
+        )
+        .unwrap_err();
+        assert!(error.contains("基准提交"), "{error}");
+        assert_eq!(
+            run_git_text(
+                &args_of(&["rev-parse", "refs/heads/feat/moved"]),
+                &fixture.repo,
+                READ_TIMEOUT,
+            )
+            .unwrap(),
+            branch_before
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worktree_create_detects_registration_through_junction() {
+        let fixture = WorktreeFixture::new("junction-registered");
+        let link = fixture.root.join("linked-wt");
+        let target = add_fixture_worktree(&fixture, "registered");
+        // 从联接拼写访问同一个已登记工作树。
+        assert!(make_junction(&link, &fixture.worktrees));
+        let error = create_worktree_at(
+            &fixture.location(),
+            &link.join(target.file_name().unwrap()),
+            "feat/registered",
+            WorktreeBranchMode::Create,
+        )
+        .unwrap_err();
+        assert!(error.contains("已登记"), "{error}");
+    }
+
+    #[test]
+    fn worktree_create_rejects_branch_checked_out_elsewhere() {
+        let fixture = WorktreeFixture::new("occupied");
+        let first = fixture.worktrees.join("first");
+        ckpt_git(
+            &fixture.repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/occupied",
+                &first.to_string_lossy(),
+            ],
+        );
+
+        for mode in [WorktreeBranchMode::Create, WorktreeBranchMode::Checkout] {
+            let error = create_worktree_at(
+                &fixture.location(),
+                &fixture.worktrees.join("second"),
+                "feat/occupied",
+                mode,
+            )
+            .unwrap_err();
+            assert!(error.contains("其他工作树"), "{error}");
+        }
+        assert!(first.join(".git").exists());
+    }
+
+    #[test]
+    fn worktree_create_failure_rolls_back_new_branch_and_worktree() {
+        let fixture = WorktreeFixture::new("rollback");
+        let hooks = fixture.root.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        std::fs::write(hooks.join("post-checkout"), "#!/bin/sh\nexit 1\n").unwrap();
+        ckpt_git(
+            &fixture.repo,
+            &["config", "core.hooksPath", &hooks.to_string_lossy()],
+        );
+        let target = fixture.worktrees.join("failed");
+
+        let error = create_worktree_at(
+            &fixture.location(),
+            &target,
+            "feat/failed",
+            WorktreeBranchMode::Create,
+        )
+        .unwrap_err();
+        assert!(error.contains("git worktree add 失败"), "{error}");
+        assert!(!fixture.branch_exists("feat/failed"));
+        assert!(!target.exists());
+        assert!(!git_worktree_list_impl(fixture.cwd())
+            .unwrap()
+            .iter()
+            .any(|entry| entry.branch.as_deref() == Some("feat/failed")));
+    }
+
+    #[test]
+    fn worktree_create_failure_keeps_preexisting_branch() {
+        let fixture = WorktreeFixture::new("keep-branch");
+        ckpt_git(&fixture.repo, &["branch", "feat/existing"]);
+        let hooks = fixture.root.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        std::fs::write(hooks.join("post-checkout"), "#!/bin/sh\nexit 1\n").unwrap();
+        ckpt_git(
+            &fixture.repo,
+            &["config", "core.hooksPath", &hooks.to_string_lossy()],
+        );
+        let target = fixture.worktrees.join("existing");
+
+        let error = create_worktree_at(
+            &fixture.location(),
+            &target,
+            "feat/existing",
+            WorktreeBranchMode::Checkout,
+        )
+        .unwrap_err();
+        assert!(error.contains("git worktree add 失败"), "{error}");
+        assert!(fixture.branch_exists("feat/existing"));
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn worktree_create_failure_preserves_dirty_worktree() {
+        let fixture = WorktreeFixture::new("dirty");
+        let hooks = fixture.root.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        std::fs::write(
+            hooks.join("post-checkout"),
+            "#!/bin/sh\nprintf 'hook output\\n' > hook-output.txt\nexit 1\n",
+        )
+        .unwrap();
+        ckpt_git(
+            &fixture.repo,
+            &["config", "core.hooksPath", &hooks.to_string_lossy()],
+        );
+        let target = fixture.worktrees.join("dirty");
+
+        let error = create_worktree_at(
+            &fixture.location(),
+            &target,
+            "feat/dirty",
+            WorktreeBranchMode::Create,
+        )
+        .unwrap_err();
+        assert!(error.contains("git worktree add 失败"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(target.join("hook-output.txt")).unwrap(),
+            "hook output\n"
+        );
+        assert!(fixture.branch_exists("feat/dirty"));
+        assert!(git_worktree_list_impl(fixture.cwd())
+            .unwrap()
+            .iter()
+            .any(|entry| entry.branch.as_deref() == Some("feat/dirty")));
+    }
+
+    #[test]
+    fn worktree_create_checks_out_existing_unoccupied_branch() {
+        let fixture = WorktreeFixture::new("checkout");
+        ckpt_git(&fixture.repo, &["branch", "feat/existing"]);
+        let target = fixture.worktrees.join("existing");
+
+        let created = create_worktree_at(
+            &fixture.location(),
+            &target,
+            "feat/existing",
+            WorktreeBranchMode::Checkout,
+        )
+        .unwrap();
+        assert_eq!(created.branch, "feat/existing");
+        assert!(target.join(".git").exists());
     }
 
     #[test]

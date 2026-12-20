@@ -628,3 +628,19 @@ html.omp-desktop-activity body {
   background-color: rgba(0, 0, 0, 0.006) !important;
   transition: none !important;
 }
+
+/* ===== 会话提醒卡片窗口（高度随条目数由 Rust 设置，不能锁死） ===== */
+html.omp-desktop-notice,
+html.omp-desktop-notice body,
+html.omp-desktop-notice #app {
+  background: transparent !important;
+  overflow: hidden;
+  width: 340px !important;
+  height: 100vh !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+html.omp-desktop-notice body {
+  background-color: rgba(0, 0, 0, 0.006) !important;
+  transition: none !important;
+}

@@ -292,6 +292,18 @@ static ACTIONS: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             ],
         },
         ActionSpec {
+            id: "sessions.open",
+            domain: "sessions",
+            title: "打开会话",
+            description: "在主窗口工作台打开指定会话（与桌面提醒卡片点击同一链路）；不新建进程，已归档会话拒绝，归档需先恢复。",
+            risk: ActionRisk::Read,
+            sensitive: false,
+            sensitive_read: false,
+            long_running: false,
+            effect: "immediate",
+            params: vec![P("id", "string", true, "会话 id")],
+        },
+        ActionSpec {
             id: "sessions.archive",
             domain: "sessions",
             title: "归档会话",

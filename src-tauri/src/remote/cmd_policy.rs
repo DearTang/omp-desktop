@@ -159,6 +159,12 @@ const DENY: &[&str] = &[
     "desktop_activity_show",
     "desktop_activity_latest",
     "desktop_activity_hide",
+    // 会话提醒卡片窗：只在桌面端显示，远程端没有本地桌面
+    "desktop_notice_update",
+    "desktop_notice_latest",
+    "desktop_notice_hide",
+    "desktop_notice_open",
+    "desktop_notice_dismiss",
     // 主窗口背景材质：远程端没有本地窗口可设置
     "set_window_material",
 ];

@@ -10,7 +10,7 @@
 |---|---|---|---|
 | 定时任务 | ✅ | `schedules.list` / `schedules.save` / `schedules.delete` / `schedules.run` | Phase 0 |
 | 项目 | ✅ | `projects.list` / `projects.register` / `projects.update` / `projects.archive` / `projects.restore` / `projects.delete` | Phase 0 |
-| 会话归档与清理 | ✅ | `sessions.list` / `sessions.archive` / `sessions.restore` / `sessions.delete` | Phase 0 |
+| 会话归档与清理 | ✅ | `sessions.list` / `sessions.open` / `sessions.archive` / `sessions.restore` / `sessions.delete` | Phase 0 |
 | 流程库（技能类） | ✅ | `flows.list` / `flows.save`（技能正文复用 `save_skill`） | Phase 0 |
 | 供应商与模型 | ✅ | `providers.list` / `providers.save` / `providers.delete` / `models.list` / `models.set_roles` | Phase 0 |
 | 技能与命令清单 | ✅（只读） | `skills.list` | Phase 2 补齐写操作 |

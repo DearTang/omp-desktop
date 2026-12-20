@@ -18,6 +18,7 @@ import {
   isExpectedFailure,
   resetExpectedFailureThrottleForTests,
   shouldLogExpectedFailure,
+  shouldLogFailure,
 } from '@/api/omp/bridge'
 
 /** 限流表是模块级 Map：用例之间必须清空，否则先跑的用例挡住了后面的 */
@@ -66,6 +67,15 @@ describe('isExpectedFailure：失败性质判定', () => {
 
   it('配额类的 HTTP 5xx 不是预期性失败', () => {
     expect(isExpectedFailure('quota_query_test', '配额响应缺少 data（code=Some(500)）')).toBe(false)
+  })
+
+  it('配额轮询的凭据失效（API 返回 1000 身份验证失败 / 401 登录过期）是预期性失败', () => {
+    expect(
+      isExpectedFailure('quota_query_test', '配额响应缺少 data（code=Some(1000) msg=Some("身份验证失败。")）'),
+    ).toBe(true)
+    expect(isExpectedFailure('quota_refresh_all', '配额请求失败：HTTP 401 登录已过期')).toBe(true)
+    // 只对配额轮询命令生效，其它命令同类文案仍按 ERROR
+    expect(isExpectedFailure('minimax_reset_status', '身份验证失败')).toBe(false)
   })
 
   it('非配额命令的同类文案不是预期性失败（分级只对白名单命令生效）', () => {
@@ -148,5 +158,21 @@ describe('shouldLogExpectedFailure：限流', () => {
     // 各自第二次仍被压
     expect(shouldLogExpectedFailure('zcode_reset_status', '尚未获取 ZCode 登录信息', T0 + 60_000)).toBe(false)
     expect(shouldLogExpectedFailure('minimax_reset_status', '尚未获取 MiniMax 登录信息', T0 + 60_000)).toBe(false)
+  })
+
+  it('不同错误文案持续出现时限流表仍有上限', () => {
+    for (let i = 0; i < 2000; i += 1) {
+      expect(shouldLogFailure('quota_query_test', `request-${i}`, T0 + i)).toBe(true)
+    }
+    expect(shouldLogFailure('quota_query_test', 'request-0', T0 + 1)).toBe(true)
+  })
+
+  it('非预期真故障（网络错误）共用限流表：10 分钟内只落第一条', () => {
+    const message = '配额请求失败：error sending request for url (https://relay.example.com/api)'
+    expect(shouldLogFailure('quota_query_test', message, T0)).toBe(true)
+    expect(shouldLogFailure('quota_query_test', message, T0 + 5 * 60_000)).toBe(false)
+    expect(shouldLogFailure('quota_query_test', message, T0 + 10 * 60_000 + 1)).toBe(true)
+    // 不同命令的同文案各自计数
+    expect(shouldLogFailure('quota_refresh_all', message, T0 + 60_000)).toBe(true)
   })
 })

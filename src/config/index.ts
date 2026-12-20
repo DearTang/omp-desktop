@@ -8,7 +8,16 @@ export const FLOAT_PANEL_URL = '/float-panel'
 export const DESKTOP_PET_URL = '/desktop-pet'
 /** 桌面操作提示（独立小窗）：CUA 动作执行时显示会话与目标 */
 export const DESKTOP_ACTIVITY_URL = '/desktop-activity'
+/** 会话提醒卡片（独立小窗）：主窗口不可见时显示授权/选择/计划/完成/失败提醒 */
+export const DESKTOP_NOTICE_URL = '/desktop-notice'
 /** 无需登录的路由白名单 */
-export const ROUTER_WHITE_LIST = [LOGIN_URL, FLOAT_BALL_URL, FLOAT_PANEL_URL, DESKTOP_PET_URL, DESKTOP_ACTIVITY_URL]
+export const ROUTER_WHITE_LIST = [
+  LOGIN_URL,
+  FLOAT_BALL_URL,
+  FLOAT_PANEL_URL,
+  DESKTOP_PET_URL,
+  DESKTOP_ACTIVITY_URL,
+  DESKTOP_NOTICE_URL,
+]
 export const DEFAULT_PRIMARY = '#409EFF'
 export const INACTIVITY_LIMIT_MS = 60 * 60 * 1000

@@ -162,12 +162,8 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
       return { workspace: created.path, worktreePath: created.path, sourceCwd: workspace }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
-      if (explicit) {
-        toast(t('omp.worktreeCreateAborted', { reason }), { type: 'error' })
-        return null
-      }
-      toast(t('omp.worktreeCreateFailed', { reason }), { type: 'warning' })
-      return { workspace, worktreePath: '', sourceCwd: '' }
+      toast(t('omp.worktreeCreateAborted', { reason }), { type: 'error' })
+      return null
     }
   }
 
@@ -178,7 +174,7 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
     const projectPath = currentProjectHome.value || workspace
     const declinedKey = `${PROJECT_INIT_DECLINED_PREFIX}${projectPath}`
     if (localStorage.getItem(declinedKey) === '1') return false
-    const files = await listContextFiles(workspace).catch(() => null)
+    const files = await listContextFiles(projectPath).catch(() => null)
     if (!Array.isArray(files)) return false
     if (files.some((file) => file.kind === 'agents' && file.scope === 'project' && file.exists)) return false
     const confirmed = await confirmDialogAction({
@@ -271,7 +267,7 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
         if (!preparedSource) return
         workspace = preparedSource.workspace
       }
-      const initBeforePrompt = remoteHostId ? false : await shouldOfferProjectInit(workspace, text)
+      const initBeforePrompt = remoteHostId ? false : await shouldOfferProjectInit(preparedSource?.sourceCwd || workspace, text)
       taskId = nextTemporaryTaskId()
       title = text.startsWith('/') ? defaultSessionTitle() : titleFromText(text) || defaultSessionTitle()
       if (remoteHostId && hermesMode.value) {

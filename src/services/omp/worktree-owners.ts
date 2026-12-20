@@ -106,6 +106,11 @@ export function worktreeOwnerOf(path: string): string {
   return raw ? owners[raw] ?? '' : ''
 }
 
+/** 会话配置归属：worktree 用源项目，普通目录用自身。 */
+export function projectConfigPathOf(path: string): string {
+  return worktreeOwnerOf(path) || path.trim()
+}
+
 /** 账本快照：随远程侧栏账本下发，远端据此把 worktree 会话归到源项目 */
 export function worktreeOwnerEntries(): Record<string, string> {
   return { ...owners }

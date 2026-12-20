@@ -22,7 +22,11 @@ interface HljsLike {
 let hljs: HljsLike | null = null
 let loading: Promise<boolean> | null = null
 
-/** 语言包清单与 `services/omp/markdown.ts` 的 loadRenderer 保持同一份 */
+/**
+ * 语言包清单 = `services/omp/markdown.ts` 的 loadRenderer 那份 + 文件查看常见语言
+ * （rust / toml / go / java / c / cpp / csharp / css / scss / less / sql / dockerfile /
+ * makefile / powershell / diff）。hljs core 是模块单例，两边注册的语言互相可见。
+ */
 async function loadHighlight(): Promise<boolean> {
   if (hljs) return true
   if (loading) return loading
@@ -36,9 +40,24 @@ async function loadHighlight(): Promise<boolean> {
     import('highlight.js/lib/languages/yaml'),
     import('highlight.js/lib/languages/xml'),
     import('highlight.js/lib/languages/markdown'),
+    import('highlight.js/lib/languages/rust'),
+    import('highlight.js/lib/languages/ini'),
+    import('highlight.js/lib/languages/go'),
+    import('highlight.js/lib/languages/java'),
+    import('highlight.js/lib/languages/c'),
+    import('highlight.js/lib/languages/cpp'),
+    import('highlight.js/lib/languages/csharp'),
+    import('highlight.js/lib/languages/css'),
+    import('highlight.js/lib/languages/scss'),
+    import('highlight.js/lib/languages/less'),
+    import('highlight.js/lib/languages/sql'),
+    import('highlight.js/lib/languages/dockerfile'),
+    import('highlight.js/lib/languages/makefile'),
+    import('highlight.js/lib/languages/powershell'),
+    import('highlight.js/lib/languages/diff'),
     import('highlight.js/styles/github-dark.css'),
   ])
-    .then(([core, ts, js, python, json, bash, yaml, xml, markdown]) => {
+    .then(([core, ts, js, python, json, bash, yaml, xml, markdown, rust, ini, go, java, c, cpp, csharp, css, scss, less, sql, dockerfile, makefile, powershell, diff]) => {
       const instance = core.default as unknown as HljsLike
       instance.registerLanguage('typescript', ts.default)
       instance.registerLanguage('javascript', js.default)
@@ -50,6 +69,21 @@ async function loadHighlight(): Promise<boolean> {
       instance.registerLanguage('xml', xml.default)
       instance.registerLanguage('html', xml.default)
       instance.registerLanguage('markdown', markdown.default)
+      instance.registerLanguage('rust', rust.default)
+      instance.registerLanguage('ini', ini.default)
+      instance.registerLanguage('go', go.default)
+      instance.registerLanguage('java', java.default)
+      instance.registerLanguage('c', c.default)
+      instance.registerLanguage('cpp', cpp.default)
+      instance.registerLanguage('csharp', csharp.default)
+      instance.registerLanguage('css', css.default)
+      instance.registerLanguage('scss', scss.default)
+      instance.registerLanguage('less', less.default)
+      instance.registerLanguage('sql', sql.default)
+      instance.registerLanguage('dockerfile', dockerfile.default)
+      instance.registerLanguage('makefile', makefile.default)
+      instance.registerLanguage('powershell', powershell.default)
+      instance.registerLanguage('diff', diff.default)
       hljs = instance
       return true
     })
@@ -60,10 +94,18 @@ async function loadHighlight(): Promise<boolean> {
   return loading
 }
 
-/** 扩展名 → hljs 语言名。未命中返回空串（按纯文本渲染，不着色） */
+/** 文件名 / 扩展名 → hljs 语言名。未命中返回空串（按纯文本渲染，不着色） */
 export function highlightLanguageOf(path: string): string {
-  const ext = path.slice(path.lastIndexOf('.') + 1).toLowerCase()
-  switch (ext) {
+  const base = path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1).toLowerCase()
+  switch (base) {
+    case 'dockerfile':
+      return 'dockerfile'
+    case 'makefile':
+      return 'makefile'
+  }
+  const dot = base.lastIndexOf('.')
+  if (dot < 0) return ''
+  switch (base.slice(dot + 1)) {
     case 'ts':
     case 'tsx':
     case 'mts':
@@ -91,23 +133,43 @@ export function highlightLanguageOf(path: string): string {
     case 'html':
     case 'htm':
     case 'svg':
+    case 'xml':
       return 'xml'
     case 'md':
     case 'markdown':
       return 'markdown'
     case 'css':
+      return 'css'
     case 'scss':
+      return 'scss'
     case 'less':
-      return 'xml'
+      return 'less'
     case 'rs':
+      return 'rust'
     case 'toml':
+      return 'ini'
     case 'go':
+      return 'go'
     case 'java':
+      return 'java'
     case 'c':
     case 'h':
+      return 'c'
     case 'cpp':
     case 'hpp':
-      return ''
+    case 'cc':
+    case 'cxx':
+      return 'cpp'
+    case 'cs':
+      return 'csharp'
+    case 'sql':
+      return 'sql'
+    case 'ps1':
+    case 'psm1':
+      return 'powershell'
+    case 'diff':
+    case 'patch':
+      return 'diff'
     default:
       return ''
   }

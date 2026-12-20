@@ -2,10 +2,9 @@
 /**
  * 单文件 unified diff 渲染与行评论入口。
  *
- * 只做行级着色（+/-/@@/元信息），不做语法高亮：ZCode 那套 diff 基础设施
- * （MultiFileDiff + worker 池 + shiki）约 900 行，且历史上因为 shiki-js 的正则
- * 把 V8 code cage 撑满导致 renderer OOM。纯行着色零依赖、零 worker，
- * 对「看清改了什么」这个诉求已经够用。
+ * 行级着色（+/-/@@/元信息）+ 按文件类型语法高亮：语法高亮复用
+ * `services/omp/file-highlight.ts` 的 hljs 按需语言包，不引入 worker 池，
+ * 避免 ZCode 那套 shiki + worker 基础设施把 renderer 内存撑爆的历史问题。
  */
 import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { useLocale } from '@/composables/useLocale'
@@ -13,6 +12,7 @@ import { MyButton, MyIcon, MyResultState, MySpinner } from '@/components/MyUI'
 import type { GitDiffResult } from '@/api/omp/types'
 import { normalizeDiffLineRange } from '@/services/omp/diff-comment'
 import { parseUnifiedDiff, type DiffLine } from '@/services/omp/diff-lines'
+import { ensureFileHighlight, highlightLanguageOf, highlightLines } from '@/services/omp/file-highlight'
 import {
   REVIEW_COMMENTS_CHANGED_EVENT,
   listReviewComments,
@@ -33,11 +33,54 @@ const props = defineProps<{
   workspace?: string
   /** git status 分组；同文件 staged/unstaged 的评论与过期判定必须分开 */
   section?: string
+  /** 只读查看（远程 Git 面板）：不显示评论入口，不响应选行 */
+  readOnly?: boolean
 }>()
 const { t } = useLocale()
 
 const lines = computed<DiffLine[]>(() => parseUnifiedDiff(props.diff?.patch ?? ''))
 const filePath = computed(() => props.path?.trim() || props.diff?.path || '')
+
+/**
+ * 语言包与 diff 并行加载：就绪后 `hljsReady` 翻一次触发 codeHtml 重算。
+ * 行高亮按新旧两侧分别整块算：新侧 = ctx + add，旧侧 = del + ctx，跨行 token
+ * （块注释 / 模板字符串）在各自文件序列里连续，删除块里的未闭合 token 也不会
+ * 污染后面的新增行。
+ */
+const hljsReady = ref(false)
+onMounted(() => {
+  void ensureFileHighlight().then((ok) => {
+    hljsReady.value = ok
+  })
+})
+const language = computed(() => highlightLanguageOf(filePath.value))
+/** unified diff 的正文前缀：add `+`、del `-`、ctx 空格；异常 ctx（无前导空格）整行按正文算 */
+function signOf(line: DiffLine): string {
+  return line.kind === 'ctx' && !line.text.startsWith(' ') ? '' : line.text.slice(0, 1)
+}
+function bodyOf(line: DiffLine): string {
+  return line.kind === 'ctx' && !line.text.startsWith(' ') ? line.text : line.text.slice(1)
+}
+const codeHtml = computed<string[]>(() => {
+  void hljsReady.value
+  const rows = lines.value
+  const out: string[] = rows.map(() => '')
+  const newSide: number[] = []
+  const oldSide: number[] = []
+  rows.forEach((line, index) => {
+    if (line.kind === 'add' || line.kind === 'ctx') newSide.push(index)
+    if (line.kind === 'del' || line.kind === 'ctx') oldSide.push(index)
+  })
+  const newHtml = highlightLines(newSide.map((index) => bodyOf(rows[index]!)), language.value)
+  const oldHtml = highlightLines(oldSide.map((index) => bodyOf(rows[index]!)), language.value)
+  newSide.forEach((index, at) => {
+    out[index] = newHtml[at] ?? ''
+  })
+  oldSide.forEach((index, at) => {
+    if (rows[index]!.kind === 'del') out[index] = oldHtml[at] ?? ''
+  })
+  return out
+})
 const selection = ref<{ start: number; end: number } | null>(null)
 const anchorIndex = ref<number | null>(null)
 const activeIndex = ref<number | null>(null)
@@ -60,6 +103,7 @@ function onCommentsChanged(event: Event): void {
 }
 
 function commentForLine(line: DiffLine): ReviewComment | undefined {
+  if (props.readOnly) return undefined
   return fileComments.value.find((comment) => reviewCommentMatchesLine(comment, line))
 }
 
@@ -91,7 +135,7 @@ const selectedRange = computed(() => {
     .filter((value): value is number => typeof value === 'number')
   return normalizeDiffLineRange(numbers[0] ?? 1, numbers.at(-1) ?? 1)
 })
-const canComment = computed(() => !!selection.value && !!filePath.value)
+const canComment = computed(() => !props.readOnly && !!selection.value && !!filePath.value)
 
 /** 浏览器文本选区的端点 → diff 行下标；选区跨出 diff 时忽略。 */
 function indexOfNode(node: Node | null): number | null {
@@ -125,7 +169,7 @@ function setSelection(start: number, end: number): void {
 
 /** 修饰键点行：第一行定锚点，再点一行扩成区间；单击仍只选中文本。 */
 function onLinePointerDown(event: PointerEvent, index: number): void {
-  if (event.button !== 0) return
+  if (event.button !== 0 || props.readOnly) return
   const line = lines.value[index]
   if (!line || line.kind === 'meta' || line.kind === 'hunk') return
   const extend = event.shiftKey || event.ctrlKey || event.metaKey
@@ -226,7 +270,7 @@ onBeforeUnmount(() => {
     <div v-else class="git-diff-body">
       <header class="git-diff-toolbar">
         <p v-if="diff?.summary" data-select-all-exclude class="git-diff-note">{{ diff.summary }}</p>
-        <MyButton size="small" variant="secondary" :disabled="!canComment" @click="commentOpen = true">
+        <MyButton v-if="!props.readOnly" size="small" variant="secondary" :disabled="!canComment" @click="commentOpen = true">
           <MyIcon name="ChatLineSquare" />{{ t('omp.diffCommentAction') }}
         </MyButton>
       </header>
@@ -246,6 +290,7 @@ onBeforeUnmount(() => {
           :key="index"
           class="git-diff-line"
           :class="[`is-${line.kind}`, {
+            'has-syntax': line.kind !== 'meta' && line.kind !== 'hunk' && hljsReady && !!language,
             'is-comment-range': selection && index >= selection.start && index <= selection.end,
             'is-comment-active': index === activeIndex,
           }]"
@@ -256,7 +301,8 @@ onBeforeUnmount(() => {
           <span class="git-diff-no" data-select-all-exclude>{{ line.oldNo ?? '' }}</span>
           <span class="git-diff-no" data-select-all-exclude>{{ line.newNo ?? '' }}</span>
           <span class="git-diff-cell">
-            <span class="git-diff-text">{{ line.text }}</span>
+            <span v-if="line.kind === 'meta' || line.kind === 'hunk'" class="git-diff-text">{{ line.text }}</span>
+            <span v-else class="git-diff-text"><span class="git-diff-sign">{{ signOf(line) }}</span><span v-html="codeHtml[index]" /></span>
             <button
               v-if="commentForLine(line)"
               type="button"
@@ -310,13 +356,15 @@ onBeforeUnmount(() => {
 .git-diff-toolbar { display: flex; align-items: center; gap: $space-2; margin-bottom: 4px; }
 .git-diff-note { margin: 0; flex: 1; color: var(--text-tertiary); font-size: $fs-xs; }
 .git-diff-hint { margin: 0 0 6px; color: var(--text-tertiary); font-size: $fs-xs; }
-.git-diff-scroll { max-height: 420px; overflow: auto; border: 1px solid var(--glass-border); border-radius: $radius-md; background: var(--glass-bg-float); }
+/* 深底（与 FileViewPane 源码视图、聊天代码块同款 github-dark 底色）：
+   语法 token 色来自 github-dark 调色板，浅色主题下压在浅底上对比度不够 */
+.git-diff-scroll { max-height: 420px; overflow: auto; border: 1px solid var(--glass-border); border-radius: $radius-md; background: rgb(13 17 23 / 0.82); color: #c9d1d9; }
 .git-diff-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .git-diff-line { display: grid; grid-template-columns: 44px 44px minmax(0, 1fr); font: $fs-xs var(--font-mono); line-height: 1.6; }
 .git-diff-line.is-comment-active { box-shadow: inset 3px 0 var(--accent); }
 .git-diff-line:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .git-diff-line.is-comment-range { box-shadow: inset 3px 0 var(--accent); background-color: color-mix(in srgb, var(--accent) 10%, transparent); }
-.git-diff-no { padding: 0 6px; text-align: right; color: var(--text-tertiary); user-select: none; }
+.git-diff-no { padding: 0 6px; text-align: right; color: #8b949e; user-select: none; }
 .git-diff-cell { position: relative; min-width: 0; padding-right: 26px; }
 .git-diff-comment-marker {
   position: absolute;
@@ -337,7 +385,13 @@ onBeforeUnmount(() => {
   &:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 }
 .git-diff-text { padding: 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.git-diff-line.is-meta, .git-diff-line.is-hunk { color: var(--text-tertiary); background: var(--bg-elevated); }
-.git-diff-line.is-add { color: var(--success); background: color-mix(in srgb, var(--success) 10%, transparent); }
-.git-diff-line.is-del { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.git-diff-sign { white-space: pre; }
+.git-diff-line.is-meta, .git-diff-line.is-hunk { color: #8b949e; background: rgb(255 255 255 / 4%); }
+.git-diff-line.is-add { background: color-mix(in srgb, var(--success) 12%, transparent); }
+.git-diff-line.is-del { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+/* 无语言可高亮时整行保持绿/红；有语法高亮时只给 +/- 前缀和行号保留行级色 */
+.git-diff-line.is-add:not(.has-syntax) { color: var(--success); }
+.git-diff-line.is-del:not(.has-syntax) { color: var(--danger); }
+.git-diff-line.is-add .git-diff-sign { color: var(--success); }
+.git-diff-line.is-del .git-diff-sign { color: var(--danger); }
 </style>

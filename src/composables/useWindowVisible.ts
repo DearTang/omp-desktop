@@ -28,6 +28,20 @@ export function installWindowVisibility(): void {
   ensureInstalled()
 }
 
+/**
+ * 主窗口此刻是否「用户能看到」：桌面端要求窗口可见且获得焦点
+ * （WebView2 的 hide 不翻 document.hidden，只能靠 Rust 的可见性事件），
+ * 远程端按浏览器标签页可见性判断。
+ *
+ * 分屏可见但失焦会判为不可见——提醒落到桌面右上角，仍在视野内，
+ * 不做 Win32 遮挡检测。
+ */
+export function isMainWindowForeground(): boolean {
+  if (typeof document === 'undefined') return true
+  if (isTauriRuntime()) return visible.value && document.hasFocus()
+  return document.visibilityState !== 'hidden'
+}
+
 function apply(visibleNow: boolean): void {
   visible.value = visibleNow
   document.documentElement.classList.toggle('window-hidden', !visibleNow)

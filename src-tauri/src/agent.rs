@@ -5,6 +5,7 @@
 //! `omp-log` / `omp-exit` 与前端通信，带保留前缀的 actor 则额外交给 Rust observer。
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -19,8 +20,8 @@ use crate::approval_overlay::OverlayLockExt;
 use crate::lock_util::lock;
 use crate::remote_host::{self, RemoteHost};
 use crate::session_process::{
-    spawn_omp_session, spawn_remote_omp_session, spawn_session_command, SessionChildStdin,
-    SessionExit, SessionJob, SessionProcess, SessionSpawn,
+    spawn_omp_session, spawn_remote_omp_session, SessionChildStdin, SessionExit, SessionJob,
+    SessionProcess, SessionSpawn,
 };
 
 #[derive(Debug, Clone)]
@@ -140,6 +141,8 @@ pub struct AgentObservers {
 pub struct AgentStartOptions {
     pub tab_id: String,
     pub cwd: String,
+    /// 本机项目配置发现路径；默认沿用 cwd，不改变实际工作区与权限边界。
+    pub project_path: Option<String>,
     pub model: Option<String>,
     pub resume: Option<String>,
     pub thinking: Option<String>,
@@ -225,12 +228,14 @@ pub struct AgentProcess {
     pub stdin: Arc<Mutex<Option<SessionChildStdin>>>,
     /// Job 由注册表独占；watcher 只共享 child 等待句柄，不延长 Job 生命周期。
     pub job: SessionJob,
-    exit_notified: Arc<AtomicBool>,
-    on_exit: Option<AgentExitObserver>,
+    pub(crate) exit_notified: Arc<AtomicBool>,
+    pub(crate) on_exit: Option<AgentExitObserver>,
     /// 会话根进程 pid：占用采样按它展开该会话的整棵进程子树。
     /// 单独存一份而不去锁 child 读——watcher 每 250ms 轮询那个互斥量。
     pub pid: u32,
-    remote: Option<RemoteSessionMeta>,
+    /// 本机会话启动时规范化后的 cwd；远端会话不属于本机 worktree 保护范围。
+    pub cwd: Option<PathBuf>,
+    pub(crate) remote: Option<RemoteSessionMeta>,
 }
 
 impl Drop for AgentProcess {
@@ -253,6 +258,31 @@ impl AgentProcess {
     }
 }
 
+fn path_is_within(path: &std::path::Path, root: &std::path::Path) -> bool {
+    path == root || path.strip_prefix(root).is_ok()
+}
+
+fn resolve_config_project<'a>(
+    requested: Option<&'a str>,
+    workspace: Option<&'a str>,
+    local_cwd: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    let mut project = requested
+        .filter(|path| !path.trim().is_empty())
+        .or(workspace);
+    if let Some(path) = project {
+        if !std::path::Path::new(path).is_absolute() {
+            return Err(format!("项目配置路径必须是绝对目录：{path}"));
+        }
+        if !std::path::Path::new(path).is_dir() {
+            // 源项目可能已移动 / 删除；worktree 自身完好时仍允许用其本地配置启动。
+            log::warn!("项目配置路径不可用，回退会话工作区：{path}");
+            project = local_cwd;
+        }
+    }
+    Ok(project)
+}
+
 #[derive(Default)]
 pub struct AgentRegistry(pub Mutex<HashMap<String, AgentProcess>>);
 
@@ -268,6 +298,19 @@ impl AgentRegistry {
             return None;
         }
         processes.remove(tab_id)
+    }
+
+    pub fn running_session_in(&self, cwd: &std::path::Path) -> Option<String> {
+        // 启动时已保存规范化 cwd；目标在锁外规范化一次，锁内只做内存比较。
+        let target = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let processes = lock(&self.0);
+        processes.iter().find_map(|(tab_id, process)| {
+            process
+                .cwd
+                .as_deref()
+                .filter(|process_cwd| path_is_within(process_cwd, &target))
+                .map(|_| tab_id.clone())
+        })
     }
 
     /// 在跑的会话：tabId → 根进程 pid。
@@ -536,10 +579,28 @@ fn enqueue_outgoing(tx: &SyncSender<Outgoing>, item: Outgoing) {
         Ok(()) => {}
         Err(TrySendError::Full(item)) => match item {
             Outgoing::Log(_) => {
-                crate::telemetry_v2::record_transport("queue_drop", "capacity", 0, OUTGOING_QUEUE_CAPACITY + 1, true, None, Some(1), None);
+                crate::telemetry_v2::record_transport(
+                    "queue_drop",
+                    "capacity",
+                    0,
+                    OUTGOING_QUEUE_CAPACITY + 1,
+                    true,
+                    None,
+                    Some(1),
+                    None,
+                );
             }
             Outgoing::Frame(line) if line.starts_with(MESSAGE_UPDATE_PREFIX) => {
-                crate::telemetry_v2::record_transport("frame_drop", "backpressure", line.len(), OUTGOING_QUEUE_CAPACITY + 1, true, None, Some(1), Some(line.len() as u64));
+                crate::telemetry_v2::record_transport(
+                    "frame_drop",
+                    "backpressure",
+                    line.len(),
+                    OUTGOING_QUEUE_CAPACITY + 1,
+                    true,
+                    None,
+                    Some(1),
+                    Some(line.len() as u64),
+                );
             }
             other => {
                 let _ = tx.send(other);
@@ -704,12 +765,20 @@ pub(crate) fn start_agent_process(
     // 在真正取租约前再重新校验并持有到注册表插入。
     drop(startup_guard);
     log::info!(
-        "会话启动 tab={tab_id} cwd={} model={} resume={}",
+        "会话启动 tab={tab_id} cwd={} config_project={} model={} resume={}",
         if options.cwd.trim().is_empty() {
             "-"
         } else {
             options.cwd.trim()
         },
+        options
+            .project_path
+            .as_deref()
+            .unwrap_or(if options.cwd.trim().is_empty() {
+                "-"
+            } else {
+                options.cwd.trim()
+            }),
         options
             .model
             .as_deref()
@@ -759,13 +828,29 @@ pub(crate) fn start_agent_process(
     } else {
         workspace
     };
-    if remote_host.is_none() {
-        if let Some(dir) = workspace {
-            if !std::path::Path::new(dir).is_dir() {
-                return Err(format!("工作区目录不存在或不可访问：{dir}"));
-            }
+    let local_cwd = if remote_host.is_none() {
+        workspace
+    } else {
+        None
+    };
+    if let Some(dir) = local_cwd {
+        if !std::path::Path::new(dir).is_dir() {
+            return Err(format!("工作区目录不存在或不可访问：{dir}"));
         }
     }
+    let process_cwd = local_cwd
+        .map(std::path::Path::new)
+        .map(|dir| {
+            dir.canonicalize()
+                .map_err(|e| format!("工作区路径规范化失败（{dir:?}）：{e}"))
+        })
+        .transpose()?;
+    let config_project = if remote_host.is_none() {
+        resolve_config_project(options.project_path.as_deref(), workspace, local_cwd)?
+    } else {
+        None
+    };
+    log::info!("会话配置发现路径 config_project={:?}", config_project);
 
     // 附加工作区目录（omp `--add-dir`，18.x 之后的 launch flag，可重复）。
     //
@@ -887,7 +972,8 @@ pub(crate) fn start_agent_process(
     }
     // omp 19 拒绝 --no-tools 与显式扩展同时出现；受限一次性会话不挂桌面扩展。
     if remote_host.is_none() && !no_tools {
-        if let Some(json) = crate::path_guard::normalize_guard_paths(options.guard_paths.as_deref()) {
+        if let Some(json) = crate::path_guard::normalize_guard_paths(options.guard_paths.as_deref())
+        {
             let extension = crate::path_guard::ensure_extension(&app)?;
             args.push(crate::path_guard::extension_flag(&extension));
             let count = serde_json::from_str::<Vec<String>>(json)
@@ -903,7 +989,10 @@ pub(crate) fn start_agent_process(
                 extension.display(),
                 locale.unwrap_or("(默认中文)")
             );
-            extra_env_owned.push((crate::path_guard::GUARD_ENV_KEY.to_string(), json.to_string()));
+            extra_env_owned.push((
+                crate::path_guard::GUARD_ENV_KEY.to_string(),
+                json.to_string(),
+            ));
             if let Some(locale) = locale {
                 extra_env_owned.push((
                     crate::path_guard::GUARD_LOCALE_ENV_KEY.to_string(),
@@ -922,7 +1011,8 @@ pub(crate) fn start_agent_process(
                 && !options.disable_app_control
                 && !tab_id.starts_with("sched-")
             {
-                if let Some((ext_path, env_pairs)) = crate::app_bridge::spawn_attachment(app, &tab_id)
+                if let Some((ext_path, env_pairs)) =
+                    crate::app_bridge::spawn_attachment(app, &tab_id)
                 {
                     args.push(crate::path_guard::extension_flag(&ext_path));
                     extra_env_owned.extend(env_pairs);
@@ -961,7 +1051,7 @@ pub(crate) fn start_agent_process(
     } else {
         crate::approval_overlay::disabled_extensions_for_session(
             options.mcp_allowed.as_deref(),
-            workspace,
+            config_project,
         )
     };
     // 项目绑定的专家团：反算成 `task.disabledAgents`（白名单 → 禁用名单）。
@@ -971,7 +1061,7 @@ pub(crate) fn start_agent_process(
     } else {
         crate::approval_overlay::disabled_agents_for_session(
             options.expert_agents.as_deref(),
-            workspace,
+            config_project,
         )
     };
     // 子智能体并发上限：用户全局/项目 config.yml 都没设置过时注入桌面端默认 5，
@@ -979,7 +1069,7 @@ pub(crate) fn start_agent_process(
     let task_max_concurrency = if remote_host.is_some() {
         None
     } else {
-        crate::approval_overlay::task_max_concurrency_for_session(workspace)
+        crate::approval_overlay::task_max_concurrency_for_session(config_project)
     };
     // 子智能体模型覆写：支持「同主模型」动态跟随与「统一指定模型」，不污染用户 config.yml。
     let agent_model_overrides = if remote_host.is_some() {
@@ -987,7 +1077,7 @@ pub(crate) fn start_agent_process(
     } else {
         crate::approval_overlay::agent_model_overrides_for_session(
             options.agent_model_overrides.as_ref(),
-            workspace,
+            config_project,
         )
     };
     if let Some(allowed) = options.allowed_tools {
@@ -1222,7 +1312,11 @@ pub(crate) fn start_agent_process(
     let stdout_observer = observers.on_stdout.clone();
     let exit_observer = observers.on_exit.clone();
     let telemetry_resumed = options.telemetry_resumed;
-    let telemetry_source = if remote_meta.is_some() { "remote_ssh" } else { "local" };
+    let telemetry_source = if remote_meta.is_some() {
+        "remote_ssh"
+    } else {
+        "local"
+    };
     // 退出诊断用：pid 之外的存活时长 + stderr 尾部，进退出日志
     let stderr_tail = StderrTail::default();
     let started_at = std::time::Instant::now();
@@ -1241,6 +1335,7 @@ pub(crate) fn start_agent_process(
             exit_notified: Arc::clone(&exit_notified),
             on_exit: exit_observer.clone(),
             pid,
+            cwd: process_cwd,
             remote: remote_meta,
         },
     );
@@ -1429,7 +1524,10 @@ fn cli_error_detail(text: &str) -> Option<String> {
         }
         let message = record.get("message")?.as_str()?;
         let error = record.get("error").and_then(Value::as_str);
-        Some(error.map_or_else(|| message.to_string(), |error| format!("{message}: {error}")))
+        Some(error.map_or_else(
+            || message.to_string(),
+            |error| format!("{message}: {error}"),
+        ))
     })
 }
 
@@ -1550,6 +1648,7 @@ pub async fn agent_start(
     app: AppHandle,
     tab_id: String,
     cwd: String,
+    project_path: Option<String>,
     model: Option<String>,
     resume: Option<String>,
     thinking: Option<String>,
@@ -1605,6 +1704,7 @@ pub async fn agent_start(
             AgentStartOptions {
                 tab_id,
                 cwd,
+                project_path,
                 model,
                 telemetry_resumed: resume.is_some(),
                 resume,
@@ -1801,6 +1901,52 @@ const STOP_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_process::spawn_session_command;
+
+    #[test]
+    fn config_project_falls_back_when_source_directory_is_missing() {
+        let root = std::env::temp_dir().join(format!(
+            "ompdesktop-config-project-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let workspace = root.join("worktree");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let missing = root.join("moved-source");
+        let workspace_text = workspace.to_string_lossy();
+        let missing_text = missing.to_string_lossy();
+
+        assert_eq!(
+            resolve_config_project(
+                Some(&missing_text),
+                Some(&workspace_text),
+                Some(&workspace_text),
+            )
+            .unwrap(),
+            Some(workspace_text.as_ref())
+        );
+        assert!(resolve_config_project(Some("relative"), None, None).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn session_cwd_protection_includes_descendants() {
+        let root = std::path::Path::new("F:/repo/worktree");
+        assert!(path_is_within(root, root));
+        assert!(path_is_within(
+            std::path::Path::new("F:/repo/worktree/src"),
+            root
+        ));
+        assert!(!path_is_within(
+            std::path::Path::new("F:/repo/worktree-other"),
+            root
+        ));
+        assert!(!path_is_within(std::path::Path::new("F:/repo"), root));
+    }
 
     fn mu_line(text_bytes: usize) -> String {
         format!(
@@ -1825,7 +1971,13 @@ mod tests {
         .expect("启动 EOF 测试进程")
     }
 
-    fn chunk_line(id: &str, index: usize, count: usize, byte_length: usize, bytes: &[u8]) -> String {
+    fn chunk_line(
+        id: &str,
+        index: usize,
+        count: usize,
+        byte_length: usize,
+        bytes: &[u8],
+    ) -> String {
         use base64::Engine as _;
         format!(
             r#"{{"type":"rpc_chunk","chunkId":"{id}","index":{index},"count":{count},"byteLength":{byte_length},"data":"{}"}}"#,
@@ -1853,13 +2005,16 @@ mod tests {
                     index,
                     count,
                     bytes.len(),
-                    &bytes[index * RPC_CHUNK_BYTES..((index + 1) * RPC_CHUNK_BYTES).min(bytes.len())],
+                    &bytes
+                        [index * RPC_CHUNK_BYTES..((index + 1) * RPC_CHUNK_BYTES).min(bytes.len())],
                 );
                 let logical = reassembler.push(&chunk);
                 if index + 1 == count {
                     let logical = logical.expect("大帧应完整重组");
                     assert!(logical.starts_with(MESSAGE_UPDATE_PREFIX));
-                    coalescer.push(&logical, Instant::now(), &mut |line| out.push(line.to_string()));
+                    coalescer.push(&logical, Instant::now(), &mut |line| {
+                        out.push(line.to_string())
+                    });
                 } else {
                     assert!(logical.is_none(), "分片未收齐前不得进入合流器");
                 }
@@ -1906,7 +2061,8 @@ mod tests {
                     index,
                     count,
                     bytes.len(),
-                    &bytes[index * RPC_CHUNK_BYTES..((index + 1) * RPC_CHUNK_BYTES).min(bytes.len())],
+                    &bytes
+                        [index * RPC_CHUNK_BYTES..((index + 1) * RPC_CHUNK_BYTES).min(bytes.len())],
                 ));
                 if index + 1 < count {
                     assert!(output.is_none(), "分片未收齐前不得输出");
@@ -1915,27 +2071,81 @@ mod tests {
             output
         };
         let mut reassembler = RpcChunkReassembler::default();
-        assert!(reassembler.push(&chunk_line("x", 1, count, bytes.len(), &bytes[RPC_CHUNK_BYTES..])).is_none());
-        assert_eq!(reassembler.push("{\"type\":\"ready\"}").as_deref(), Some("{\"type\":\"ready\"}"));
-        assert_eq!(push_all(&mut reassembler, "x").map(|line| line.len()), Some(bytes.len()));
+        assert!(reassembler
+            .push(&chunk_line(
+                "x",
+                1,
+                count,
+                bytes.len(),
+                &bytes[RPC_CHUNK_BYTES..]
+            ))
+            .is_none());
+        assert_eq!(
+            reassembler.push("{\"type\":\"ready\"}").as_deref(),
+            Some("{\"type\":\"ready\"}")
+        );
+        assert_eq!(
+            push_all(&mut reassembler, "x").map(|line| line.len()),
+            Some(bytes.len())
+        );
 
         let mut reassembler = RpcChunkReassembler::default();
         assert!(reassembler.push(&first()).is_none());
-        assert!(reassembler.push(&first()).is_none(), "重复首片不得重置已收内容");
-        assert_eq!(push_all(&mut reassembler, "x").map(|line| line.len()), Some(bytes.len()));
+        assert!(
+            reassembler.push(&first()).is_none(),
+            "重复首片不得重置已收内容"
+        );
+        assert_eq!(
+            push_all(&mut reassembler, "x").map(|line| line.len()),
+            Some(bytes.len())
+        );
 
         let mut reassembler = RpcChunkReassembler::default();
-        assert!(reassembler.push(&chunk_line("a", 0, count, bytes.len(), &bytes[..RPC_CHUNK_BYTES])).is_none());
-        assert_eq!(push_all(&mut reassembler, "b").map(|line| line.len()), Some(bytes.len()), "新序列应覆盖旧序列");
+        assert!(reassembler
+            .push(&chunk_line(
+                "a",
+                0,
+                count,
+                bytes.len(),
+                &bytes[..RPC_CHUNK_BYTES]
+            ))
+            .is_none());
+        assert_eq!(
+            push_all(&mut reassembler, "b").map(|line| line.len()),
+            Some(bytes.len()),
+            "新序列应覆盖旧序列"
+        );
 
         let mut reassembler = RpcChunkReassembler::default();
         assert!(reassembler.push(&first()).is_none());
-        assert!(reassembler.push(&chunk_line("x", 1, count, bytes.len() + 1, &bytes[RPC_CHUNK_BYTES..])).is_none());
-        assert_eq!(push_all(&mut reassembler, "x").map(|line| line.len()), Some(bytes.len()));
-        assert!(reassembler.push(&chunk_line("x", 1, count, bytes.len() - 1, &bytes[RPC_CHUNK_BYTES..])).is_none());
+        assert!(reassembler
+            .push(&chunk_line(
+                "x",
+                1,
+                count,
+                bytes.len() + 1,
+                &bytes[RPC_CHUNK_BYTES..]
+            ))
+            .is_none());
+        assert_eq!(
+            push_all(&mut reassembler, "x").map(|line| line.len()),
+            Some(bytes.len())
+        );
+        assert!(reassembler
+            .push(&chunk_line(
+                "x",
+                1,
+                count,
+                bytes.len() - 1,
+                &bytes[RPC_CHUNK_BYTES..]
+            ))
+            .is_none());
         assert_eq!(reassembler.push("not-json").as_deref(), Some("not-json"));
         assert!(reassembler.push("{\"type\":\"rpc_chunk\"}").is_none());
-        assert_eq!(reassembler.push("{\"type\":\"ready\"}").as_deref(), Some("{\"type\":\"ready\"}"));
+        assert_eq!(
+            reassembler.push("{\"type\":\"ready\"}").as_deref(),
+            Some("{\"type\":\"ready\"}")
+        );
     }
 
     #[test]
@@ -1958,14 +2168,25 @@ mod tests {
                 enqueue_outgoing(&tx, Outgoing::Frame(line));
             }
         }
-        assert!(matches!(rx.try_recv(), Ok(Outgoing::Frame(line)) if line == "{\"type\":\"message_end\"}"));
-        assert!(rx.try_recv().is_err(), "重组后的大帧也必须遵守 message_update 丢弃策略");
+        assert!(
+            matches!(rx.try_recv(), Ok(Outgoing::Frame(line)) if line == "{\"type\":\"message_end\"}")
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "重组后的大帧也必须遵守 message_update 丢弃策略"
+        );
     }
 
     #[test]
     fn no_tools_flags_disable_desktop_extensions() {
-        assert!(has_no_tools(Some(&["--no-session".into(), "--no-tools".into()])));
-        assert!(!has_no_tools(Some(&["--no-session".into(), "--no-extensions".into()])));
+        assert!(has_no_tools(Some(&[
+            "--no-session".into(),
+            "--no-tools".into()
+        ])));
+        assert!(!has_no_tools(Some(&[
+            "--no-session".into(),
+            "--no-extensions".into()
+        ])));
         assert!(!has_no_tools(None));
     }
 
@@ -1976,7 +2197,10 @@ mod tests {
             cli_error_detail(text).as_deref(),
             Some("RPC output delivery failed: Error: spool limit exceeded")
         );
-        assert_eq!(cli_error_detail("{\"level\":\"info\",\"message\":\"ok\"}"), None);
+        assert_eq!(
+            cli_error_detail("{\"level\":\"info\",\"message\":\"ok\"}"),
+            None
+        );
         assert_eq!(cli_error_detail("not json"), None);
     }
 
@@ -2004,6 +2228,7 @@ mod tests {
             exit_notified: Arc::new(AtomicBool::new(false)),
             on_exit: None,
             pid: lock(&process).id(),
+            cwd: None,
             remote: None,
         };
 

@@ -19,6 +19,9 @@ import { addTempPrompt } from '@/views/workbench/components/temp-prompts'
 import { useOmpQueueStore } from '@/stores/modules/omp-queue'
 import { composerStateKey, saveComposerState, takeComposerState } from '@/views/workbench/components/composer-extras'
 import { disposeAllSessions, registerSession } from '@/services/omp/session-registry'
+import { rememberWorktreeOwner, resetWorktreeOwnersForTest } from '@/services/omp/worktree-owners'
+import { createGuardrail, createMemory, resetSessionMemoriesForTest, setSessionGuardrails, setSessionMemories } from '@/services/omp/session-memories'
+import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 
 vi.mock('@/components/MyUI', () => ({
   confirmDialog: vi.fn(async () => true),
@@ -36,7 +39,7 @@ vi.mock('@/api/omp/commands', () => ({
   pickFolder: vi.fn(),
   setMcpSessionOverride: vi.fn(async () => undefined),
   setSessionMcpOverlay: vi.fn(async () => undefined),
-  listCapabilities: vi.fn(async () => ({ mcpServers: [] })),
+  listCapabilities: vi.fn(async () => ({ mcpServers: [{ name: 'project-mcp', enabled: true }] })),
   listOmpConfigEntries: vi.fn(async () => []),
   stopAgent: vi.fn(async () => undefined),
 }))
@@ -47,6 +50,7 @@ vi.mock('@/services/omp/session-run-log', () => ({
   INTERRUPTED_REASON: 'interrupted',
   reconcileOnStart: vi.fn(),
   rekeyRunLog: vi.fn(),
+  clearRunningRecord: vi.fn(),
 }))
 
 const router = createRouter({
@@ -113,6 +117,8 @@ beforeEach(async () => {
   resetPendingMcpApply()
   sessionMcpOverrides.value = {}
   disposeAllSessions()
+  resetWorktreeOwnersForTest()
+  resetSessionMemoriesForTest()
   vi.clearAllMocks()
   vi.useFakeTimers()
   await router.push('/workbench')
@@ -122,6 +128,50 @@ beforeEach(async () => {
 afterEach(() => {
   disposeAllSessions()
   vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+describe('worktree 源项目配置继承', () => {
+  it('附加目录、专家团、MCP、记忆与护栏来自源项目，cwd 仍是工作树', async () => {
+    const source = 'F:/work/source'
+    const worktree = 'C:/Users/x/.omp/wt/source-1'
+    rememberWorktreeOwner(worktree, source)
+    const projects = useOmpProjectsStore()
+    projects.setProjectExtraDirs(source, ['D:/shared'])
+    projects.setProjectExpertAgents(source, ['team-source'])
+    const memory = createMemory(source, '源项目记忆', '只改源项目模块')!
+    const guard = createGuardrail(source, '源项目护栏', ['src/**'])!
+    setSessionMemories('new-worktree', [memory.id])
+    setSessionGuardrails('new-worktree', [guard.id])
+    const start = vi.spyOn(OmpSession.prototype, 'start').mockImplementation(async function (this: OmpSession, options) {
+      this.cwd = options.cwd
+    })
+    vi.spyOn(OmpSession.prototype, 'refreshState').mockResolvedValue(undefined)
+    vi.spyOn(OmpSession.prototype, 'loadHistory').mockResolvedValue(undefined)
+    vi.spyOn(OmpSession.prototype, 'deferStartupRefresh').mockImplementation(() => undefined)
+    const { sessions, wrapper } = mountedSessions(vi.fn(), {
+      projectsStore: projects,
+      tasksStore: { loadTasks: vi.fn().mockResolvedValue(undefined) } as never,
+    })
+
+    const created = await sessions.createSession({
+      taskId: 'new-worktree',
+      title: '工作树会话',
+      workspace: worktree,
+    })
+
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({
+      cwd: worktree,
+      projectPath: source,
+      extraDirs: ['D:/shared'],
+      expertAgents: ['team-source'],
+      mcpAllowed: ['project-mcp'],
+      appendSystemPrompt: expect.stringContaining('只改源项目模块'),
+      guardPaths: expect.stringContaining('src/**'),
+    }))
+    expect(created.session.cwd).toBe(worktree)
+    wrapper.unmount()
+  })
 })
 
 describe('工作台后台轮询与关闭回收', () => {

@@ -20,6 +20,7 @@ import {
   setTranscriptNoticeHandler,
   subagentTranscriptToMessages,
   summarizeHistoryTurns,
+  transcriptTextChars,
   trimOldestTurns,
 } from '@/services/omp/transcript'
 import type { ChatMessage } from '@/services/omp/transcript'
@@ -896,6 +897,82 @@ describe('omp transcript 归并', () => {
     expect(trimmed).toBe(TOTAL - kept.length)
     expect(session.state.historyTurns[0].question).toBe('0')
     expect(session.state.historyTurns.every((turn) => turn.toolCount === 0)).toBe(true)
+  })
+
+  it('超大文本历史逐页加载：翻页期间不落消息，最终受 8MB 文本预算约束', async () => {
+    const session = new OmpSession('tab-history-budget')
+    // 单条正文有 256KB 上限：40 轮 × 256KB = 10MB，才会触发 8MB 文本预算
+    const PAGES = 40
+    const big = 'x'.repeat(1024 * 1024)
+    const send = vi.fn().mockImplementation(async (_type: string, payload: Record<string, unknown>) => {
+      const page = typeof payload.cursor === 'string' ? Number(payload.cursor.replace('c', '')) : 0
+      // 翻页中途 state.messages 必须保持为空：离屏累积，不允许把整段历史驻留在响应式列表
+      expect(session.state.messages).toHaveLength(0)
+      return {
+        messages: [
+          { id: `u${page}`, role: 'user', content: `问 ${page}` },
+          { id: `a${page}`, role: 'assistant', content: big },
+        ],
+        totalMessages: PAGES * 2,
+        ...(page + 1 < PAGES ? { nextCursor: `c${page + 1}` } : {}),
+      }
+    })
+    ;(session as unknown as { send: typeof send }).send = send
+
+    await session.loadHistory()
+
+    expect(send).toHaveBeenCalledTimes(PAGES)
+    expect(transcriptTextChars(session.state)).toBeLessThanOrEqual(8 * 1024 * 1024)
+    expect(session.state.messages.length).toBeLessThan(2 * PAGES)
+    expect(session.state.messages[session.state.messages.length - 1].id).toBe(`a${PAGES - 1}`)
+    expect(session.state.historyTurns.length).toBeGreaterThan(0)
+    expect(session.historyProgress.value).toMatchObject({
+      loaded: PAGES * 2,
+      total: PAGES * 2,
+      truncated: true,
+    })
+  })
+
+  it('逐页合并：下一页到达的 toolResult 仍挂回上一页 assistant 的工具卡', async () => {
+    const session = new OmpSession('tab-history-cross-page-tool')
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({
+        messages: [
+          { id: 'u1', role: 'user', content: '读文件' },
+          {
+            id: 'a1',
+            role: 'assistant',
+            content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'a.ts' } }],
+            timestamp: 1790129195180,
+            completedAt: 1790129218908,
+          },
+        ],
+        totalMessages: 3,
+        nextCursor: 'c1',
+      })
+      .mockResolvedValueOnce({
+        messages: [
+          {
+            id: 't1',
+            role: 'toolResult',
+            toolCallId: 'call-1',
+            toolName: 'read',
+            content: [{ type: 'text', text: '文件内容' }],
+            isError: false,
+            timestamp: 1790129220766,
+          },
+        ],
+        totalMessages: 3,
+      })
+    ;(session as unknown as { send: typeof send }).send = send
+
+    await session.loadHistory()
+
+    expect(session.state.messages).toHaveLength(2)
+    const assistant = session.state.messages.find((message) => message.role === 'assistant')!
+    expect(assistant.tools[0].output).toBe('文件内容')
+    expect(assistant.tools[0].status).toBe('success')
   })
 
   /**

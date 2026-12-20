@@ -133,8 +133,8 @@ describe('GitBranchPicker 默认值', () => {
     const store = useOmpProjectsStore()
     store.setProjectBranch('F:/demo', 'master')
     mocks.gitWorktreeList.mockResolvedValue([
-      { path: 'F:/demo', branch: 'feature/current', isMain: true, managed: false },
-      { path: 'C:/Users/x/.omp/wt/master-1', branch: 'master', isMain: false, managed: true },
+      { path: 'F:/demo', branch: 'feature/current', isMain: true, managed: false, dirty: false, untracked: false },
+      { path: 'C:/Users/x/.omp/wt/master-1', branch: 'master', isMain: false, managed: true, dirty: false, untracked: false },
     ])
     const wrapper = mountPicker()
     await flushPromises()
@@ -157,8 +157,8 @@ describe('GitBranchPicker 默认值', () => {
     const store = useOmpProjectsStore()
     store.setProjectBranch('F:/demo', 'master')
     mocks.gitWorktreeList.mockResolvedValue([
-      { path: 'F:/demo', branch: 'feature/current', isMain: true, managed: false },
-      { path: 'C:/Users/x/.omp/wt/master-1', branch: 'master', isMain: false, managed: true },
+      { path: 'F:/demo', branch: 'feature/current', isMain: true, managed: false, dirty: false, untracked: false },
+      { path: 'C:/Users/x/.omp/wt/master-1', branch: 'master', isMain: false, managed: true, dirty: false, untracked: false },
     ])
     const wrapper = mountPicker()
     await flushPromises()
@@ -169,7 +169,7 @@ describe('GitBranchPicker 默认值', () => {
     })
 
     mocks.gitWorktreeList.mockResolvedValue([
-      { path: 'F:/demo', branch: 'feature/current', isMain: true, managed: false },
+      { path: 'F:/demo', branch: 'feature/current', isMain: true, managed: false, dirty: false, untracked: false },
     ])
     window.dispatchEvent(new Event(WORKTREE_CHANGED_EVENT))
     await flushPromises()

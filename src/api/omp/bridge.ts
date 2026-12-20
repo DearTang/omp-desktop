@@ -48,11 +48,17 @@ export function getTauriWindowLabel(): string {
   return metadata?.currentWindow?.label ?? metadata?.currentWebview?.windowLabel ?? ''
 }
 
-const AUX_WINDOW_LABELS = new Set(['float-ball', 'float-panel', 'desktop-pet', 'desktop-activity'])
+const AUX_WINDOW_LABELS: Record<string, true> = {
+  'float-ball': true,
+  'float-panel': true,
+  'desktop-pet': true,
+  'desktop-activity': true,
+  'desktop-notice': true,
+}
 
-/** 是否辅助小窗（悬浮球 / 悬浮面板 / 桌宠）：同步读取窗口标签，不依赖路由解析完成 */
+/** 是否辅助小窗（悬浮球 / 悬浮面板 / 桌宠 / 桌面提示窗）：同步读取窗口标签，不依赖路由解析完成 */
 export function isAuxWindow(): boolean {
-  return AUX_WINDOW_LABELS.has(getTauriWindowLabel())
+  return AUX_WINDOW_LABELS[getTauriWindowLabel()] === true
 }
 
 /**
@@ -108,7 +114,10 @@ export async function invokeCommand<T>(cmd: string, args?: EventPayload, telemet
     // 限流让日志反映"发生过"而不淹没有用信息。
     if (isExpectedFailure(cmd, err.message)) {
       logExpectedFailure(cmd, err.message)
-    } else {
+    } else if (shouldLogFailure(cmd, err.message, Date.now())) {
+      // 真故障保留 ERROR 档，但同一命令 + 同一文案 10 分钟内只落一条：
+      // 配额轮询对失败源放宽到 5 分钟一轮，不限流的话一个失败源一天刷上百条，
+      // 还是会把真正的故障埋掉（2026-12 日志取证：QUOTA_NETWORK 一天 60+ 条）。
       // name 让遥测按错误类型结构化归类（TypeError/AbortError…），不必靠文案正则猜。
       // stack 供遥测提取调用点（脱敏为静态坐标）；message 仍按原样落日志。
       logError('invoke', `命令 ${cmd} 失败`, {
@@ -182,7 +191,12 @@ export const EXPECTED_FAILURE_PATTERNS = [
 
 /** 仅对特定只读探测命令生效的预期性失败模式（不放进全局表，避免配额/启动等命令误命中）。 */
 const GIT_MISSING_WORKSPACE = /工作区目录不存在或不可访问/
+/** 上游凭据失效（API 返回 code=1000「身份验证失败」等）：账号状态，需用户重新登录 / 填 Key，非程序故障 */
+const QUOTA_AUTH_FAILED = /身份验证失败|认证失败|鉴权失败|登录已过期|登录失效|未授权/
 export const SCOPED_EXPECTED_FAILURE_PATTERNS: Record<string, readonly RegExp[]> = {
+  // 配额是轮询命令：凭据失效不折腾程序，但每 5 分钟一轮会按 ERROR 刷满 app-error.log
+  quota_query_test: [QUOTA_AUTH_FAILED],
+  quota_refresh_all: [QUOTA_AUTH_FAILED],
   git_status: [GIT_MISSING_WORKSPACE],
   git_branches: [GIT_MISSING_WORKSPACE],
   git_worktree_list: [GIT_MISSING_WORKSPACE],
@@ -191,18 +205,29 @@ export const SCOPED_EXPECTED_FAILURE_PATTERNS: Record<string, readonly RegExp[]>
 
 /** 预期性失败的限流窗：同一命令 + 同一文案在此窗口内只落一条 */
 const EXPECTED_FAILURE_DEDUPE_MS = 10 * 60_000
+const MAX_FAILURE_THROTTLE_ENTRIES = 500
 const expectedFailureLastLogged = new Map<string, number>()
 
 /**
  * 限流判定：这条要不要落日志。`now` 由调用方给（毫秒时间戳）——纯函数才能被单测
  * 驱动，否则只能等真实 10 分钟。
+ *
+ * 预期失败（WARN）与非预期真故障（ERROR）共用这张表：同一条命令 + 同一文案
+ * 10 分钟内只落第一条，限流键互不冲突。
  */
-export function shouldLogExpectedFailure(cmd: string, message: string, now: number): boolean {
+export function shouldLogFailure(cmd: string, message: string, now: number): boolean {
   const key = `${cmd}\u0000${message}`
   if ((expectedFailureLastLogged.get(key) ?? 0) + EXPECTED_FAILURE_DEDUPE_MS > now) return false
+  // shortcut: 超限按插入序淘汰最旧键，只损失其限流记忆，不会丢失新的故障记录。
+  if (expectedFailureLastLogged.size >= MAX_FAILURE_THROTTLE_ENTRIES) {
+    expectedFailureLastLogged.delete(expectedFailureLastLogged.keys().next().value!)
+  }
   expectedFailureLastLogged.set(key, now)
   return true
 }
+
+/** 旧名保留：既有单测与调用方按预期失败语义使用，行为同 shouldLogFailure */
+export const shouldLogExpectedFailure = shouldLogFailure
 
 /** 清空限流表。只给测试用：用例之间要干净的起点，生产无调用方。 */
 export function resetExpectedFailureThrottleForTests(): void {

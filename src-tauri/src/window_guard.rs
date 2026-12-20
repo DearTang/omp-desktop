@@ -61,6 +61,15 @@ const DESKTOP_ACTIVITY_COMMANDS: &[&str] = &[
     "telemetry_health_note",
 ];
 
+/// 会话提醒卡片窗：补显、点击跳转、关闭条目；更新/隐藏由主窗口触发。
+const DESKTOP_NOTICE_COMMANDS: &[&str] = &[
+    "desktop_notice_latest",
+    "desktop_notice_open",
+    "desktop_notice_dismiss",
+    "telemetry_record_error",
+    "telemetry_health_note",
+];
+
 /// 按真实 Tauri 窗口标签校验应用命令。
 ///
 /// 主窗口是受信任的设置/会话宿主；辅助窗口只能调用各自 UI 明确需要的命令。
@@ -76,6 +85,7 @@ pub fn authorize_command(command: &str, window_label: &str) -> Result<(), String
         "float-panel" => FLOAT_PANEL_COMMANDS.contains(&command),
         "desktop-pet" => DESKTOP_PET_COMMANDS.contains(&command),
         "desktop-activity" => DESKTOP_ACTIVITY_COMMANDS.contains(&command),
+        "desktop-notice" => DESKTOP_NOTICE_COMMANDS.contains(&command),
         _ => {
             return Err(format!(
                 "权限拒绝：未知窗口标签“{window_label}”无权调用应用命令"

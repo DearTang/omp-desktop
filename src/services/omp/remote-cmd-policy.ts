@@ -149,6 +149,12 @@ const DENY: Record<string, true> = {
   'desktop_activity_show': true,
   'desktop_activity_latest': true,
   'desktop_activity_hide': true,
+  // 会话提醒卡片窗：只在桌面端显示，远程端没有本地桌面
+  'desktop_notice_update': true,
+  'desktop_notice_latest': true,
+  'desktop_notice_hide': true,
+  'desktop_notice_open': true,
+  'desktop_notice_dismiss': true,
   // 主窗口背景材质：远程端没有本地窗口可设置
   'set_window_material': true,
   // 远程子系统自身：改桌面端的远程配置、或经代理再发代理帧（回环）

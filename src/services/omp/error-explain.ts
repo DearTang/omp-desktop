@@ -59,6 +59,15 @@ export function isNetworkFailure(detail: string): boolean {
   return text ? NETWORK_FAILURE_RE.test(text) : false
 }
 
+/** 网关以流内纯文本返回、没有 HTTP 状态码的临时上游故障（实测 magpie/minimax-m4）。 */
+const UPSTREAM_SERVICE_FAILURE_RE = /upstream model service is abnormal or unreachable/i
+
+/** 无状态码错误里确定值得重试的临时网关故障；普通连接失败仍只走降级。 */
+export function isTransientFailure(detail: string): boolean {
+  const text = detail.trim()
+  return text ? UPSTREAM_SERVICE_FAILURE_RE.test(text) : false
+}
+
 /**
  * 失败报文 → 可读提示。
  *
@@ -85,7 +94,9 @@ export function explainError(detail: string, status: number): ErrorHint | null {
   if (RATE_LIMIT_RE.test(text)) return { key: 'omp.errRateLimited', params: {} }
   if (CREDENTIAL_RE.test(text)) return { key: 'omp.errCredential', params: {} }
   if (CONTEXT_RE.test(text)) return { key: 'omp.errContextOverflow', params: {} }
-  if (OVERLOADED_RE.test(text) || status >= 500) return { key: 'omp.errServiceUnavailable', params: {} }
+  if (OVERLOADED_RE.test(text) || UPSTREAM_SERVICE_FAILURE_RE.test(text) || status >= 500) {
+    return { key: 'omp.errServiceUnavailable', params: {} }
+  }
   // 未命中任何已知句式：上游（provider / 中转）换报文措辞时这里会静默透传，
   // 记一条样本供下次补规则（不猜、不改写未知错误）。warn 档：默认落盘，
   // 用户回传日志即可定位，无需先指导其开 Debug。

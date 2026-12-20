@@ -88,6 +88,7 @@ const WINDOW_LABELS: Record<TelemetryWindowLabel, true> = {
   'float-ball': true,
   'desktop-pet': true,
   'desktop-activity': true,
+  'desktop-notice': true,
   unknown: true,
 }
 const RESOURCE_KINDS: Record<TelemetryResourceKind, true> = {

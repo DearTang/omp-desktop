@@ -9,7 +9,12 @@ import { INSERT_DRAFT_EVENT } from '@/views/workbench/components/use-text-drag'
 import { createReviewComment, listReviewComments } from '@/services/omp/review-comments'
 import type { GitDiffResult } from '@/api/omp/types'
 
-vi.mock('@/services/omp/file-highlight', () => ({ highlightLanguageOf: () => '' }))
+vi.mock('@/services/omp/file-highlight', () => ({
+  highlightLanguageOf: () => '',
+  ensureFileHighlight: async () => false,
+  highlightLines: (lines: readonly string[]) =>
+    lines.map((line) => line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')),
+}))
 setupMyUII18n(i18n)
 
 const DIFF: GitDiffResult = {

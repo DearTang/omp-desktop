@@ -38,6 +38,7 @@ import {
 import type { BtwRecordView, ChatMessage, SessionTreeView, TodoPhaseView, TranscriptState } from './transcript'
 import { notifyPetTool } from './pet-bridge'
 import { reportDesktopToolStart } from './desktop-activity'
+import { reportUiRequestFrame } from './session-notice'
 import { MESSAGE_UPDATES_MODE, SESSION_EVENT_ALLOWLIST } from './session-events'
 import { stashSessionTodos } from './session-registry'
 import { markOwnedSession } from './desktop-sessions'
@@ -57,6 +58,8 @@ export type StreamBehavior = 'steer' | 'followUp'
 
 export interface OmpSessionStartOptions {
   cwd: string
+  /** 源项目配置发现路径；不改变 cwd 与可写边界 */
+  projectPath?: string
   model?: string
   resume?: string
   thinking?: string
@@ -743,6 +746,7 @@ export class OmpSession {
       await startAgent({
         tabId: this.tabId,
         cwd: options.cwd,
+        projectPath: options.projectPath || undefined,
         model: options.model || undefined,
         resume: options.resume || undefined,
         thinking: options.thinking || undefined,
@@ -1153,6 +1157,9 @@ export class OmpSession {
       logWarn('session', '归并帧失败', { type: frame.type, message: String(error) })
       return
     }
+    if (frame.type === 'extension_ui_request') {
+      this.safeVoid('sessionNotice', () => reportUiRequestFrame(this, frame))
+    }
     this.notifyRecovery(String(frame.type))
     // 桌面层独占清单内错误码的重试：失败的 message_end 先问一次「这个码归不归桌面层管」，
     // 答案挂在状态上 —— 紧随其到的 auto_retry_start 在 transcript 里只认状态。
@@ -1316,6 +1323,10 @@ export class OmpSession {
       }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer, type, sentAt })
     })
+    // 响应帧可能先于 sendAgentInput 的 IPC 返回到达并 reject 这个 promise：
+    // 此刻它还没 return 给调用方，没有任何 rejection handler，浏览器会记一条
+    // 「未处理的 Promise 拒绝」。预挂空 catch 只标记已处理，await 它的人仍收到拒绝。
+    void promise.catch(() => undefined)
     try {
       await sendAgentInput(this.tabId, JSON.stringify({ id, type, ...payload }))
     } catch (error) {
@@ -1913,13 +1924,16 @@ export class OmpSession {
    *    全部塞进 reactive 数组的内存开销远超收益；合并完成后丢掉更早的整轮。
    *    丢多少一定会在提示条上写明，并留「查看完整会话」的入口。
    *
-   * 翻页**攒页、最后一并提交**：分页从最老一页开始，逐页 merge 会让渲染窗口
-   * 一路「贴旧追新」——打开历史会话先看到最老的 200 条，视口再被每页新内容
-   * 推到最新（omp 的 get_messages_page 只支持从头翻，没有尾部游标）。
-   * 攒页期间 state.messages 保持为空，UI 走「正在加载历史 x/y」占位
+   * 翻页**离屏累积、最后一并提交**：分页从最老一页开始，逐页写进渲染态会让
+   * 渲染窗口一路「贴旧追新」——打开历史会话先看到最老的 200 条，视口再被每页
+   * 新内容推到最新（omp 的 get_messages_page 只支持从头翻，没有尾部游标）。
+   * 翻页期间 state.messages 保持为空，UI 走「正在加载历史 x/y」占位
    * （TranscriptPane 的 historyBusy 分支），翻完一次性渲染并停在最新内容。
-   * 代价是全量页数据在 JS 侧短暂驻留（数百 KB ~ 数 MB，合并后立即裁到保留
-   * 窗口），远小于每页重复触发一轮全窗口渲染的开销。
+   *
+   * 累积发生在**非响应式 scratch** 上：每页 merge 后立即按保留窗口/文本预算裁剪，
+   * 内存峰值只剩保留窗口 + 单轮大小。此前把全部原始页攒在数组里、翻完再一次性
+   * merge 成 reactive 消息，67MB / 11129 条的超大会话峰值把 WebView2 渲染进程
+   * 打爆（0x8007139F 后窗口僵死）；裁剪必须发生在合并过程中，不能等最后。
    */
   async loadHistory(options: { retainAll?: boolean } = {}): Promise<void> {
     const gen = this.historyGen
@@ -1935,8 +1949,10 @@ export class OmpSession {
     // 不产生裁剪，重置后自然为空，「更早历史」索引行随之消失
     this.state.historyTurns = []
     progress.value = { loading: true, loaded: 0, total: 0, retained: 0, truncated: false, error: '' }
-    // 攒页缓冲：只攒原始页数据，不碰响应式 state.messages（见方法注释）
-    const pendingPages: unknown[][] = []
+    // 离屏累积：mergeHistoryPage 只依赖 messages/fileChanges/status，status 共用引用
+    // 保持与直接合并进 this.state 时同口径的读取。
+    const scratch = createTranscriptState()
+    scratch.status = this.state.status
     try {
       let reachedEnd = false
       for (let page = 0; page < HISTORY_MAX_PAGES && !reachedEnd; page += 1) {
@@ -1961,7 +1977,9 @@ export class OmpSession {
         if (!Array.isArray(payload.messages)) throw new Error('RPC message pagination returned invalid messages')
         loadedMessages += payload.messages.length
         if (loadedMessages > totalMessages) throw new Error('RPC message pagination exceeded the advertised total')
-        pendingPages.push(payload.messages)
+        // 逐页合并并即时裁剪：不把全量历史对象留在内存里等最后一次合并
+        mergeHistoryPage(scratch, payload.messages)
+        if (!retainAll) trimOldestTurns(scratch, HISTORY_RETAIN_MESSAGES)
         // 每页只刷新「翻到哪」：进度条与占位文案的 loaded/total 保持真实，
         // retained/truncated 等合并后再定（加载中 UI 只读 loaded/total）
         progress.value = {
@@ -1990,18 +2008,17 @@ export class OmpSession {
         }
       }
       if (!reachedEnd) throw new Error('RPC message pagination exceeded the page budget')
-      // 一次性提交：全量页按到达顺序合并（mergeHistoryPage 的 toolResult 回挂、
-      // 去重签名、锚点补齐都是整会话口径的，一次性喂给它们与逐页等价）。
+      // 一次性提交离屏结果。mergeHistoryPage 的 toolResult 回挂、去重签名、锚点
+      // 补齐都是整会话口径的，逐页喂给它们与一次性喂等价（toolResult 属于同轮的
+      // 窗口内 assistant，轮次按 user 边界整轮裁剪，不会被切开）。
       // **必须在 await 之后复查 gen**：分支切换 / 会话切换已把 state.messages 换过，
-      // 迟到的一次性提交会把整份旧会话内容灌进新会话（此前被 pty-exit 同型 bug 咬过，
+      // 迟到的提交会把整份旧会话内容灌进新会话（此前被 pty-exit 同型 bug 咬过，
       // 这里补的是同一类守卫）。
       if (this.disposed || this.historyGen !== gen) return
-      // 保留账本：翻页期间新到达的实时工具帧不一定在历史快照里。
-      // mergeHistoryPage 按 toolCallId 覆盖同一条，不会重复计数。
-      mergeHistoryPage(this.state, pendingPages.flat())
-      const retained = retainAll
-        ? this.state.messages.length
-        : trimOldestTurns(this.state, HISTORY_RETAIN_MESSAGES)
+      this.state.messages = scratch.messages
+      this.state.historyTurns = scratch.historyTurns
+      this.state.fileChanges = scratch.fileChanges
+      const retained = scratch.messages.length
       progress.value = {
         loading: true,
         loaded: loadedMessages,
@@ -2012,7 +2029,7 @@ export class OmpSession {
         // loadedMessages（omp 原始消息数，含 toolResult）比大小，两个口径本就不同：
         // 实测本仓会话 623 条原始消息只渲染 308 条，恒为 true —— 于是每次都谎报
         // 「未完整加载」、永远挂着「查看完整会话」，点完还是同一个数字，看着像卡住。
-        truncated: this.state.historyTurns.length > 0,
+        truncated: scratch.historyTurns.length > 0,
         error: '',
       }
     } catch (error) {
