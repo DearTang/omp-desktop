@@ -1747,7 +1747,7 @@ function openRouterEndpoint(): boolean {
 
 /**
  * 「获取模型列表」：GET {baseUrl}/models 读回真实清单后**弹出选择对话框**，
- * 默认勾选尚未导入的模型（已导入的不出现在候选里），确认后才写进草稿。
+ * 默认不勾选任何候选（已导入的不出现在候选里），用户确认后才写进草稿。
  * 候选的上下文 / 能力来自 OpenRouter 目录（拉取时一并查好，对话框里直接展示）。
  */
 async function pullModels(): Promise<void> {
@@ -2899,7 +2899,7 @@ onBeforeRouteLeave(async () => {
       </template>
     </MyDialog>
 
-    <!-- 拉取结果选择导入（默认全选未导入的模型；规格来自 OpenRouter 目录） -->
+    <!-- 拉取结果选择导入（默认不选；规格来自 OpenRouter 目录） -->
     <MyDialog v-model="pullOpen" :title="t('omp.pullSelectTitle')" size="md" dismissable>
       <div class="pull-body">
         <p class="pull-hint">{{ t('omp.pullMetaHint', { matched: pullMatchedCount, total: pullVisible.length }) }}</p>

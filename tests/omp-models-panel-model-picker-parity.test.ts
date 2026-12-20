@@ -32,6 +32,7 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
     readModelsConfig: vi.fn(),
     listOmpModels: vi.fn(),
     listProviderModels: vi.fn(),
+    saveModelsProvider: vi.fn(),
     lookupModelMetadata: vi.fn(),
     openrouterCatalogStatus: vi.fn(),
   }
@@ -146,6 +147,7 @@ beforeEach(() => {
   vi.mocked(commands.readModelsConfig).mockReset()
   vi.mocked(commands.listOmpModels).mockReset()
   vi.mocked(commands.listProviderModels).mockReset()
+  vi.mocked(commands.saveModelsProvider).mockReset()
   vi.mocked(commands.lookupModelMetadata).mockReset()
   vi.mocked(commands.openrouterCatalogStatus).mockReset()
   vi.mocked(refreshAllSessionModels).mockReset()
@@ -231,6 +233,47 @@ describe('模型管理 · 拉取候选可搜索', () => {
     buttons.at(-1)!.click()
     await flushAsync()
   }
+
+  it('获取列表只打开候选弹窗，默认不勾选且取消不写入模型', async () => {
+    const { wrapper } = await mountPanel()
+    await openPullDialog(wrapper)
+
+    expect(visibleIds()).toEqual(PULLED)
+    expect([...document.querySelectorAll<HTMLInputElement>('.pull-list input[type="checkbox"]')].every((input) => !input.checked)).toBe(true)
+    expect(importText()).toBe(t('omp.pullImportSelected', { n: 0 }))
+    expect(modelRows(wrapper).map((row) => row.get('input').element.value)).toEqual(['glm-5.3'])
+
+    const dialog = [...document.querySelectorAll<HTMLElement>('.my-dialog')]
+      .filter((node) => node.getAttribute('data-state') === 'open')
+      .at(-1)
+    const cancel = [...(dialog?.querySelectorAll<HTMLElement>('.my-dialog__footer button') ?? [])].at(-2)
+    expect(cancel).toBeTruthy()
+    cancel!.click()
+    await flushAsync()
+
+    expect(modelRows(wrapper).map((row) => row.get('input').element.value)).toEqual(['glm-5.3'])
+    expect(commands.saveModelsProvider).not.toHaveBeenCalled()
+  })
+
+  it('候选排除已导入模型，只导入用户勾选的新模型', async () => {
+    vi.mocked(commands.listProviderModels).mockResolvedValue({
+      ok: true,
+      message: '',
+      models: ['glm-5.3', ...PULLED],
+    })
+    const { wrapper } = await mountPanel()
+    await openPullDialog(wrapper)
+
+    expect(visibleIds()).toEqual(PULLED)
+    expect(modelRows(wrapper).map((row) => row.get('input').element.value)).toEqual(['glm-5.3'])
+
+    toggleCandidate('o4-mini')
+    await flushAsync()
+    await commitImport()
+
+    expect(modelRows(wrapper).map((row) => row.get('input').element.value)).toEqual(['glm-5.3', 'o4-mini'])
+    expect(commands.saveModelsProvider).not.toHaveBeenCalled()
+  })
 
   it('按 id 子串过滤候选，并给出「显示 n / 共 m」', async () => {
     const { wrapper } = await mountPanel()
