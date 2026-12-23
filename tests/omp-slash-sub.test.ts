@@ -46,6 +46,13 @@ describe('二级子命令清单完整性', () => {
       expect(group.subcommands.every((item) => item.usageKey.startsWith('omp.'))).toBe(true)
     }
   })
+
+  it('goal / loop 二级清单覆盖 omp 19.8 的子命令与门禁参数', () => {
+    const goal = OMP_SUBCOMMAND_GROUPS.goal.subcommands.map((item) => item.name)
+    for (const expected of ['set', 'show', 'pause', 'resume', 'drop', 'budget']) expect(goal).toContain(expected)
+    const loop = OMP_SUBCOMMAND_GROUPS.loop.subcommands.map((item) => item.name)
+    for (const expected of ['off', '--until', '--while']) expect(loop).toContain(expected)
+  })
 })
 
 describe('use-slash-commands 二级语境', () => {
@@ -55,6 +62,14 @@ describe('use-slash-commands 二级语境', () => {
     const state = useSlashCommands(ref(draft), commands)
     return state
   }
+
+  it('「/loop --」按前缀过滤门禁参数，「/loop 20」自由参数收起二级', () => {
+    const state = contextOf('/loop --')
+    expect(state.sub.value?.command).toBe('loop')
+    expect(state.sub.value?.items.map((item) => item.name)).toEqual(['--until', '--while'])
+    expect(contextOf('/loop 20').sub.value).toBeNull()
+    expect(contextOf('/goal p').sub.value?.items.map((item) => item.name)).toEqual(['pause'])
+  })
 
   it('「/mcp + 空格」进入二级提示，展示全部子命令', () => {
     const state = contextOf('/mcp ')

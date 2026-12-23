@@ -26,7 +26,7 @@ export interface OmpSubcommandGroup {
 }
 
 /** 清单版本：对应整理时参考的 omp 版本，升级 omp 后如子命令有变需同步更新 */
-export const OMP_SUBCOMMAND_CATALOG_VERSION = '19.5'
+export const OMP_SUBCOMMAND_CATALOG_VERSION = '19.8'
 
 /** 父命令名（小写）→ 子命令清单 */
 export const OMP_SUBCOMMAND_GROUPS: Record<string, OmpSubcommandGroup> = {
@@ -100,6 +100,27 @@ export const OMP_SUBCOMMAND_GROUPS: Record<string, OmpSubcommandGroup> = {
       { name: 'elide', args: '', usageKey: 'omp.shakeUsageElide' },
       { name: 'images', args: '', usageKey: 'omp.shakeUsageImages' },
       { name: 'thinking', args: '', usageKey: 'omp.shakeUsageThinking' },
+    ],
+  },
+  goal: {
+    command: 'goal',
+    aboutKey: 'omp.goalAbout',
+    subcommands: [
+      { name: 'set', args: '<objective>', usageKey: 'omp.goalUsageSet' },
+      { name: 'show', args: '', usageKey: 'omp.goalUsageShow' },
+      { name: 'pause', args: '', usageKey: 'omp.goalUsagePause' },
+      { name: 'resume', args: '', usageKey: 'omp.goalUsageResume' },
+      { name: 'drop', args: '', usageKey: 'omp.goalUsageDrop' },
+      { name: 'budget', args: '<N|off>', usageKey: 'omp.goalUsageBudget' },
+    ],
+  },
+  loop: {
+    command: 'loop',
+    aboutKey: 'omp.loopAbout',
+    subcommands: [
+      { name: 'off', args: '', usageKey: 'omp.loopUsageOff' },
+      { name: '--until', args: "'<cmd>'", usageKey: 'omp.loopUsageUntil' },
+      { name: '--while', args: "'<cmd>'", usageKey: 'omp.loopUsageWhile' },
     ],
   },
 }

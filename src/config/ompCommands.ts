@@ -95,4 +95,8 @@ export const BUILTIN_SLASH_COMMANDS: OmpSlashCommand[] = [
   { name: 'review', aliases: [], description: 'Review code changes or a pull request', hint: '[<repo>] [#N | !N] [focus]', subcommands: [], source: 'builtin' },
   { name: 'annotate', aliases: [], description: 'Annotate a file with review comments', hint: '<file>', subcommands: [], source: 'builtin' },
   { name: 'init', aliases: [], description: 'Generate an AGENTS.md for this project', hint: '', subcommands: [], source: 'builtin' },
+  // 19.8 起 omp 上报的新内置命令（RPC 模式 hostFeature goal/loop 恒开）。同样只用于欢迎态兜底。
+  { name: 'goal', aliases: [], description: 'Toggle goal mode (persistent autonomous objective for this session)', hint: '[objective]', subcommands: [], source: 'builtin' },
+  { name: 'guided-goal', aliases: [], description: 'Have the agent interview you in chat, then set up goal mode', hint: '[rough objective]', subcommands: [], source: 'builtin' },
+  { name: 'loop', aliases: [], description: 'Toggle loop mode: re-send the next prompt after every yield, bounded by a count, duration or --while/--until command', hint: "[count|duration] [--while|--until '<cmd>'] [prompt]", subcommands: [], source: 'builtin' },
 ]
