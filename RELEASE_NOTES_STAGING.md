@@ -11,3 +11,5 @@
 ## 待发布条目
 
 baseline: v2.17.1
+
+- 🐛 修复默认仍弹 WebView2 前台控制台黑框的问题（Chromium 日志默认关闭，排查崩溃时设 OMPDESKTOP_WEBVIEW_LOG=1 开启）
