@@ -5,9 +5,15 @@ import { createPinia } from 'pinia'
 import { i18n } from '@/languages'
 import { toast } from '@/components/MyUI'
 import { useWorkbenchWelcome } from '@/views/workbench/components/use-workbench-welcome'
+import {
+  rememberWorktreeOwner,
+  resetWorktreeOwnersForTest,
+  worktreeOwnerOf,
+} from '@/services/omp/worktree-owners'
 
 const worktreeMocks = vi.hoisted(() => ({
   gitWorktreeCreate: vi.fn(),
+  gitWorktreeList: vi.fn(),
   listContextFiles: vi.fn(async () => [{ kind: 'agents', scope: 'project', exists: true }]),
   remoteSetEnabled: vi.fn(),
 }))
@@ -15,6 +21,7 @@ const worktreeMocks = vi.hoisted(() => ({
 vi.mock('@/api/omp/commands', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/omp/commands')>(),
   gitWorktreeCreate: worktreeMocks.gitWorktreeCreate,
+  gitWorktreeList: worktreeMocks.gitWorktreeList,
   listContextFiles: worktreeMocks.listContextFiles,
   remoteSetEnabled: worktreeMocks.remoteSetEnabled,
 }))
@@ -31,6 +38,7 @@ function setup(
     createError?: Error
     promptThrowsSync?: Error
     worktree?: boolean
+    workspace?: string
     branch?: { name: string; isNew: boolean; isCurrent: boolean; worktreePath?: string }
   } = {},
 ) {
@@ -85,7 +93,7 @@ function setup(
         handleSlashKeydown: () => false, handleWelcomeFileKeydown: () => false,
         currentProjectHome: ref('F:/demo'), selectedRemoteHostId: ref(''), remoteWorkspace: ref(''),
         hermesMode: ref(false), newSessionBranch: ref(options.branch ?? null), newSessionWorktree: ref(options.worktree ?? false), newSessionLean: ref(false),
-        composerRef: ref(null), ensureWorkspace: async () => 'F:/demo',
+        composerRef: ref(null), ensureWorkspace: async () => options.workspace ?? 'F:/demo',
         createSession,
         defaultSessionTitle: () => '新会话', titleFromText: () => '标题',
         autoNameSession: () => undefined, refreshTasksSoon: () => undefined,
@@ -101,7 +109,10 @@ function setup(
 
 beforeEach(() => {
   localStorage.clear()
+  resetWorktreeOwnersForTest()
   worktreeMocks.gitWorktreeCreate.mockReset()
+  worktreeMocks.gitWorktreeList.mockReset()
+  worktreeMocks.gitWorktreeList.mockResolvedValue([])
   worktreeMocks.listContextFiles.mockClear()
   vi.mocked(toast).mockClear()
 })
@@ -155,6 +166,51 @@ describe('新会话提前切页', () => {
     expect(state.createSession.mock.calls[0]?.[0]).toMatchObject({
       workspace: 'C:/Users/x/.omp/wt/gpui-new-1',
     })
+
+    state.sessionStatus.sessionId = 'real-session-id'
+    state.ready.resolve()
+    await sending
+    state.wrapper.unmount()
+  })
+
+  it('workspace 本身是工作树：复用分支的归属记到源项目，草稿按当前工作区清除', async () => {
+    const workspace = 'C:/Users/x/.omp/wt/gpui-new-1'
+    const target = 'C:/Users/x/.omp/wt/feature-1'
+    rememberWorktreeOwner(workspace, 'F:/demo')
+    localStorage.setItem(`omp.welcome-draft:${workspace}`, '首条消息')
+    const state = setup({
+      workspace,
+      branch: { name: 'feature/x', isNew: false, isCurrent: false, worktreePath: target },
+    })
+    const sending = state.send()
+    await vi.waitFor(() => expect(state.createSession).toHaveBeenCalled())
+
+    expect(worktreeOwnerOf(target)).toBe('F:/demo')
+    expect(state.createSession.mock.calls[0]?.[0]).toMatchObject({ workspace: target })
+
+    state.sessionStatus.sessionId = 'real-session-id'
+    state.ready.resolve()
+    await sending
+    expect(localStorage.getItem(`omp.welcome-draft:${workspace}`)).toBeNull()
+    state.wrapper.unmount()
+  })
+
+  it('workspace 是未登记归属的工作树：复用主检出时不把主检出登记成工作树', async () => {
+    const workspace = 'C:/Users/x/.omp/wt/legacy-1'
+    const main = 'F:/demo'
+    worktreeMocks.gitWorktreeList.mockResolvedValue([
+      { path: main, branch: 'master', isMain: true, managed: false, dirty: false, untracked: false },
+      { path: workspace, branch: 'feature/current', isMain: false, managed: true, dirty: false, untracked: false },
+    ])
+    const state = setup({
+      workspace,
+      branch: { name: 'master', isNew: false, isCurrent: false, worktreePath: main },
+    })
+    const sending = state.send()
+    await vi.waitFor(() => expect(state.createSession).toHaveBeenCalled())
+
+    expect(worktreeOwnerOf(main)).toBe('')
+    expect(state.createSession.mock.calls[0]?.[0]).toMatchObject({ workspace: main })
 
     state.sessionStatus.sessionId = 'real-session-id'
     state.ready.resolve()

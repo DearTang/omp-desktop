@@ -3761,6 +3761,9 @@ export default {
     gitBranchOccupied:
       'This branch is checked out in another worktree; the session runs in that worktree',
     gitBranchOccupiedBadge: 'Has worktree',
+    gitBranchWorktreeMissing:
+      'The worktree directory for this branch is missing; remove it from the Worktree list before selecting it',
+    gitBranchWorktreeMissingBadge: 'Worktree missing',
     gitBranchNewBadge: 'new',
     gitWorktreeListTitle: 'Worktrees',
     gitWorktreeEmpty: 'No worktrees to show',

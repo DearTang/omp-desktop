@@ -1,12 +1,12 @@
 import { watch, type Ref } from 'vue'
 import type { useRoute, useRouter } from 'vue-router'
 import { confirmDialog, confirmDialogAction, isImeKeyEvent, toast } from '@/components/MyUI'
-import { gitWorktreeCreate, listContextFiles, remoteSetEnabled } from '@/api/omp/commands'
+import { gitWorktreeCreate, gitWorktreeList, listContextFiles, remoteSetEnabled } from '@/api/omp/commands'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import type { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import type { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpFlowLibraryStore } from '@/stores/modules/omp-flow-library'
-import { rememberWorktreeOwner } from '@/services/omp/worktree-owners'
+import { rememberWorktreeOwner, worktreeOwnerOf } from '@/services/omp/worktree-owners'
 import { compactSession, handoffSession } from '@/services/omp/context-guard'
 import { isRemoteLeaseStale, stripRemoteErrorCode } from '@/services/omp/remote-dev'
 import { parsePromptSequence } from '@/utils/prompt-sequence'
@@ -150,7 +150,14 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
     // 分支已在其他 worktree 中检出：git 不允许重复检出，直接在那个目录里开
     // 会话（与 worktree 列表的「新建会话」一致），不再创建新工作树。
     if (choice?.worktreePath) {
-      rememberWorktreeOwner(choice.worktreePath, workspace)
+      // workspace 本身可能就是工作树：归属记到源项目，避免写出「工作树 → 工作树」链；
+      // 未登记的 workspace 用 git worktree list 找主检出，不能拿它自己当归属（否则
+      // 复用主检出时会把主检出登记成工作树，侧栏/项目归组会错位）。
+      const owner =
+        worktreeOwnerOf(workspace) ||
+        (await gitWorktreeList(workspace).catch(() => null))?.find((entry) => entry.isMain)?.path ||
+        workspace
+      rememberWorktreeOwner(choice.worktreePath, owner)
       return { workspace: choice.worktreePath, worktreePath: choice.worktreePath, sourceCwd: workspace }
     }
     const explicit = !!choice && (choice.isNew || !choice.isCurrent)

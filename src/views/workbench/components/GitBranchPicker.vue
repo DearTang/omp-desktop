@@ -16,6 +16,7 @@ import { gitBranches, gitInit, gitStatus, gitWorktreeList } from '@/api/omp/comm
 import type { GitBranchEntry, GitStatus, GitWorktreeEntry } from '@/api/omp/types'
 import { generateBranchName } from '@/services/omp/branch-name'
 import { WORKTREE_CHANGED_EVENT } from '@/services/omp/git-workspace'
+import { sameWorkspacePath } from '@/services/omp/worktree-owners'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import {
   resolveNewSessionBranch,
@@ -53,13 +54,17 @@ const worktrees = ref<GitWorktreeEntry[]>([])
 let generation = 0
 
 const usable = computed(() => !!status.value?.isRepository && !!status.value?.gitAvailable)
-/** 已被其他 worktree 检出的分支 → 该工作树路径（选中即复用，不再新建） */
+/** 已被其他 worktree 检出的分支 → 工作树路径与目录是否已丢失（选中即复用，不再新建） */
 const occupied = computed(() => {
-  const paths = new Map<string, string>()
+  const entries = new Map<string, { path: string; broken: boolean }>()
   for (const item of worktrees.value) {
-    if (!item.isMain && item.branch) paths.set(item.branch, item.path)
+    if (!item.branch) continue
+    // 主检出只在当前工作区不是它时才算占用：从工作树里新建会话时，
+    // 主检出上的分支同样不能再被第二个工作树检出。
+    if (item.isMain && sameWorkspacePath(item.path, props.workspace)) continue
+    entries.set(item.branch, { path: item.path, broken: !!item.prunable })
   }
-  return paths
+  return entries
 })
 
 const filtered = computed(() => {
@@ -115,7 +120,7 @@ async function load(): Promise<void> {
       branches: nextBranches,
       currentBranch: nextStatus.branch,
       stored: projectsStore.projectBranchOf(workspace),
-      occupied: [...occupied.value].map(([name, path]) => ({ name, path })),
+      occupied: [...occupied.value].map(([name, entry]) => ({ name, path: entry.path, broken: entry.broken })),
     })
     emitChoice(choice)
   } catch (cause) {
@@ -145,18 +150,27 @@ onBeforeUnmount(() => window.removeEventListener(WORKTREE_CHANGED_EVENT, onWorkt
 
 function pick(branch: GitBranchEntry): void {
   // 已被其他 worktree 检出的分支复用那个目录开会话：git 不允许重复检出，
-  // 再建 worktree 必然失败。
-  const worktreePath = branch.isCurrent ? undefined : occupied.value.get(branch.name)
+  // 再建 worktree 必然失败；目录已丢失的工作树不能复用。
+  const entry = branch.isCurrent ? undefined : occupied.value.get(branch.name)
+  if (entry?.broken) return
   const choice: NewSessionBranchChoice = {
     name: branch.name,
     isNew: false,
     isCurrent: branch.isCurrent,
-    ...(worktreePath ? { worktreePath } : {}),
+    ...(entry ? { worktreePath: entry.path } : {}),
   }
   emitChoice(choice)
   // 只记「已有分支」；新建分支名在会话启动后才真正存在，提前记住下次会命中占用。
   projectsStore.setProjectBranch(props.workspace, branch.name)
   open.value = false
+}
+
+/** 分支项悬停说明：目录已丢失 > 已有工作树 > 分支名 */
+function branchTitle(branch: GitBranchEntry): string {
+  const entry = branch.isCurrent ? undefined : occupied.value.get(branch.name)
+  if (entry?.broken) return t('omp.gitBranchWorktreeMissing')
+  if (entry) return t('omp.gitBranchOccupied')
+  return branch.name
 }
 
 /** 新建分支时的名字校验：只挡能确定非法的形态，其余交给 git 自己报错 */
@@ -305,13 +319,23 @@ function manage(): void {
               type="button"
               class="branch-item"
               :class="{ 'is-active': branch.name === modelValue?.name && !modelValue?.isNew }"
-              :title="occupied.has(branch.name) && !branch.isCurrent ? t('omp.gitBranchOccupied') : branch.name"
+              :disabled="!!occupied.get(branch.name)?.broken"
+              :title="branchTitle(branch)"
               @click="pick(branch)"
             >
               <MyIcon name="Share" class="branch-item-icon" />
               <span class="branch-item-name">{{ branch.name }}</span>
               <span v-if="branch.isCurrent" class="branch-item-badge">{{ t('omp.gitCurrentBranch') }}</span>
-              <span v-if="occupied.has(branch.name) && !branch.isCurrent" class="branch-item-badge is-occupied">
+              <span
+                v-if="occupied.get(branch.name)?.broken && !branch.isCurrent"
+                class="branch-item-badge is-missing"
+              >
+                {{ t('omp.gitBranchWorktreeMissingBadge') }}
+              </span>
+              <span
+                v-else-if="occupied.has(branch.name) && !branch.isCurrent"
+                class="branch-item-badge is-occupied"
+              >
                 {{ t('omp.gitBranchOccupiedBadge') }}
               </span>
               <MyIcon
@@ -458,6 +482,11 @@ function manage(): void {
     color: var(--text-primary);
   }
 
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+
   &.is-active {
     color: var(--accent);
     background: var(--accent-subtle);
@@ -485,6 +514,10 @@ function manage(): void {
 
   &.is-occupied {
     color: var(--warning);
+  }
+
+  &.is-missing {
+    color: var(--danger);
   }
 }
 

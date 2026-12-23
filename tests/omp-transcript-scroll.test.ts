@@ -9,7 +9,7 @@
  */
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 import { defineComponent, h, reactive, ref, shallowRef, nextTick } from 'vue'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -17,6 +17,7 @@ import ElementPlus from 'element-plus'
 import { i18n } from '@/languages'
 import { setupMyUII18n } from 'myui'
 import TranscriptPane from '@/views/workbench/components/TranscriptPane.vue'
+import { renderMarkdown } from '@/services/omp/markdown'
 import { createTranscriptState } from '@/services/omp/transcript'
 import type { OmpSession } from '@/services/omp/rpc-client'
 
@@ -27,20 +28,26 @@ setupMyUII18n(i18n)
  * 「内容长高 → RO 补滚 → 滞后 scroll 事件」这条生产上的真实时序根本测不到。
  * 这里换成可手动触发的桩。
  */
-let resizeCallbacks: ResizeObserverCallback[] = []
+let resizeCallbacks: Array<{ cb: ResizeObserverCallback; disconnected: boolean }> = []
 class FakeResizeObserver implements ResizeObserver {
+  private readonly entry: { cb: ResizeObserverCallback; disconnected: boolean }
   constructor(cb: ResizeObserverCallback) {
-    resizeCallbacks.push(cb)
+    this.entry = { cb, disconnected: false }
+    resizeCallbacks.push(this.entry)
   }
   observe(): void {}
   unobserve(): void {}
-  disconnect(): void {}
+  disconnect(): void {
+    this.entry.disconnected = true
+  }
 }
 
 function fireResize(): void {
   const entries = [] as unknown as ResizeObserverEntry[]
   // 回调签名要求第二参数，但组件侧的回调从不使用 observer，传 null 即可
-  for (const cb of resizeCallbacks) cb(entries, null as unknown as ResizeObserver)
+  for (const { cb, disconnected } of resizeCallbacks) {
+    if (!disconnected) cb(entries, null as unknown as ResizeObserver)
+  }
 }
 
 function makeSession() {
@@ -354,6 +361,73 @@ describe('消息流贴底跟随', () => {
     wrapper.unmount()
   })
 
+  it('无 wheel / pointerdown，纯 scroll 上移也立即脱离跟随，不被压回底部', async () => {
+    const wrapper = mountPane(makeSession())
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    const bottom = geo.getTop()
+
+    // 原生滚动条拖拽只产生 scroll：没有 wheel、没有 pointerdown
+    geo.setTop(bottom - 120)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(true)
+    expect(geo.getTop()).toBe(bottom - 120)
+
+    // 流式内容继续长高触发内容 RO：保持用户位置，不拽回底部
+    geo.grow(400)
+    fireResize()
+    await nextTick()
+    expect(geo.getTop()).toBe(bottom - 120)
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('无 wheel / pointerdown，向下滚回距底 48px 内重新跟随并保持贴底', async () => {
+    let clock = Date.now()
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock)
+    const wrapper = mountPane(makeSession())
+    await nextTick()
+
+    const el = wrapper.find('.message-list').element as HTMLElement
+    const geo = fakeScroll(el, 500)
+    geo.grow(2000)
+    geo.scrollToBottom()
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    const bottom = geo.getTop()
+
+    // 先脱离跟随
+    geo.setTop(bottom - 200)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(true)
+
+    // 向下拖回距底 30px（PIN_GAP=48 内）：重新跟随
+    geo.setTop(bottom - 30)
+    el.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(hasBackToBottom(wrapper)).toBe(false)
+
+    // 刚滚过（120ms 抑制窗口外）内容长高：内容 RO 补滚，保持贴底
+    clock += 200
+    geo.grow(400)
+    fireResize()
+    await nextTick()
+    expect(geo.getHeight() - geo.getTop() - 500).toBeLessThanOrEqual(1)
+    expect(hasBackToBottom(wrapper)).toBe(false)
+
+    nowSpy.mockRestore()
+    wrapper.unmount()
+  })
+
   it('切换会话时复位跟随状态，新会话直接停在最新行', async () => {
     // 切会话走「宿主持有的响应式引用 → 传给同一个组件实例」，与 index.vue 里
     // activeSession 的下发方式一致。这里不用 wrapper.setProps()：实测它换不掉
@@ -381,7 +455,10 @@ describe('消息流贴底跟随', () => {
     expect(hasBackToBottom(wrapper)).toBe(true)
 
     current.value = makeSession()
-    // 两拍：watcher 自己再排一次 nextTick 才滚（跟渲染抢同一拍会拿到旧高度）
+    // 三拍：watcher 自己排一次 nextTick，scrollToBottom 内部还要等一拍
+    // （等 DOM 与占位更新后落笔）。旧实现靠挂载时排队的陈旧贴底回调抢跑，
+    // 两拍也能绿；那个回调现在会被「已脱离跟随」拦下。
+    await nextTick()
     await nextTick()
     await nextTick()
     expect(hasBackToBottom(wrapper)).toBe(false)
@@ -441,6 +518,107 @@ describe('消息流贴底跟随', () => {
     expect(geo.getTop()).toBe(700)
 
     wrapper.unmount()
+  })
+
+  it('重挂载的已渲染行真实变矮：缓存行高跟着更新（不因 fresh 永不清而卡在旧高度）', async () => {
+    // 渲染器是动态 import 的懒加载 chunk，冷启动要十几秒；先暖起来再挂载。
+    await renderMarkdown('warmup')
+    const session = makeSession()
+    for (let i = 0; i < 125; i += 1) {
+      session.state.messages.push({
+        id: `m-${i}`,
+        role: 'assistant',
+        text: `回答${i}`,
+        thinking: '',
+        tools: [],
+        streaming: false,
+        timestamp: 0,
+      })
+    }
+    // 尾行首次测量 300px；重挂载前模拟列宽变宽，真实高度只剩 60px。
+    const heights = new Map<number, number>([[124, 300]])
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const match = this.classList.contains('assistant-row') ? /回答(\d+)/.exec(this.textContent ?? '') : null
+      const height = match ? (heights.get(Number(match[1])) ?? 100) : 0
+      return { x: 0, y: 0, top: 0, left: 0, bottom: height, right: 0, width: 0, height, toJSON: () => ({}) } as DOMRect
+    })
+    let rafId = 0
+    const rafCallbacks = new Map<number, FrameRequestCallback>()
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback): number => {
+      rafId += 1
+      rafCallbacks.set(rafId, cb)
+      return rafId
+    })
+    vi.stubGlobal('cancelAnimationFrame', (id: number): void => {
+      rafCallbacks.delete(id)
+    })
+    const flushFrame = async (): Promise<void> => {
+      await nextTick()
+      const pending = [...rafCallbacks.values()]
+      rafCallbacks.clear()
+      for (const cb of pending) cb(0)
+      await nextTick()
+    }
+    const settleFrames = async (): Promise<void> => {
+      for (let i = 0; i < 6; i += 1) await flushFrame()
+    }
+    const wrapper = mountPane(session)
+    const waitMountedMarkdown = async (needle: string): Promise<void> => {
+      for (let i = 0; i < 50; i += 1) {
+        await flushPromises()
+        const rows = [...document.querySelectorAll<HTMLElement>('.assistant-row')]
+        const target = rows.find((row) => (row.textContent ?? '').includes(needle))
+        if (target && rows.every((row) => (row.querySelector('.message-markdown-body')?.childElementCount ?? 0) > 0)) {
+          return
+        }
+      }
+      throw new Error(`markdown 未渲染：${needle}`)
+    }
+    const bottomSpacer = (): number => {
+      const spacers = wrapper.findAll('.message-spacer')
+      return Number.parseFloat((spacers[1]?.element as HTMLElement | undefined)?.style.height ?? '') || 0
+    }
+    try {
+      await waitMountedMarkdown('回答124')
+      const el = wrapper.find('.message-list').element as HTMLElement
+      fireResize()
+      await settleFrames()
+
+      // 125 行实测后总高约 14700（124×116 + 316），视口 300，底部 scrollTop=14700。
+      const geo = fakeScroll(el, 300)
+      geo.grow(14700)
+      const scrollToTopWindow = async (): Promise<number> => {
+        el.dispatchEvent(new Event('wheel'))
+        geo.setTop(0)
+        el.dispatchEvent(new Event('scroll'))
+        await settleFrames()
+        await waitMountedMarkdown('回答0')
+        fireResize()
+        await settleFrames()
+        return bottomSpacer()
+      }
+      const scrollToBottomWindow = async (): Promise<void> => {
+        await wrapper.find('.float-tools .float-btn--bottom').trigger('click')
+        await settleFrames()
+        await waitMountedMarkdown('回答124')
+        fireResize()
+        await settleFrames()
+      }
+
+      geo.scrollToBottom()
+      el.dispatchEvent(new Event('scroll'))
+      await settleFrames()
+      const before = await scrollToTopWindow()
+
+      heights.set(124, 60)
+      await scrollToBottomWindow()
+      const after = await scrollToTopWindow()
+      expect(before).toBeGreaterThan(0)
+      expect(after).toBe(before - 240)
+    } finally {
+      wrapper.unmount()
+      rectSpy.mockRestore()
+    }
   })
 })
 

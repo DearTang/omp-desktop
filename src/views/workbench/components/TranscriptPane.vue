@@ -399,6 +399,31 @@ const rowRefHandlers = new Map<string, (el: unknown) => void>()
 const pendingRowHeights = new Map<string, number>()
 /** 当前已挂载的行根元素：消息 id → DOM 元素（跳转定位与锚点补偿共用） */
 const rowElements = new Map<string, HTMLElement>()
+/** 刚挂载、markdown 尚未异步渲染出正文的行元素（见 isFreshShrink） */
+const freshRowElements = new WeakSet<HTMLElement>()
+
+/** 正文槽里还没有任何渲染节点 = markdown 异步渲染尚未完成 */
+function hasPendingMarkdown(element: HTMLElement): boolean {
+  const body = element.querySelector<HTMLElement>('.message-markdown-body')
+  return body !== null && body.childElementCount === 0
+}
+
+/**
+ * 行挂载首帧 markdown 还在异步渲染（renderMarkdown 是 promise），DOM 只有空壳
+ * 小高度；已有稳定缓存时不让这个瞬时值覆盖缓存，否则行反复挂载/卸载时缓存在
+ * 大/小之间来回跳，offsets 与可见窗口每帧振荡。等 RO 报出真实高度（或与缓存
+ * 一致）即结束新鲜期；用户折叠/展开发生在已挂载行上，不受影响。
+ */
+function isFreshShrink(messageId: string, height: number): boolean {
+  const element = rowElements.get(messageId)
+  if (!element || !freshRowElements.has(element)) return false
+  const previous = measuredHeightOf(messageId)
+  // 只有 markdown 还没渲染出的瞬时小高度才放过；已经渲染完的真实变矮必须更新缓存，
+  // 否则 fresh 永不清，行反复重挂载后缓存一直卡在旧高度。
+  if (previous !== undefined && height < previous - 4 && hasPendingMarkdown(element)) return true
+  freshRowElements.delete(element)
+  return false
+}
 
 /**
  * 视觉锚点：视口里第一条可见行、它相对视口顶的像素位置。
@@ -464,19 +489,28 @@ function refreshVisibleRange(): void {
       visibleEnd: Math.max(0, count - 1),
     }
     syncViewDiagnostics()
-    void nextTick(() => syncMountedHeights())
+    settleOffsets()
     return
   }
   // 窗口迟滞：新挂载行先按占位高度测量、markdown 再异步撑高，若每次测量都
   // 立刻收缩窗口，相邻行会反复卸载/重挂（测高→重算→再挂），形成每帧抖动。
   // 上下各留几行余量，超出才缩；扩张直接并集，不先卸后挂。
+  // 窗口与旧窗口不相交（拖动滚动条 / 键盘翻页的大幅跳转）时直接替换：
+  // 并集会把旧窗口整段留在 DOM 里（一次挂上百行），测高与补丁量爆炸。
   const current = visibleRange.value
   const shrinkStart = range.start - current.start
   const shrinkEnd = current.end - range.end
-  let start = range.start < current.start ? range.start : current.start
-  let end = range.end > current.end ? range.end : current.end
-  if (shrinkStart > VIRTUAL_RANGE_HYSTERESIS) start = range.start
-  if (shrinkEnd > VIRTUAL_RANGE_HYSTERESIS) end = range.end
+  let start: number
+  let end: number
+  if (range.end <= current.start || range.start >= current.end) {
+    start = range.start
+    end = range.end
+  } else {
+    start = range.start < current.start ? range.start : current.start
+    end = range.end > current.end ? range.end : current.end
+    if (shrinkStart > VIRTUAL_RANGE_HYSTERESIS) start = range.start
+    if (shrinkEnd > VIRTUAL_RANGE_HYSTERESIS) end = range.end
+  }
   // 锚点行必须留在窗口里：测高突变时 offsets 算出的窗口可能把锚点行裁掉，
   // 它的 DOM 一旦卸载，后续补偿失去基准，下一帧就会整段跳走。
   if (!pinned.value && visualAnchor) {
@@ -484,6 +518,9 @@ function refreshVisibleRange(): void {
     if (anchorIndex >= 0) {
       start = Math.min(start, Math.max(0, anchorIndex - 1))
       end = Math.max(end, Math.min(messageRows.value.length, anchorIndex + 2))
+    } else {
+      // 锚点消息已被头部裁剪 / 替换：基准不存在了才清锚
+      visualAnchor = null
     }
   }
   start = Math.max(0, start)
@@ -517,17 +554,15 @@ function applyVisibleRange(next: VisibleRange): void {
   if (sameVisibleRange(next, visibleRange.value)) return
   visibleRange.value = next
   if (!virtualEnabled.value) return
-  void nextTick(() => {
-    syncMountedHeights()
-    restoreVisualAnchor()
-    scheduleVisibleRange()
-  })
+  settleOffsets()
 }
 
 function firstVisibleMountedRow(): { id: string; element: HTMLElement } | null {
   const container = containerRef.value
   if (!container) return null
-  const containerTop = container.getBoundingClientRect().top
+  const containerRect = container.getBoundingClientRect()
+  const containerTop = containerRect.top
+  const containerBottom = containerRect.bottom
   const rows = messageRows.value
   const range = virtualEnabled.value ? visibleRange.value : { start: 0, end: rows.length }
   for (let index = range.start; index < Math.min(range.end, rows.length); index += 1) {
@@ -535,7 +570,11 @@ function firstVisibleMountedRow(): { id: string; element: HTMLElement } | null {
     const element = rowElements.get(id)
     if (!element) continue
     const rect = element.getBoundingClientRect()
-    if (rect.height > 0 && rect.bottom > containerTop + 1) return { id, element }
+    // 必须与视口相交：大幅跳转时旧窗口的行还在 DOM 里但全在视口外，
+    // 只判 bottom 会把视口下方几千像素处的行当成锚点，补偿把滚动位置拖飞。
+    if (rect.height > 0 && rect.bottom > containerTop + 1 && rect.top < containerBottom - 1) {
+      return { id, element }
+    }
   }
   return null
 }
@@ -553,23 +592,20 @@ function restoreVisualAnchor(): void {
   const container = containerRef.value
   if (!container || pinned.value || !visualAnchor) return
   const element = rowElements.get(visualAnchor.id)
-  if (!element) {
-    // 锚点行被裁掉 / 已卸载：无法判断读者原本看哪儿，丢弃避免下一帧误修
-    visualAnchor = null
-    return
-  }
+  // 行暂时未挂载（窗口切换 / 迟滞收缩）：保留锚点，refreshVisibleRange 会把锚点行
+  // 重新并入窗口，下一拍再补偿。只有消息真的不在了才清锚（见 refreshVisibleRange）。
+  if (!element) return
   const rectTop = element.getBoundingClientRect().top
   const delta = rectTop - visualAnchor.top
   if (Math.abs(delta) >= 0.5) {
-    container.scrollTop = Math.max(0, container.scrollTop + delta)
-    lastScrollTop = container.scrollTop
+    setScrollTop(container, Math.max(0, container.scrollTop + delta))
   }
   visualAnchor.top = element.getBoundingClientRect().top
 }
 
-/** 只量当前挂载窗口里的行：同步落盘，供窗口切换后的同帧补偿与后续二分 */
-function syncMountedHeights(): void {
-  if (!virtualEnabled.value) return
+/** 只量当前挂载窗口里的行：同步落盘，返回是否改动了 offsets（调用方据此决定是否再等一拍补丁） */
+function syncMountedHeights(): boolean {
+  if (!virtualEnabled.value) return false
   let changed = false
   const rows = messageRows.value
   const end = Math.min(visibleRange.value.end, rows.length)
@@ -579,6 +615,7 @@ function syncMountedHeights(): void {
     if (!element) continue
     const height = element.getBoundingClientRect().height + VIRTUAL_ROW_GAP_PX
     if (!Number.isFinite(height) || height <= 0) continue
+    if (isFreshShrink(id, height)) continue
     const previous = measuredHeightOf(id)
     if (previous !== undefined && Math.abs(previous - height) < 0.5) continue
     rememberMeasuredHeight(id, height)
@@ -586,15 +623,16 @@ function syncMountedHeights(): void {
   }
   pendingRowHeights.clear()
   if (changed) rowOffsets.value = rowOffsets.value.slice()
+  return changed
 }
 
 /** 把本帧 RO 登记的脏值落进高度缓存；applyToOffsets=false 用于马上要整套重建 offsets 的场景 */
-function commitPendingHeights(applyToOffsets = true): void {
+function commitPendingHeights(applyToOffsets = true): boolean {
   if (rowHeightFrame) {
     cancelAnimationFrame(rowHeightFrame)
     rowHeightFrame = 0
   }
-  if (!pendingRowHeights.size) return
+  if (!pendingRowHeights.size) return false
   const indices = new Map<string, number>()
   if (applyToOffsets) {
     for (let index = 0; index < messageRows.value.length; index += 1) {
@@ -604,6 +642,7 @@ function commitPendingHeights(applyToOffsets = true): void {
   let changed = false
   for (const [messageId, height] of pendingRowHeights) {
     if (!Number.isFinite(height) || height <= 0) continue
+    if (isFreshShrink(messageId, height)) continue
     rememberMeasuredHeight(messageId, height)
     if (!applyToOffsets) continue
     const index = indices.get(messageId)
@@ -611,6 +650,51 @@ function commitPendingHeights(applyToOffsets = true): void {
   }
   pendingRowHeights.clear()
   if (changed) rowOffsets.value = rowOffsets.value.slice()
+  return changed
+}
+
+let settling = false
+let settleAgain = false
+
+/**
+ * 统一补偿入口：行高实测 / 窗口切换 / 消息集合变化后，等 DOM 补丁落地再修 scrollTop。
+ *
+ * offsets 只是前缀和，真正让内容位移的是 Vue 补丁后的 spacer 高度。同步读锚点
+ * 只能读到旧布局（delta≈0），补丁一落地整屏就跳。所以必须写 offsets，等 nextTick
+ * 让 spacer 落地，再量一次挂载行（可能又写 offsets），再等一拍，最后补偿。
+ * 同帧多次触发用单飞合并，只补最后一次。
+ */
+function settleOffsets(): void {
+  if (settling) {
+    settleAgain = true
+    return
+  }
+  settling = true
+  void (async () => {
+    try {
+      let passes = 0
+      do {
+        settleAgain = false
+        passes += 1
+        if (!virtualEnabled.value) break
+        commitPendingHeights(true)
+        await nextTick()
+        if (syncMountedHeights()) await nextTick()
+        if (pinned.value) {
+          const el = containerRef.value
+          if (el && el.isConnected) setScrollTop(el, el.scrollHeight)
+        } else {
+          // 新窗口挂载后还没有锚点（大幅跳转后旧窗口行不在视口，锚点被清）：
+          // 从新窗口重新挑一条可见行当锚，后续测高/异步撑高都围着它补偿。
+          if (!visualAnchor) captureVisualAnchor()
+          restoreVisualAnchor()
+        }
+        scheduleVisibleRange()
+      } while (settleAgain && passes < 4)
+    } finally {
+      settling = false
+    }
+  })()
 }
 
 /** 把滚动 / 虚拟化现状同步给日志上下文（普通对象，不走响应式） */
@@ -663,6 +747,9 @@ function measureRow(messageId: string, el: unknown): void {
   const previous = rowObservers.get(messageId)
   if (!element) {
     previous?.disconnect()
+    const previousElement = (previous as ResizeObserver & { __element?: HTMLElement } | undefined)?.__element
+    if (previousElement) freshRowElements.delete(previousElement)
+    pendingRowHeights.delete(messageId)
     rowObservers.delete(messageId)
     rowElements.delete(messageId)
     return
@@ -678,6 +765,7 @@ function measureRow(messageId: string, el: unknown): void {
     if (previousElement === element) return
     previous.disconnect()
   }
+  freshRowElements.add(element)
   const observer = new ResizeObserver(() => {
     const height = element.getBoundingClientRect().height + VIRTUAL_ROW_GAP_PX
     if (!virtualEnabled.value || !Number.isFinite(height) || height <= 0) return
@@ -692,33 +780,14 @@ function measureRow(messageId: string, el: unknown): void {
   rowObservers.set(messageId, observer)
 }
 
-/** 把本帧测到的行高一次性写回；非贴底时用视觉锚点抵消布局位移 */
+/** 把本帧测到的行高一次性写回；布局位移统一交给 settleOffsets 在补丁后补偿 */
 function flushRowHeights(): void {
   rowHeightFrame = 0
   if (!virtualEnabled.value) {
     pendingRowHeights.clear()
     return
   }
-  let changed = false
-  const indices = new Map<string, number>()
-  for (let index = 0; index < messageRows.value.length; index += 1) {
-    indices.set(messageRows.value[index].message.id, index)
-  }
-  for (const [messageId, height] of pendingRowHeights) {
-    if (!Number.isFinite(height) || height <= 0) continue
-    rememberMeasuredHeight(messageId, height)
-    const currentIndex = indices.get(messageId)
-    if (currentIndex === undefined) continue
-    if (updateRowHeight(rowOffsets.value, currentIndex, height, VIRTUAL_FALLBACK_HEIGHT)) changed = true
-  }
-  pendingRowHeights.clear()
-  if (!changed) return
-  // Float64Array 是原地更新，浅复制一次让占位高度的 computed 失效。
-  rowOffsets.value = rowOffsets.value.slice()
-  // 贴底时窗口由 content RO 的补滚路径统一处理
-  if (pinned.value) return
-  restoreVisualAnchor()
-  scheduleVisibleRange()
+  if (commitPendingHeights(true)) settleOffsets()
 }
 
 // 渲染模式在「完整渲染 / 虚拟窗口」之间切换时，当前行实例可能被 Vue 复用：
@@ -736,7 +805,7 @@ watch(virtualEnabled, (enabled) => {
       messages: messageRows.value.length,
       windowSize: windowSize.value,
     })
-    void nextTick(() => syncMountedHeights())
+    settleOffsets()
   }
 }, { immediate: true })
 
@@ -761,11 +830,7 @@ watch(
       void nextTick(() => scrollToBottom())
       return
     }
-    void nextTick(() => {
-      syncMountedHeights()
-      restoreVisualAnchor()
-      scheduleVisibleRange()
-    })
+    settleOffsets()
   },
 )
 
@@ -776,6 +841,7 @@ watch(() => props.session, () => {
   resetVirtualRows()
   pinned.value = true
   lastScrollTop = 0
+  selfScrollTop = -Infinity
   userScrollAt = 0
   programJump = false
   pointerHeld = false
@@ -990,21 +1056,11 @@ function emitStatusBarHeight(): void {
  * 都会在 nextTick 之后继续撑高 scrollHeight（表现为"总差一行到不了底"）。
  * 监听内容块高度（ResizeObserver），pinned 时补滚，覆盖一切延迟布局。
  *
- * 解除跟随只认「用户主动往上翻」：scrollTop 赋值触发的 scroll 事件是**异步派发**的，
- * 派发到的时候流式输出往往又把 scrollHeight 撑高了一截——按那一刻的位置反推
- * 「离底 48px 以外」就会把仍在底部的状态误判成用户上翻，跟随断在半路
- * （表现为跑着跑着就停在倒数几行）。
- *
- * 两个信号合起来判，缺一不可：
- *   方向（scrollTop 变小）——补滚只会把视口往下推，所以变小必然不是我们干的；
- *   意图（滚轮/触摸/键盘翻页/按住指针）——方向之外，焦点滚动、smooth 跳转、
- *   布局变化同样会让视口往上走，这些不该算用户的意图。
- * 只看方向时，触控板极慢上滚（每帧不足 1px）会被判成「没上翻」而立刻被压回
- * 底部，视图像粘住了一样。
- *
- * 「按住指针」这条必须单列：拖动**原生滚动条**时浏览器只派发 pointerdown +
- * scroll，没有 wheel/touchmove/keydown。只认轮询意图的话，整个拖动窗口都被当成
- * 程序化滚动，每次上去一点就被压回底部——正是「鼠标在拖但滚动条不跟手、乱跳」。
+ * 解除跟随只认「用户往上滚」：scrollTop 变小，且不是内容收缩被浏览器夹紧
+ * （夹紧时新 top 贴在新 max 上）。原生滚动条拖拽各引擎派发的事件并不一致
+ * （不保证有 pointerdown/wheel），意图判定不能押在它们上面。
+ * 本组件自己写 scrollTop 引发的 scroll 事件由 selfScrollTop 排除；
+ * 触控板极慢上滚（每帧不足 1px）用「有滚轮/键盘意图且 top 有任何下降」兜底。
  */
 const contentRef = ref<HTMLElement>()
 let resizeObserver: ResizeObserver | null = null
@@ -1020,6 +1076,18 @@ const USER_SCROLL_TTL = 600
 /** 上一次 scroll 事件时的 scrollTop：用来判断"这次滚动是往上还是往下" */
 let lastScrollTop = 0
 
+/** 最近一次程序化写 scrollTop 后的真实值：把自身引发的 scroll 事件排除在意图判定外 */
+let selfScrollTop = -Infinity
+
+/** 所有程序化写 scrollTop 的唯一入口：登记浏览器夹紧后的真实值 */
+function setScrollTop(el: HTMLElement, value: number): number {
+  el.scrollTop = value
+  const actual = el.scrollTop
+  selfScrollTop = actual
+  lastScrollTop = actual
+  return actual
+}
+
 /** 最近一次用户主动滚动的时刻；程序化滚动不写 */
 let userScrollAt = 0
 
@@ -1027,12 +1095,8 @@ let userScrollAt = 0
 let programJump = false
 
 /**
- * 指针是否按住在消息流上。
- *
- * 拖动原生滚动条期间浏览器**只**派发 pointerdown + scroll：既没有 wheel，
- * 也没有 touchmove / keydown，scroll 事件之间还可能隔着几百毫秒（手停下不动）。
- * 只靠 USER_SCROLL_TTL 那 600ms 判定，拖动窗口里绝大部分 scroll 都被当成
- * 程序化滚动而拽回底部——用户看到的就是「鼠标在拖、滚动条不跟手、乱跳」。
+ * 指针是否按住在消息流上（选文本 / 按键）。原生滚动条是否向容器派发
+ * pointerdown 各引擎不一致，滚动条拖拽的意图判定不依赖它（靠方向 + selfScrollTop）。
  */
 let pointerHeld = false
 
@@ -1075,7 +1139,7 @@ onMounted(() => {
     refreshVisibleRange()
   })
   resizeObserver = new ResizeObserver(() => {
-    // 按住指针（多半在拖滚动条）不补滚：RO 把视口压回底部就与拖动打架
+    // 按住指针（选文本 / 按键）不补滚：RO 把视口压回底部就与操作打架
     if (!pinned.value || pointerHeld) return
     // 用户刚主动滚动（滚轮/触摸/键盘）或跳转进行中：scroll 事件可能尚未派发，
     // 这里立刻追底会把刚上翻的视口又拽回底部
@@ -1143,12 +1207,13 @@ onBeforeUnmount(() => {
   statusBarObserver = null
 })
 
+let scrollToBottomToken = 0
+
 function scrollToBottom() {
   const el = containerRef.value
   if (!el) return
   // 语义自洽：回到底部就是重新跟随，不依赖浏览器补派发的那个 scroll 事件。
-  // 也不必同步 lastScrollTop —— scrollTop 恒 ≤ max，而 lastScrollTop 是历史
-  // scrollTop，补滚只会把视口往下推，那条滞后事件的 movedUp 恒为 false。
+  // 写 scrollTop 统一走 setScrollTop：登记 selfScrollTop，滞后事件被识别为自触发。
   // 跳转/跟随回到底部：先恢复末尾窗口，再等 DOM 与占位更新后滚到底。
   // 只在末尾行尚未挂载时改窗口——贴底状态下 refreshVisibleRange 已按滚动位置
   // 算好窗口（含 overscan），每次再压回 windowSize 行会让两份窗口声明来回打架：
@@ -1165,25 +1230,23 @@ function scrollToBottom() {
   pinned.value = true
   programJump = false
   visualAnchor = null
-  void nextTick(() => {
-    if (!el.isConnected) return
-    el.scrollTop = el.scrollHeight
-    syncMountedHeights()
-    el.scrollTop = el.scrollHeight
+  // 排队中的贴底不能覆盖之后发生的用户上翻：每轮 await 后核对 token 与跟随状态
+  const token = ++scrollToBottomToken
+  void nextTick(async () => {
+    if (!el.isConnected || token !== scrollToBottomToken || !pinned.value) return
+    setScrollTop(el, el.scrollHeight)
+    // 挂载行实测后 offsets 变了：再等一拍 spacer 补丁落地再滚一次，否则这次
+    // scrollTop 仍按旧高度算，得等下一轮内容 RO 才补齐（多一跳）。
+    if (syncMountedHeights()) {
+      await nextTick()
+      if (!el.isConnected || token !== scrollToBottomToken || !pinned.value) return
+      setScrollTop(el, el.scrollHeight)
+    }
     // 同一拍里刷新窗口：再排一个 rAF 会让「滚到底」与「窗口定位」跨帧，
     // 长列表在两个帧之间露出 spacer 空白（用户看到的一次跳动）。
     refreshVisibleRange()
   })
 }
-
-/**
- * 贴底纠偏频率：`pinned` 时每次 scroll 都把视口压回底部是正常行为；但内容高度
- * 每帧都在变（虚拟行测量、spacer 重排）时，它会退化成每帧一次的滚动风暴——
- * 用户看到的就是整屏闪。这里按秒计数并节流上报，作为这类问题的直接指标。
- */
-let correctionSecond = -1
-let correctionCount = 0
-let lastCorrectionLogAt = 0
 
 function onScroll() {
   const el = containerRef.value
@@ -1191,57 +1254,43 @@ function onScroll() {
   const now = Date.now()
   const top = el.scrollTop
   const gap = el.scrollHeight - top - el.clientHeight
+  // 本组件自己写 scrollTop 引发的 scroll 事件：只登记、不参与意图判定。
+  // 不能直接早退：补偿后的位置可能露出新的行，窗口仍要重算。
+  if (Math.abs(top - selfScrollTop) <= 1) {
+    lastScrollTop = top
+    if (pinned.value && gap > 1) {
+      // 补滚写入后内容又长高（流式）：按最新高度再贴一次底
+      scrollToBottom()
+    } else {
+      syncViewDiagnostics()
+      scheduleVisibleRange()
+    }
+    return
+  }
   const previousTop = lastScrollTop
   const movedUp = top < previousTop - 1
   const scrollMoved = Math.abs(top - previousTop) > 0.5
   lastScrollTop = top
   scheduleVisibleRange()
-  // 按住指针 = 正在拖滚动条/选文本：这段时间的 scroll 一律算用户意图，
-  // 不能按「程序化偏离」压回底部（否则拖动位移每次都被抹掉，表现为乱跳）
   const userScrolling = pointerHeld || now - userScrollAt <= USER_SCROLL_TTL
 
   if (pinned.value) {
-    if (userScrolling) {
-      // 用户正在滚：不跟也不拽；向上滚一律脱离跟随（不再要求先离开贴底 48px，
-      // 否则慢滚/小幅上翻会被内容 RO 立刻压回底部）
-      if (movedUp) pinned.value = false
-      if (!pinned.value) captureVisualAnchor()
-      syncViewDiagnostics()
-      return
-    }
-    // 非用户触发的偏离（新内容顶高、焦点滚动）一律按最新高度压回底部。
-    // 已到底时 gap≈0，不会再触发下一次 scroll，不会成环。
-    if (gap > 1) {
-      const second = Math.floor(now / 1000)
-      if (second !== correctionSecond) {
-        correctionSecond = second
-        correctionCount = 0
-      }
-      correctionCount += 1
-      if (correctionCount > 5 && now - lastCorrectionLogAt >= 10_000) {
-        lastCorrectionLogAt = now
-        logWarn('transcript', '贴底纠偏频率异常', {
-          perSecond: correctionCount,
-          gap,
-          scrollTop: top,
-          scrollHeight: el.scrollHeight,
-          clientHeight: el.clientHeight,
-          pinned: pinned.value,
-          virtualized: virtualEnabled.value,
-          messages: messageRows.value.length,
-        })
-      }
-      // 同步压回底部：scroll 回调本身已在一帧内，同帧多次赋值由浏览器合并；
-      // 曾试过排到 rAF，代价是贴底晚一帧、且与「滚动事件即补滚」的既有契约冲突。
-      el.scrollTop = el.scrollHeight
+    // 内容收缩时浏览器把 scrollTop 夹到新的最大值，看起来也像「往上走」；
+    // 新 top 贴在新 max 上说明是夹紧，不是用户上翻。
+    const clampedAtBottom = movedUp && top >= el.scrollHeight - el.clientHeight - 1
+    // 方向是可靠信号（不依赖引擎是否给滚动条派发 pointerdown）；极慢的触控板
+    // 上滚每帧不足 1px，用「有滚轮/键盘意图且 top 有任何下降」兜底。
+    const upByUser = (movedUp && !clampedAtBottom) || (userScrolling && top < previousTop - 0.1)
+    if (upByUser) {
+      pinned.value = false
+      captureVisualAnchor()
     }
     syncViewDiagnostics()
     return
   }
-  // 已脱离跟随：用户自己滚回底部才算重新跟随；跳转过程中不抢。
-  // 用户仍在向上滚时（紧贴底部的第二格上翻、距底仍在 PIN_GAP 内）不得重新跟随，
-  // 否则 pinned 被拉回 true，下一次内容 RO 就把视口拽回底部。
-  if (gap <= PIN_GAP && !programJump && !(userScrolling && movedUp)) pinned.value = true
+  // 已脱离跟随：滚回底部 PIN_GAP 内才重新跟随；跳转过程中不抢，夹紧造成的
+  // 伪上移不算回底。
+  if (gap <= PIN_GAP && !programJump && !movedUp) pinned.value = true
   // 只有滚动位置真的变了才重挑锚点：锚点补偿自己改 scrollTop 后会回传一条
   // scroll 事件，此时 lastScrollTop 已同步，按「没动」处理，保留原锚。
   if (!pinned.value && scrollMoved) captureVisualAnchor()
@@ -1299,11 +1348,13 @@ function jumpToMessage(messageId: string): boolean {
     const end = Math.min(messageRows.value.length, start + span)
     visibleRange.value = { start, end, visibleStart: index, visibleEnd: index }
   }
-  void nextTick(() => {
+  void nextTick(async () => {
     if (token !== jumpToken) return
     const container = containerRef.value
     if (!container) return
-    syncMountedHeights()
+    // 目标行已挂载后先实测行高；offsets 若变了，等 spacer 补丁落地再量目标位置
+    if (syncMountedHeights()) await nextTick()
+    if (token !== jumpToken) return
     const id = messageRows.value[index]?.message.id ?? messageId
     const target = rowElements.get(id)
     if (target) {
@@ -1311,13 +1362,11 @@ function jumpToMessage(messageId: string): boolean {
       const delta =
         target.getBoundingClientRect().top - (container.getBoundingClientRect().top + inset)
       if (Number.isFinite(delta) && Math.abs(delta) >= 0.5) {
-        container.scrollTop = Math.max(0, container.scrollTop + delta)
+        setScrollTop(container, Math.max(0, container.scrollTop + delta))
       }
-      lastScrollTop = container.scrollTop
     } else if (virtualEnabled.value) {
       // 没有布局时（测试环境）退回 offsets 位置，至少让窗口与目标对齐
-      container.scrollTop = Math.max(0, rowOffsets.value[index] ?? 0)
-      lastScrollTop = container.scrollTop
+      setScrollTop(container, Math.max(0, rowOffsets.value[index] ?? 0))
     }
     if (virtualEnabled.value) {
       refreshVisibleRange()
@@ -1566,10 +1615,7 @@ async function loadFullHistory(): Promise<void> {
     await nextTick()
     scrollToBottom()
   } else {
-    await nextTick()
-    syncMountedHeights()
-    restoreVisualAnchor()
-    scheduleVisibleRange()
+    settleOffsets()
   }
 }
 

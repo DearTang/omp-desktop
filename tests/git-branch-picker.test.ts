@@ -4,7 +4,7 @@
  * 锁三件事：
  * 1. 默认分支优先级（上次选择 → master → main → 当前分支）真的落到了
  *    update:modelValue 上——父组件靠这个值决定会话从哪起步；
- * 2. 已被其他 worktree 检出的分支不会被默认选中（否则建会话必然失败）；
+ * 2. 已被其他 worktree 检出的分支可选中并复用那个工作树；目录已丢失的（prunable）不可选；
  * 3. 非仓库不查分支列表，只把选择置空并给出初始化入口。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -89,9 +89,10 @@ function mountPicker(
     worktreePath?: string
   } | null = null,
   promptText = '修侧栏红点',
+  workspace = 'F:/demo',
 ) {
   return mount(GitBranchPicker, {
-    props: { workspace: 'F:/demo', modelValue, promptText },
+    props: { workspace, modelValue, promptText },
     global: { plugins: [i18n, ElementPlus] },
     attachTo: document.body,
   })
@@ -171,6 +172,56 @@ describe('GitBranchPicker 默认值', () => {
       worktreePath: 'C:/Users/x/.omp/wt/master-1',
     })
     expect(useOmpProjectsStore().projectBranchOf('F:/demo')).toBe('master')
+  })
+
+  it('项目本身是工作树：主检出的分支也计占用，复用主检出路径', async () => {
+    const workspace = 'C:/Users/x/.omp/wt/feature-current-1'
+    const store = useOmpProjectsStore()
+    store.setProjectBranch(workspace, 'master')
+    mocks.gitWorktreeList.mockResolvedValue([
+      { path: 'F:/demo', branch: 'master', isMain: true, managed: false, dirty: false, untracked: false },
+      { path: workspace, branch: 'feature/current', isMain: false, managed: true, dirty: false, untracked: false },
+    ])
+    const wrapper = mountPicker(null, '修侧栏红点', workspace)
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({
+      name: 'master',
+      isNew: false,
+      isCurrent: false,
+      worktreePath: 'F:/demo',
+    })
+  })
+
+  it('工作树目录已丢失（prunable）：分支置灰且默认跳过', async () => {
+    const store = useOmpProjectsStore()
+    store.setProjectBranch('F:/demo', 'master')
+    mocks.gitWorktreeList.mockResolvedValue([
+      { path: 'F:/demo', branch: 'feature/current', isMain: true, managed: false, dirty: false, untracked: false },
+      {
+        path: 'C:/Users/x/.omp/wt/master-1',
+        branch: 'master',
+        isMain: false,
+        managed: true,
+        dirty: false,
+        untracked: false,
+        prunable: 'gitdir file points to non-existent location',
+      },
+    ])
+    const wrapper = mountPicker()
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({
+      name: 'main',
+      isNew: false,
+      isCurrent: false,
+    })
+
+    await wrapper.find('.branch-chip').trigger('click')
+    await flushPromises()
+    const item = [...document.querySelectorAll<HTMLButtonElement>('.branch-item')].find((button) =>
+      (button.textContent ?? '').includes('master'),
+    )!
+    expect(item.disabled).toBe(true)
+    expect(item.textContent).toContain('工作树已丢失')
   })
 
   it('非仓库不展示分支列表，选择置空', async () => {
@@ -295,6 +346,31 @@ describe('resolveNewSessionBranch', () => {
         occupied: [{ name: 'feature/x', path: 'C:/Users/x/.omp/wt/feature-x' }],
       }),
     ).toEqual({ name: 'feature/x', isNew: false, isCurrent: true })
+  })
+
+  it('上次选择的工作树目录已丢失：跳过它回退到未占用分支', () => {
+    expect(
+      resolveNewSessionBranch({
+        branches: [
+          { name: 'master', isCurrent: false },
+          { name: 'feature/x', isCurrent: false },
+        ],
+        currentBranch: 'feature/current',
+        stored: 'feature/x',
+        occupied: [{ name: 'feature/x', path: 'C:/Users/x/.omp/wt/x-1', broken: true }],
+      }),
+    ).toEqual({ name: 'master', isNew: false, isCurrent: false })
+  })
+
+  it('所有分支的工作树都已丢失：不携带失效路径', () => {
+    expect(
+      resolveNewSessionBranch({
+        branches: [{ name: 'feature/a', isCurrent: false }],
+        currentBranch: 'feature/a',
+        stored: '',
+        occupied: [{ name: 'feature/a', path: 'C:/Users/x/.omp/wt/a-1', broken: true }],
+      }),
+    ).toEqual({ name: 'feature/a', isNew: false, isCurrent: false })
   })
 
   it('所有分支都被检出：复用第一个分支的工作树', () => {

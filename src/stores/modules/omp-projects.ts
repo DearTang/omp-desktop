@@ -352,6 +352,28 @@ export const useOmpProjectsStore = defineStore('ompdesktop-projects', {
       else delete meta.extraDirs
     },
 
+    /**
+     * 追加一个附加目录（worktree 目录自动登记用）：源项目未登记时不写，避免
+     * 凭空建项目记录；按归一化路径去重并剔除主路径。返回写入后的列表。
+     */
+    addProjectExtraDir(path: string, dir: string): string[] {
+      const existing = this.projectExtraDirsOf(path)
+      const trimmed = dir.trim()
+      if (!trimmed || !this.projects[path] || sameWorkspacePath(trimmed, path)) return existing
+      if (existing.some((item) => sameWorkspacePath(item, trimmed))) return existing
+      this.setProjectExtraDirs(path, [...existing, trimmed])
+      return this.projectExtraDirsOf(path)
+    },
+
+    /** 移除指定附加目录（归一化比较）；空数组自动删键 */
+    removeProjectExtraDir(path: string, dir: string): void {
+      const existing = this.projectExtraDirsOf(path)
+      if (!existing.length) return
+      const next = existing.filter((item) => !sameWorkspacePath(item, dir))
+      if (next.length === existing.length) return
+      this.setProjectExtraDirs(path, next)
+    },
+
     /* ---------- 远程项目 ---------- */
 
     /**

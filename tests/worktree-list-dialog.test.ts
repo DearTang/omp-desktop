@@ -11,6 +11,7 @@ import { setupMyUII18n } from 'myui'
 import { createPinia, setActivePinia } from 'pinia'
 import { i18n } from '@/languages'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
+import { resetWorktreeOwnersForTest, worktreeOwnerOf } from '@/services/omp/worktree-owners'
 import WorktreeListDialog from '@/views/workbench/components/WorktreeListDialog.vue'
 
 setupMyUII18n(i18n)
@@ -332,6 +333,26 @@ describe('WorktreeListDialog', () => {
     expect(rowWith('feat/x').textContent).toContain('我的改名')
     expect(rowWith('master').querySelector('.wt-session')?.textContent?.trim()).toBe('无会话')
     expect(rowWith('checkout').querySelector('.wt-session')?.textContent?.trim()).toBe('无会话')
+  })
+
+  it('从工作树打开列表：归属记到主检出，不把主检出登记成工作树', async () => {
+    resetWorktreeOwnersForTest()
+    const wrapper = mount(WorktreeListDialog, {
+      props: { modelValue: true, workspace: 'C:/Users/x/.omp/wt/feat-y-01' },
+      global: { plugins: [i18n, ElementPlus] },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    clickButton(rowWith('master'), '新建会话')
+    await flushPromises()
+    expect(worktreeOwnerOf('F:/demo')).toBe('')
+
+    clickButton(rowWith('feat/x'), '新建会话')
+    await flushPromises()
+    expect(worktreeOwnerOf('C:/Users/x/.omp/wt/feat-x-01')).toBe('F:/demo')
+    wrapper.unmount()
+    resetWorktreeOwnersForTest()
   })
 
   it('进入会话复用已加载的会话列表，不重复请求', async () => {

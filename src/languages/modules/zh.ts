@@ -3735,6 +3735,8 @@ export default {
     gitBranchNameExists: '同名分支已存在',
     gitBranchOccupied: '该分支已在其他 worktree 中检出；选中后会话直接在该工作树中进行',
     gitBranchOccupiedBadge: '已有工作树',
+    gitBranchWorktreeMissing: '该分支的工作树目录已丢失，请先在 Worktree 列表中移除该条目后再选',
+    gitBranchWorktreeMissingBadge: '工作树已丢失',
     gitBranchNewBadge: '新',
     gitWorktreeListTitle: 'Worktree 列表',
     gitWorktreeEmpty: '没有可显示的 worktree',

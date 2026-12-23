@@ -129,3 +129,35 @@ describe('侧栏分组归并', () => {
     expect(store.groupedTasks.map((group) => group.cwd)).toEqual(['F:/proj'])
   })
 })
+
+describe('项目附加目录自动登记', () => {
+  it('已登记源项目追加 worktree 目录，归一化去重且不写主路径', () => {
+    const projects = useOmpProjectsStore()
+    const source = 'F:/proj'
+    projects.ensureMeta(source)
+    projects.addProjectExtraDir(source, 'C:/Users/x/.omp/wt/main-abc')
+    // 同一路径不同分隔符/大小写不重复
+    projects.addProjectExtraDir(source, 'c:\\users\\x\\.omp\\wt\\main-abc\\')
+    // 与主路径相同不写入
+    projects.addProjectExtraDir(source, 'f:/proj/')
+    expect(projects.projectExtraDirsOf(source)).toEqual(['C:/Users/x/.omp/wt/main-abc'])
+  })
+
+  it('源项目未登记时不凭空创建项目记录', () => {
+    const projects = useOmpProjectsStore()
+    projects.addProjectExtraDir('F:/ghost', 'C:/Users/x/.omp/wt/main-abc')
+    expect(projects.projects['F:/ghost']).toBeUndefined()
+    expect(projects.projectExtraDirsOf('F:/ghost')).toEqual([])
+  })
+
+  it('移除 worktree 目录后从附加目录消失，空数组删键', () => {
+    const projects = useOmpProjectsStore()
+    const source = 'F:/proj'
+    projects.setProjectExtraDirs(source, ['D:/shared', 'C:/Users/x/.omp/wt/main-abc'])
+    projects.removeProjectExtraDir(source, 'c:\\users\\x\\.omp\\wt\\main-abc\\')
+    expect(projects.projectExtraDirsOf(source)).toEqual(['D:/shared'])
+    projects.removeProjectExtraDir(source, 'D:/shared')
+    expect(projects.projectExtraDirsOf(source)).toEqual([])
+    expect(projects.projects[source]?.extraDirs).toBeUndefined()
+  })
+})

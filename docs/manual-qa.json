@@ -653,6 +653,53 @@
       "status": "pending",
       "sources": [],
       "history": []
+    },
+    {
+      "id": "QA-079",
+      "feature": "新建会话选择已有 worktree 的分支",
+      "testPoint": "真实桌面端在新建会话分支选择器中选择已被其他 worktree 检出的分支（如 gpui-new），会话直接在该工作树目录启动且不重复建 worktree；项目本身是工作树时主检出分支同样可复用；目录已丢失的工作树条目置灰不可选。",
+      "recordedAt": "2026-12-23T18:58:39+08:00",
+      "version": "2.16.0",
+      "regression": false,
+      "preconditions": [
+        "安装 2.16.0-test 或更新测试包",
+        "准备隔离的临时 Git 仓库：main 有提交，另有分支 gpui-new 已在 ~/.omp/wt 下检出为 worktree",
+        "可在文件管理器中手工删除一个 worktree 目录以制造 prunable 条目"
+      ],
+      "steps": [
+        "在主仓库的新建会话页打开分支选择器，确认 gpui-new 显示「已有工作树」徽标且可点击",
+        "选中 gpui-new 后发送首条消息，确认会话启动、实际工作目录为该 worktree 路径，且不弹出「已创建 worktree」提示",
+        "在 Worktree 列表中对主检出目录点「新建会话」，确认分支选择器里主检出的 main 显示「已有工作树」并可选中，启动后会话工作目录为主检出路径",
+        "手工删除 gpui-new 对应的工作树目录后刷新选择器，确认该分支置灰、显示「工作树已丢失」且点击无效"
+      ],
+      "expected": "已有工作树的分支可选并复用该目录，不再重复创建 worktree；项目本身是工作树时主检出分支同样可复用其路径；目录丢失的工作树置灰不可选，避免会话落进不存在的目录。",
+      "status": "pending",
+      "sources": [],
+      "history": []
+    },
+    {
+      "id": "QA-080",
+      "feature": "worktree 目录自动加入项目附加目录",
+      "testPoint": "真实桌面端创建或进入 worktree 会话后，源项目项目设置的附加目录自动出现该工作树路径，护栏放行与多根下发生效；移除 worktree 后该路径自动从附加目录消失。",
+      "recordedAt": "2026-12-23T12:55:49.140Z",
+      "version": "2.16.0",
+      "regression": true,
+      "preconditions": [
+        "启动包含本次改动的 OMP Desktop 测试包，版本与源码 Cargo.toml 一致",
+        "使用隔离的临时 Git 仓库，且源项目已登记在应用项目列表"
+      ],
+      "steps": [
+        "在临时仓库开启 worktree 新建会话，确认实际 cwd 在 ~/.omp/wt，打开项目设置确认附加目录自动出现该工作树路径",
+        "在源项目普通会话中双击 worktree 内文件路径，确认可预览；确认该会话护栏与 --add-dir 包含该 worktree 目录",
+        "从项目右键 Worktree 列表进入已有工作树并新建会话，重开项目设置确认对应工作树路径已在附加目录",
+        "移除一个已无运行中会话的 worktree，确认它的路径从项目附加目录自动消失且项目设置可正常保存"
+      ],
+      "expected": "worktree 会话启动后源项目附加目录自动包含工作树路径且立即可用于护栏与文件预览；移除 worktree 后附加目录同步清理，不残留不可访问目录。",
+      "status": "pending",
+      "sources": [
+        "worktree 目录自动登记到项目附加目录｜2026-12-23"
+      ],
+      "history": []
     }
   ],
   "archived": [

@@ -169,6 +169,7 @@ describe('worktree 源项目配置继承', () => {
       appendSystemPrompt: expect.stringContaining('只改源项目模块'),
       guardPaths: expect.stringContaining('src/**'),
     }))
+    expect(projects.projectExtraDirsOf(source)).toContain(worktree)
     expect(created.session.cwd).toBe(worktree)
     wrapper.unmount()
   })

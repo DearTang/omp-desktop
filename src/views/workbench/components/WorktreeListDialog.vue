@@ -14,7 +14,7 @@ import { gitWorktreeList, gitWorktreeRemove, listSessions, openInApp } from '@/a
 import type { GitWorktreeEntry, SessionMeta } from '@/api/omp/types'
 import { GIT_WORKSPACE_CHANGED_EVENT, WORKTREE_CHANGED_EVENT } from '@/services/omp/git-workspace'
 import { allSessions } from '@/services/omp/session-registry'
-import { sameWorkspacePath } from '@/services/omp/worktree-owners'
+import { rememberWorktreeOwner, sameWorkspacePath, worktreeOwnerOf } from '@/services/omp/worktree-owners'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 
 const props = defineProps<{
@@ -104,6 +104,15 @@ function branchLabel(entry: GitWorktreeEntry): string {
   return entry.detached ? t('omp.gitDetached') : t('omp.gitWorktreeNoBranch')
 }
 
+/** 归属项目根：当前工作区是工作树时取主检出，避免写出「工作树 → 工作树」归属 */
+function projectRoot(): string {
+  const owner = worktreeOwnerOf(props.workspace)
+  if (owner) return owner
+  const main = entries.value.find((item) => item.isMain)?.path
+  const isWorktree = entries.value.some((item) => !item.isMain && sameWorkspacePath(item.path, props.workspace))
+  return isWorktree && main ? main : props.workspace
+}
+
 /** 该工作树里还在跑的会话数：Windows 上文件被占用时目录改名会失败，提前提醒 */
 function liveSessionCount(path: string): number {
   return allSessions().filter((session) => {
@@ -127,6 +136,9 @@ async function openSession(entry: GitWorktreeEntry, create: boolean): Promise<vo
       }
       task = latest.id
     }
+    // 归属账本先登记：CLI 创建的 worktree 可能还没入账，会话启动时才能
+    // 认回源项目并把工作树目录自动加入其附加目录。
+    rememberWorktreeOwner(entry.path, projectRoot())
     await router.push({ path: '/workbench', query: { task, cwd: entry.path, t: String(Date.now()) } })
     emit('update:modelValue', false)
   } catch (cause) {
@@ -175,6 +187,9 @@ async function remove(entry: GitWorktreeEntry): Promise<void> {
       return
     }
     toast(t('omp.gitWorktreeRemoved'))
+    // 工作树目录已不存在：同步清掉自动登记的附加目录，否则项目设置保存会被
+    // 「目录不可访问」拦截。
+    projects.removeProjectExtraDir(projectRoot(), entry.path)
     // 先就地移除，不等下一次 list 往返；真正的目录在 Rust 侧后台删
     entries.value = entries.value.filter((item) => item.path !== entry.path)
     window.dispatchEvent(new Event(GIT_WORKSPACE_CHANGED_EVENT))

@@ -10,7 +10,7 @@ import { projectNameOf, useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { useOmpAutoswitchStore } from '@/stores/modules/omp-autoswitch'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTerminalStore } from '@/stores/modules/omp-terminal'
-import { projectConfigPathOf } from '@/services/omp/worktree-owners'
+import { projectConfigPathOf, sameWorkspacePath } from '@/services/omp/worktree-owners'
 import {
   askToolAppendPrompt,
   challengeGateAppendPrompt,
@@ -847,6 +847,11 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     if (persona) setSessionPersona(options.taskId, persona.id)
     // worktree 的实际 cwd 不变，但项目级配置与规则归属源项目。
     const projectPath = projectConfigPathOf(options.workspace)
+    // worktree 目录不在项目主目录下：自动登记为源项目的附加目录，让应用按
+    // 管理目录识别它（护栏放行 / --add-dir / 文件预览）。必须早于护栏注入。
+    if (!options.remoteHostId && !sameWorkspacePath(projectPath, options.workspace)) {
+      projectsStore.addProjectExtraDir(projectPath, options.workspace)
+    }
     // 输出语言偏好 + 本会话挂载的记忆/护栏，都走 omp 的 system prompt 追加通道：
     // 静默注入、每轮持续生效、用户消息零污染。全空时 start 会省掉该 flag。
     // Rust 侧把这段落进文件、命令行只传路径（2026-10-29 起，修 cmd /C 回落
@@ -922,8 +927,11 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       excludedTools: options.remoteHostId ? undefined : settings.disabledTools,
       // 项目的附加工作区目录 → omp --add-dir（多根）。只对**新**会话下发：
       // resume 的历史会话根集由 omp 会话文件自己还原，重复下发会让同名目录
-      // 在 /dirs 里出现两次。
-      extraDirs: options.resumeId || options.remoteHostId ? undefined : projectsStore.projectExtraDirsOf(projectPath),
+      // 在 /dirs 里出现两次。worktree 会话的 cwd 本身也在附加目录里（自动登记），
+      // 过滤掉与 cwd 同路径的一项，避免 --cwd 与 --add-dir 重复。
+      extraDirs: options.resumeId || options.remoteHostId
+        ? undefined
+        : projectsStore.projectExtraDirsOf(projectPath).filter((dir) => !sameWorkspacePath(dir, options.workspace)),
       // 项目绑定的专家团（白名单 → Rust 反算 `task.disabledAgents`）。
       // 工作树会话按源项目算：绑定记在项目根上，worktree 目录本身不是项目。
       // resume 的会话也要带：overlay 每次启动都重写，不传等于绑定失效。
