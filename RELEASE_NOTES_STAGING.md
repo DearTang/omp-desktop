@@ -10,6 +10,4 @@
 
 ## 待发布条目
 
-baseline: v2.17.0
-
-- 🐛 修复启动时 WebView2 弹出前台控制台黑框的问题（Chromium 日志改为写文件，不再走 stderr）
+baseline: v2.17.1
