@@ -10,11 +10,28 @@ import {
 const recording: DictationState = { phase: 'recording', captureId: 'c1', preview: '' }
 
 describe('语音听写：omp dictation_* 帧归并', () => {
-  it('识别三类听写帧', () => {
+  it('识别四类听写帧（含 19.8.3+ dictation_levels）', () => {
     expect(isDictationFrame({ type: 'dictation_state' })).toBe(true)
     expect(isDictationFrame({ type: 'dictation_transcript' })).toBe(true)
+    expect(isDictationFrame({ type: 'dictation_levels' })).toBe(true)
     expect(isDictationFrame({ type: 'dictation_end' })).toBe(true)
     expect(isDictationFrame({ type: 'message_update' })).toBe(false)
+  })
+
+  it('电平帧：录制中写入并钳制到 0–1，非录制阶段与非法值忽略，离开录制清掉电平', () => {
+    const loud = reduceDictation(recording, { type: 'dictation_levels', captureId: 'c1', level: 1.7 }).state
+    expect(loud.level).toBe(1)
+    const quiet = reduceDictation(recording, { type: 'dictation_levels', captureId: 'c1', level: -0.2 }).state
+    expect(quiet.level).toBe(0)
+    expect(reduceDictation(recording, { type: 'dictation_levels', captureId: 'c1', level: 'x' }).state).toBe(recording)
+    // 迟到帧 / 非当前采集
+    const transcribing: DictationState = { ...recording, phase: 'transcribing' }
+    expect(reduceDictation(transcribing, { type: 'dictation_levels', captureId: 'c1', level: 0.5 }).state).toBe(transcribing)
+    expect(reduceDictation(recording, { type: 'dictation_levels', captureId: 'c0', level: 0.5 }).state).toBe(recording)
+    // 进入 transcribing 时清掉上一轮电平
+    const moved = reduceDictation({ ...recording, level: 0.8 }, { type: 'dictation_state', captureId: 'c1', state: 'transcribing' }).state
+    expect(moved.phase).toBe('transcribing')
+    expect(moved.level).toBeUndefined()
   })
 
   it('状态帧推进阶段，预览帧后到覆盖先到，结束帧清空并带出最终文本', () => {

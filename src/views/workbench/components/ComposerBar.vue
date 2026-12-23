@@ -72,6 +72,7 @@ import ComposerMore from './ComposerMore.vue'
 import type { ComposerMoreItem } from './composer-more'
 import { useCollapsibleRow } from './use-collapsible-row'
 import GoalChip from './GoalChip.vue'
+import LoopChip from './LoopChip.vue'
 import {
   clearSubmittedComposerState,
   composerStateKey,
@@ -198,6 +199,10 @@ const dictationTip = computed(() => {
   if (dictationPreparing.value) return dictation.preparingText.value
   return dictation.active.value ? t('omp.dictationStop') : t('omp.dictationStart')
 })
+/** 录制中才显示电平条（dictation_levels 帧只在 recording 期间下发） */
+const dictationRecording = computed(() => dictation.state.value.phase === 'recording')
+/** 电平条高度比例：留 15% 底高，静音时也看得见一条细线 */
+const dictationLevelScale = computed(() => 0.15 + 0.85 * (dictation.state.value.level ?? 0))
 
 /* ---------- prompt 历史（↑/↓ 召回，Ctrl+↑ 选择器） ---------- */
 
@@ -2070,6 +2075,7 @@ defineExpose({
          无目标时点下方控件行的目标按钮即可新建。 -->
     <div v-if="session && !remoteSession" class="composer-goal">
       <GoalChip v-model="goalOpen" :session="session" />
+      <LoopChip :session="session" />
     </div>
 
     <!-- 待提交队列：流式中回车排到这里，可拖动排序 / 编辑 / 立即执行 / 删除 -->
@@ -2248,6 +2254,9 @@ defineExpose({
     </div>
 
     <div v-if="dictation.active.value" class="dictation-preview" aria-live="polite">
+      <span v-if="dictationRecording" class="dictation-level" aria-hidden="true">
+        <span class="dictation-level-bar" :style="{ transform: `scaleY(${dictationLevelScale})` }" />
+      </span>
       <span class="dictation-preview-text">
         {{
           dictationPreparing
@@ -2628,6 +2637,9 @@ defineExpose({
 /* 芯片行：只在有目标时由 GoalChip 自己渲染内容；容器常驻（高度为 0 不占位） */
 .composer-goal {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: $space-2;
   min-width: 0;
 }
 
@@ -2970,6 +2982,25 @@ defineExpose({
   &:hover {
     color: var(--accent-hover);
   }
+}
+
+/* 听写电平条：固定高 14px 的竖条，内条按 RMS 电平（0–1）做 scaleY 缩放 */
+.dictation-level {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 3px;
+  height: 14px;
+}
+
+.dictation-level-bar {
+  width: 100%;
+  height: 100%;
+  border-radius: $radius-full;
+  background: var(--accent);
+  transform-origin: center;
+  transition: transform 80ms linear;
 }
 
 /* 行首附件钮与同行图标按钮同形：透明无框、hover 才浮出底色。

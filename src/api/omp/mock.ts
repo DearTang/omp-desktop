@@ -1170,6 +1170,7 @@ const MOCK_OMP_CONFIG: EventPayload = {
   taskMaxConcurrency: 5,
   taskPerCallModel: 'off',
   taskMaxEffort: '',
+  mcpNamespaceThreshold: null,
   hindsightGlobalScope: false,
   btwInject: false,
   composerPredictionAlternatives: false,

@@ -18,6 +18,8 @@ export interface DictationState {
   preview: string
   /** 准备阶段（首次下载语音模型）的百分比；无下载时缺省 */
   progress?: number
+  /** 录制期间的麦克风电平（RMS 0–1，19.8.3+ dictation_levels，至多每 100ms 一帧） */
+  level?: number
 }
 
 /** 一次采集的结束结果 */
@@ -31,7 +33,12 @@ export const DICTATION_IDLE: DictationState = { phase: 'idle', captureId: null, 
 const PHASES: readonly string[] = ['starting', 'recording', 'transcribing']
 
 export function isDictationFrame(frame: Record<string, unknown>): boolean {
-  return frame.type === 'dictation_state' || frame.type === 'dictation_transcript' || frame.type === 'dictation_end'
+  return (
+    frame.type === 'dictation_state' ||
+    frame.type === 'dictation_transcript' ||
+    frame.type === 'dictation_levels' ||
+    frame.type === 'dictation_end'
+  )
 }
 
 /**
@@ -46,10 +53,19 @@ export function reduceDictation(
   if (!state.captureId || captureId !== state.captureId) return { state }
   if (frame.type === 'dictation_state') {
     const phase = frame.state
-    return PHASES.includes(phase as string) ? { state: { ...state, phase: phase as DictationPhase } } : { state }
+    if (!PHASES.includes(phase as string)) return { state }
+    // 离开录制（starting/transcribing）时清掉电平，免得预览行留着上一次的波形
+    return { state: { ...state, phase: phase as DictationPhase, ...(phase === 'recording' ? {} : { level: undefined }) } }
   }
   if (frame.type === 'dictation_transcript') {
     return { state: { ...state, preview: typeof frame.text === 'string' ? frame.text : state.preview } }
+  }
+  if (frame.type === 'dictation_levels') {
+    const raw = frame.level
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return { state }
+    // 电平只在录制中有意义：迟到帧不能把已进入 transcribing 的预览行重新点亮
+    if (state.phase !== 'recording') return { state }
+    return { state: { ...state, level: Math.min(1, Math.max(0, raw)) } }
   }
   if (frame.type === 'dictation_end') {
     return {

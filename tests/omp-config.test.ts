@@ -85,6 +85,18 @@ describe('omp 配置读写（浏览器预览走 mock）', () => {
     expect(cleared.taskMaxConcurrency).toBeNull()
   })
 
+  it('MCP 命名空间阈值可写入、可回显，清空即删键回退默认 12', async () => {
+    const set = await saveOmpConfig({ mcpNamespaceThreshold: 20 })
+    expect(set.mcpNamespaceThreshold).toBe(20)
+
+    // 0 是合法值（显式禁用聚合）
+    const zero = await saveOmpConfig({ mcpNamespaceThreshold: 0 })
+    expect(zero.mcpNamespaceThreshold).toBe(0)
+
+    const cleared = await saveOmpConfig({ mcpNamespaceThreshold: null })
+    expect(cleared.mcpNamespaceThreshold).toBeNull()
+  })
+
   it('插件自动更新可写入、可回显，清空即删键', async () => {
     const auto = await saveOmpConfig({ marketplaceAutoUpdate: 'auto' })
     expect(auto.marketplaceAutoUpdate).toBe('auto')
@@ -173,6 +185,10 @@ describe('omp 配置面板文案', () => {
       'omp.configTabConfig',
       'omp.configTaskConcurrency',
       'omp.configTaskConcurrencyHint',
+      'omp.configMcpNamespaceThreshold',
+      'omp.configMcpNamespaceThresholdHint',
+      'omp.loopTitle',
+      'omp.loopHint',
     ]) {
       expectBilingual(key)
     }

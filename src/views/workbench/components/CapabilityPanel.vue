@@ -234,7 +234,8 @@ const mcpRows = computed(() => {
   if (mcpServers.value.length > 0) {
     return mcpServers.value.map((entry) => ({
       server: entry.server,
-      tools: entry.tools.length,
+      // 命名空间聚合的服务器只有一个条目，但 toolCount 才是真实工具数
+      tools: entry.toolCount,
       tokens: entry.tokens,
       used: usedMcpCounts.value.get(entry.server) ?? 0,
     }))
@@ -247,7 +248,8 @@ const mcpServers = computed(() => groupMcpTools(props.status.mcpMounted, configu
 
 const mcpServerCount = computed(() => mcpServers.value.length)
 
-const mcpToolCount = computed(() => props.status.mcpMounted.length)
+/** 已挂载工具总数：命名空间条目按聚合的 toolCount 计，普通条目每条 1 */
+const mcpToolCount = computed(() => mcpServers.value.reduce((sum, entry) => sum + entry.toolCount, 0))
 
 /**
  * 本会话「本该加载」的配置服务器：本会话允许集 ∩ 配置里已登记的。
@@ -460,9 +462,9 @@ function runtimeStatusLabel(status: (typeof runtimeCapabilities.value)[number]['
           <span class="entry-name" :title="entry.server">{{ entry.server }}</span>
           <span class="entry-meta">
             <template v-if="entry.tokens > 0">
-              {{ t('omp.contextMcpServerTools', { n: entry.tools.length }) }} · {{ formatTokenCount(entry.tokens) }}
+              {{ t('omp.contextMcpServerTools', { n: entry.toolCount }) }} · {{ formatTokenCount(entry.tokens) }}
             </template>
-            <template v-else>{{ t('omp.contextMcpServerTools', { n: entry.tools.length }) }}</template>
+            <template v-else>{{ t('omp.contextMcpServerTools', { n: entry.toolCount }) }}</template>
           </span>
         </li>
       </ul>

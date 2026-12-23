@@ -18,6 +18,9 @@ import type {
   OmpGoal,
   OmpGoalState,
   OmpGoalStatus,
+  OmpLoopCondition,
+  OmpLoopLimit,
+  OmpLoopState,
   OmpModelInfo,
   OmpSlashCommand,
   OmpThinkingSpec,
@@ -445,6 +448,11 @@ export interface McpMountedTool {
   name: string
   /** 工具定义的估算 token；路由推导出来的条目为 0（定义不在会话里） */
   tokens: number
+  /**
+   * 命名空间聚合条目（omp 19.8.2+ `mcp.namespaceThreshold`）：name 是合成的
+   * `mcp__<server>`，这里是聚合进去的工具数；普通条目缺省。
+   */
+  toolCount?: number
 }
 
 /** 按服务器分组的已挂载工具（分组依赖配置里的服务器名，见 groupMcpTools） */
@@ -455,6 +463,19 @@ export interface McpServerTools {
   tools: string[]
   /** 该服务器已知工具定义的 token 合计（路由推导的条目贡献 0） */
   tokens: number
+  /** 工具总数：普通条目每条算 1，命名空间条目按 toolCount 计 */
+  toolCount: number
+}
+
+/** 服务器名清洗成 omp 工具名片段（mcp/tool-bridge.ts 的 sanitizeMCPToolNamePart） */
+function mcpNamePart(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'server'
+  )
 }
 
 /**
@@ -471,18 +492,30 @@ export function groupMcpTools(mounted: readonly McpMountedTool[], configuredName
   const candidates = configuredNames
     .map((name) => ({
       name,
-      key: `mcp__${name.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '') || 'server'}_`,
+      key: `mcp__${mcpNamePart(name)}_`,
     }))
     // 长名优先：`chrome` 与 `chrome-devtools` 同时存在时不能把后者的工具抢走
     .sort((a, b) => b.key.length - a.key.length)
   const groups = new Map<string, McpServerTools>()
   for (const entry of mounted) {
+    if (entry.toolCount !== undefined) {
+      // 命名空间条目：name 形如 `mcp__<server>`，服务器名直接取后半段
+      const raw = entry.name.slice('mcp__'.length)
+      const server = configuredNames.find((name) => mcpNamePart(name) === raw) ?? raw
+      const bucket = groups.get(server) ?? { server, tools: [], tokens: 0, toolCount: 0 }
+      bucket.tools.push(entry.name)
+      bucket.tokens += entry.tokens
+      bucket.toolCount += entry.toolCount
+      groups.set(server, bucket)
+      continue
+    }
     const hit = candidates.find((candidate) => entry.name.startsWith(candidate.key))
     const rest = entry.name.slice('mcp__'.length)
     const server = hit?.name ?? rest.substring(0, rest.indexOf('_') > 0 ? rest.indexOf('_') : rest.length)
-    const bucket = groups.get(server) ?? { server, tools: [], tokens: 0 }
+    const bucket = groups.get(server) ?? { server, tools: [], tokens: 0, toolCount: 0 }
     bucket.tools.push(entry.name)
     bucket.tokens += entry.tokens
+    bucket.toolCount += 1
     groups.set(server, bucket)
   }
   return [...groups.values()]
@@ -503,6 +536,16 @@ export const MCP_DEVICE_REF = /xd:\/\/(mcp__[A-Za-z0-9_]+)/g
  * 因此不会被当成一台不存在的服务器。
  */
 export const MCP_COMMAND_REF = /`(mcp__[A-Za-z0-9_]+)`/g
+
+/**
+ * 命名空间聚合的 MCP 服务器（omp 19.8.2+ `mcp.namespaceThreshold`，默认 12）。
+ *
+ * 超过阈值的服务器不再逐个列出工具，而是在 `## More commands (help on demand)` 下
+ * 生成一行：`` - `mcp-<server>` — MCP server <servers>: <N> tools as subcommands in groups ... ``。
+ * 实测 omp 19.8.11：`mcp-probe13` — MCP server probe13: 13 tools as subcommands in groups auth, cloud。
+ * 只有这一行能证明该服务器已挂载，所以单独解析；groupMcpTools 把它归成一条 toolCount=N 的服务器。
+ */
+export const MCP_NAMESPACE_REF = /`mcp-([A-Za-z0-9][A-Za-z0-9_-]*)`\s+—\s+MCP server [^:\n]+:\s+(\d+) tools? as subcommands/g
 
 /** 本会话累计 token 用量（get_session_stats） */
 export interface AgentSessionTokens {
@@ -810,6 +853,8 @@ export interface TranscriptState {
   btw: BtwRecordView[]
   /** 目标模式（get_state.goal / goal_updated）：null = 本会话没有目标 */
   goal: OmpGoalState | null
+  /** 循环模式（get_state.loop / loop_updated，19.8.7+）：null = 未开启 */
+  loop: OmpLoopState | null
 }
 
 export function createTranscriptState(): TranscriptState {
@@ -894,6 +939,7 @@ export function createTranscriptState(): TranscriptState {
     historyTurns: [],
     btw: [],
     goal: null,
+    loop: null,
   }
 }
 
@@ -1921,6 +1967,8 @@ export function applySnapshot(state: TranscriptState, snapshot: unknown): void {
   // 事件帧刚建立的目标擦掉。而值为 null 是有效信息（确实没有目标），必须据此清空，
   // 所以这里判「键是否存在」而非「值真不真」（presentField 会把 null 当缺失，不适用）。
   if ('goal' in snapshot) state.goal = parseGoalState(snapshot.goal)
+  // loop：同 goal 的键存在判据——旧版 omp 没有该字段，null 才是「确实未开启」
+  if ('loop' in snapshot) state.loop = parseLoopState(snapshot.loop)
 }
 
 const TODO_STATUSES: readonly TodoStatus[] = ['pending', 'in_progress', 'completed', 'abandoned', 'blocked']
@@ -2076,10 +2124,20 @@ function applyContextSources(state: TranscriptState, snapshot: RawFrame): void {
   // 18.x 的 `xd://` 设备路由与 19.x 的反引号命令名。
   if (parts) {
     for (const text of parts) {
-      if (typeof text !== 'string' || !text.includes('mcp__')) continue
-      for (const pattern of [MCP_DEVICE_REF, MCP_COMMAND_REF]) {
-        for (const match of text.matchAll(pattern)) {
-          if (!mounted.has(match[1])) mounted.set(match[1], { name: match[1], tokens: 0 })
+      if (typeof text !== 'string') continue
+      if (text.includes('mcp__')) {
+        for (const pattern of [MCP_DEVICE_REF, MCP_COMMAND_REF]) {
+          for (const match of text.matchAll(pattern)) {
+            if (!mounted.has(match[1])) mounted.set(match[1], { name: match[1], tokens: 0 })
+          }
+        }
+      }
+      // 19.8.2+ 命名空间聚合：超阈值服务器只留 `mcp-<server>` 命令行，没有 mcp__ 工具名
+      if (text.includes('MCP server')) {
+        for (const match of text.matchAll(MCP_NAMESPACE_REF)) {
+          const key = `mcp__${match[1]}`
+          const toolCount = Number(match[2])
+          if (!mounted.has(key) && toolCount > 0) mounted.set(key, { name: key, tokens: 0, toolCount })
         }
       }
     }
@@ -2590,7 +2648,7 @@ const TOOL_FRAMES = new Set(['tool_execution_start', 'tool_execution_update', 't
 /** session 帧族的成员清单（applyFrame 按它分派） */
 const SESSION_FRAMES = new Set(['session_info_update', 'model_changed', 'thinking_level_changed', 'fast_mode_changed', 'available_commands_update'])
 /** engine 帧族的成员清单（applyFrame 按它分派） */
-const ENGINE_FRAMES = new Set(['auto_compaction_start', 'auto_compaction_end', 'manual_compaction_start', 'manual_compaction_end', 'auto_retry_start', 'auto_retry_end', 'retry_fallback_applied', 'retry_fallback_succeeded', 'command_output', 'prompt_result', 'session_settled', 'todo_updated', 'todo_auto_clear', 'notice', 'extension_error', 'ttsr_triggered', 'config_warnings_changed', 'advisor_yielded', 'advisor_catchup_start', 'advisor_catchup_end'])
+const ENGINE_FRAMES = new Set(['auto_compaction_start', 'auto_compaction_end', 'manual_compaction_start', 'manual_compaction_end', 'auto_retry_start', 'auto_retry_end', 'retry_fallback_applied', 'retry_fallback_succeeded', 'command_output', 'prompt_result', 'session_settled', 'todo_updated', 'todo_auto_clear', 'loop_updated', 'notice', 'extension_error', 'ttsr_triggered', 'config_warnings_changed', 'advisor_yielded', 'advisor_catchup_start', 'advisor_catchup_end'])
 /** subagent 帧族的成员清单（applyFrame 按它分派） */
 const SUBAGENT_FRAMES = new Set(['subagent_lifecycle', 'subagent_progress', 'btw_record', 'btw_delta', 'goal_updated'])
 /** extension 帧族的成员清单（applyFrame 按它分派） */
@@ -3079,6 +3137,11 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
     case 'todo_auto_clear': {
       // omp 判定计划已作废并清空（无字段帧）：面板必须同步清掉，不能留残影
       state.todos = []
+      break
+    }
+    case 'loop_updated': {
+      // 19.8.7+：循环模式变化（开启 / 计数 / 暂停 / 结束），帧内带完整 LoopState 或 null
+      state.loop = parseLoopState(field(frame, 'loop'))
       break
     }
     case 'notice': {
@@ -4078,6 +4141,40 @@ export function parseGoalState(raw: unknown): OmpGoalState | null {
     enabled: bool(raw, 'enabled') === true,
     mode: str(raw, 'mode') === 'exiting' ? 'exiting' : 'active',
     goal,
+  }
+}
+
+/* ---------- 循环模式（get_state.loop / loop_updated 帧） ---------- */
+
+/** loop_updated.loop（或 get_state.loop）→ 视图；null / 结构非法 = 未开启 */
+export function parseLoopState(raw: unknown): OmpLoopState | null {
+  if (!isRecord(raw)) return null
+  const loopState = str(raw, 'state')
+  if (loopState !== 'waiting' && loopState !== 'running' && loopState !== 'paused') return null
+  const rawLimit = field(raw, 'limit')
+  let limit: OmpLoopLimit | undefined
+  if (isRecord(rawLimit)) {
+    const kind = str(rawLimit, 'kind')
+    if (kind === 'iterations') {
+      const initial = num(rawLimit, 'initial')
+      const remaining = num(rawLimit, 'remaining')
+      if (initial !== undefined && remaining !== undefined) limit = { kind: 'iterations', initial, remaining }
+    } else if (kind === 'duration') {
+      const durationMs = num(rawLimit, 'durationMs')
+      const deadlineMs = num(rawLimit, 'deadlineMs')
+      if (durationMs !== undefined && deadlineMs !== undefined) limit = { kind: 'duration', durationMs, deadlineMs }
+    }
+  }
+  const rawCondition = field(raw, 'condition')
+  let condition: OmpLoopCondition | undefined
+  if (isRecord(rawCondition)) {
+    const command = str(rawCondition, 'command')
+    if (command) condition = { command, until: bool(rawCondition, 'until') === true }
+  }
+  return {
+    state: loopState,
+    ...(limit ? { limit } : {}),
+    ...(condition ? { condition } : {}),
   }
 }
 

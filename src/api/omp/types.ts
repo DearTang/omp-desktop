@@ -122,6 +122,8 @@ export interface OmpAgentSnapshot {
   fastModeSupported?: boolean
   /** 引擎判定语音听写当前是否可用（19.8.3+；缺键 = 老版本未上报） */
   dictationAvailable?: boolean
+  /** 循环模式（19.8.7+；缺键 = 老版本，null = 未开启） */
+  loop?: OmpLoopState | null
   steeringMode?: string
   followUpMode?: string
   tokensPerSecond?: number
@@ -378,6 +380,40 @@ export interface OmpGoalState {
   enabled: boolean
   mode: 'active' | 'exiting'
   goal: OmpGoal | null
+}
+
+/** /loop 的次数上限（omp LoopIterationsLimit） */
+export interface OmpLoopIterationsLimit {
+  kind: 'iterations'
+  initial: number
+  remaining: number
+}
+
+/** /loop 的时长上限；deadlineMs 是 epoch 毫秒 */
+export interface OmpLoopDurationLimit {
+  kind: 'duration'
+  durationMs: number
+  deadlineMs: number
+}
+
+export type OmpLoopLimit = OmpLoopIterationsLimit | OmpLoopDurationLimit
+
+/** --while / --until 条件：until=true 表示命令失败才继续，否则成功才继续 */
+export interface OmpLoopCondition {
+  command: string
+  until: boolean
+}
+
+/**
+ * 循环模式状态（get_state.loop / loop_updated 帧）。
+ *
+ * waiting = 已开启等第一条 prompt；running = 本轮跑完会自动重发；
+ * paused = 宿主 abort 后暂停，下一条宿主 prompt 继续。
+ */
+export interface OmpLoopState {
+  state: 'waiting' | 'running' | 'paused'
+  limit?: OmpLoopLimit
+  condition?: OmpLoopCondition
 }
 
 /** 登录捕获档案：某个供应商的登录页地址与 token 取回字段设置 */
@@ -1313,6 +1349,11 @@ export interface OmpConfigSnapshot {
   /** `task.maxEffort`：子智能体思考档位上限（空串 = 未设置） */
   taskMaxEffort: string
   /**
+   * `mcp.namespaceThreshold`（19.8.2+）：MCP 服务器工具数超过该值时聚合为一个命名空间
+   * （`mcp-<server>` 命令），0 禁用聚合。null = 未设置（omp 默认 12）。
+   */
+  mcpNamespaceThreshold: number | null
+  /**
    * `hindsight.globalScope`（18.16.0+）：记忆全局作用域。
    * `undefined` = 未设置（回退 omp 默认 false）——与「显式 false」是两回事，
    * 保存时必须能区分，否则用户没动过开关也会把已有的 true 抹掉。
@@ -1394,6 +1435,8 @@ export interface OmpConfigPatch {
   taskPerCallModel?: string
   /** `task.maxEffort`：空串 = 删键 */
   taskMaxEffort?: string
+  /** `mcp.namespaceThreshold`：省略 = 不修改；null = 删键（回退 omp 默认 12） */
+  mcpNamespaceThreshold?: number | null
   /** `hindsight.globalScope`：省略 = 不修改；null = 删键 */
   hindsightGlobalScope?: boolean | null
   /** `btw.inject`：省略 = 不修改；null = 删键 */

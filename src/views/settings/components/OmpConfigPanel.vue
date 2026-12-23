@@ -96,6 +96,11 @@ const taskMaxConcurrency = ref<number | null>(null)
 const taskPerCallModel = ref('')
 /** 子智能体思考档位上限（omp `task.maxEffort`） */
 const taskMaxEffort = ref('')
+/**
+ * MCP 服务器工具数超过该值就聚合为一个 `mcp-<server>` 命名空间命令（omp `mcp.namespaceThreshold`，
+ * 19.8.2+；0 = 禁用聚合）。null = 未设置 → 保存时删键 → 回退 omp 默认 12。
+ */
+const mcpNamespaceThreshold = ref<number | null>(null)
 /** 记忆全局作用域（omp `hindsight.globalScope`，18.16.0+）。
  *  null = 未设置：保存时**不提交这个键**，避免把用户已有的 true 抹成默认 false */
 const hindsightGlobalScope = ref<boolean | null>(null)
@@ -159,6 +164,7 @@ function apply(snapshot: OmpConfigSnapshot) {
   taskMaxConcurrency.value = snapshot.taskMaxConcurrency ?? null
   taskPerCallModel.value = snapshot.taskPerCallModel ?? ''
   taskMaxEffort.value = snapshot.taskMaxEffort ?? ''
+  mcpNamespaceThreshold.value = snapshot.mcpNamespaceThreshold ?? null
   hindsightGlobalScope.value = snapshot.hindsightGlobalScope ?? null
   btwInject.value = snapshot.btwInject ?? null
   composerPredictionAlternatives.value = snapshot.composerPredictionAlternatives ?? null
@@ -253,6 +259,11 @@ async function save() {
           : Math.min(64, Math.max(1, Math.round(taskMaxConcurrency.value))),
       taskPerCallModel: taskPerCallModel.value,
       taskMaxEffort: taskMaxEffort.value,
+      // 空输入 = 删键（回退 omp 默认 12）；非空则夹到 0..1000 再提交（0 = 禁用聚合）
+      mcpNamespaceThreshold:
+        mcpNamespaceThreshold.value === null
+          ? null
+          : Math.min(1000, Math.max(0, Math.round(mcpNamespaceThreshold.value))),
       // 三个布尔开关：未设置（null）时**不提交这个键**。此前无条件传 false，
       // 用户从没点过这个开关、只是在表单里改了别的项，一次保存就把 omp 里
       // 已有的 true 抹成默认 false——配置被静默改写且无从察觉。
@@ -534,6 +545,22 @@ function runConfigList() {
             <el-option v-for="item in OMP_EFFORT_ORDER" :key="item" :label="item" :value="item" />
           </el-select>
           <span class="field-hint">{{ t('omp.configTaskMaxEffortHint') }}</span>
+        </div>
+      </div>
+      <!-- MCP 命名空间阈值（19.8.2+）：工具数超过该值的服务器不再逐个暴露工具，
+           改成一个 `mcp-<server>` 命令聚合（默认 12；0 = 禁用聚合）。 -->
+      <div class="field-row">
+        <span class="field-label">{{ t('omp.configMcpNamespaceThreshold') }}</span>
+        <div class="field-control">
+          <MyNumberField
+            v-model="mcpNamespaceThreshold"
+            :min="0"
+            :max="1000"
+            :step="1"
+            size="small"
+            :aria-label="t('omp.configMcpNamespaceThreshold')"
+          />
+          <span class="field-hint">{{ t('omp.configMcpNamespaceThresholdHint') }}</span>
         </div>
       </div>
       <!-- 记忆全局作用域（18.16.0+）：hindsight 后端下的跨项目记忆，默认关。

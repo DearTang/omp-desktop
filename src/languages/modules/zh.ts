@@ -1219,6 +1219,19 @@ export default {
     goalDraftClear: '清除目标',
     goalDraftNone: '还没有预选目标。设好后，新会话启动时自动登记。',
     goalDraftHint: '目标在新会话启动后登记，omp 从首条消息起带着它推进（设置本身不会立即执行）。',
+    // 循环模式（loop，19.8.7+）
+    loopTitle: '循环',
+    loopStatusWaiting: '等待首条消息',
+    loopStatusRunning: '运行中',
+    loopStatusPaused: '已暂停',
+    loopStatusUnknown: '未知',
+    loopIterations: '剩余 {remaining}/{initial} 次',
+    loopDurationSeconds: '剩余 {n} 秒',
+    loopDurationMinutes: '剩余 {n} 分钟',
+    loopDurationHours: '剩余 {hours} 小时 {minutes} 分',
+    loopUntil: '直到 `{command}` 成功',
+    loopWhile: '当 `{command}` 成功时继续',
+    loopHint: '按 Esc 暂停；在输入框输入 /loop off 结束循环',
     // 上下文文件
     // 一行说完生效时机：原先是「段落说明 + 提示框」两块（contextFilesHint 与
     // contextEffectHint 内容重复），2026-10-30 重设面板时合并成这一行
@@ -4562,6 +4575,8 @@ export default {
     configTaskPerCallModelHint: '是否允许把某个确切模型指定给单个任务或子智能体（off=关闭 / eval=仅脚本内 / on=全部）。留空用引擎默认 off。项目配置只能收窄，不能替你打开。',
     configTaskMaxEffort: '子智能体思考档位上限',
     configTaskMaxEffortHint: '给所有子智能体的思考档位设一个天花板（minimal 最省到 max 最细）。留空不限制。单个任务自己指定的档位不会超过这里。',
+    configMcpNamespaceThreshold: 'MCP 命名空间阈值（默认 12）',
+    configMcpNamespaceThresholdHint: '单个 MCP 服务器的工具数超过该值时，omp 不再逐个暴露工具，而是聚合成一个 `mcp-<server>` 命令（按工具名前缀分组）。填 0 禁用聚合；留空用 omp 默认 12。保存后对新会话生效。',
     configHindsightGlobalScope: '记忆全局作用域',
     configHindsightGlobalScopeHint: '允许把记忆存成全局作用域，任何项目都能召回（默认关）。仅在 Hindsight 记忆后端、且作用域策略为 global 或按项目打标时才真正生效。',
     configBtwInject: '侧问可注入主会话',

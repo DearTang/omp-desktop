@@ -75,6 +75,9 @@ pub struct OmpConfigSnapshot {
     pub task_per_call_model: String,
     /// `task.maxEffort`：子智能体思考档位上限（minimal..max）。
     pub task_max_effort: String,
+    /// `mcp.namespaceThreshold`（19.8.2+）：MCP 服务器工具数超过该值就聚合为一个
+    /// `mcp-<server>` 命名空间命令（0 = 禁用聚合）。None = 未设置（omp 默认 12）。
+    pub mcp_namespace_threshold: Option<u64>,
     /// `hindsight.globalScope`（18.16.0+）：记忆能否存成 global 作用域供所有项目召回。
     /// 需要 hindsight.scoping 为 global 或 per-project-tagged 才真正生效。
     /// `None` = 未设置（回退 omp 默认 false）——**不能合并成 false**：前端要据此
@@ -128,6 +131,9 @@ pub struct OmpConfigPatch {
     pub task_per_call_model: Option<String>,
     /// `task.maxEffort`：minimal | low | medium | high | xhigh | max（空串 = 删键）。
     pub task_max_effort: Option<String>,
+    /// `mcp.namespaceThreshold`：外层 None = 不修改；内层 None = 删键（回退 omp 默认 12）。
+    #[serde(default, deserialize_with = "double_option")]
+    pub mcp_namespace_threshold: Option<Option<u64>>,
     /// `hindsight.globalScope`：外层 None = 不修改；内层 None = 删键（回退 omp 默认 false）。
     #[serde(default, deserialize_with = "double_option")]
     pub hindsight_global_scope: Option<Option<bool>>,
@@ -332,6 +338,20 @@ fn set_task_max_concurrency(root: &mut Value, value: u64) -> Result<(), String> 
     )
 }
 
+/// `mcp.namespaceThreshold`：0 合法（显式禁用聚合），上限 1000 防手滑写出荒谬值。
+fn set_mcp_namespace_threshold(root: &mut Value, value: u64) -> Result<(), String> {
+    if value > 1000 {
+        return Err(format!(
+            "mcp.namespaceThreshold 必须是 0 到 1000 的整数（收到 {value}）"
+        ));
+    }
+    set_at(
+        root,
+        &["mcp", "namespaceThreshold"],
+        Some(Value::Number(value.into())),
+    )
+}
+
 /// 删除 `path` 指向的键，并顺带清理因此变空的父映射链（避免残留 `theme: {}`）
 fn remove_at(root: &mut Value, path: &[&str]) -> Result<(), String> {
     fn walk(node: &mut Value, path: &[&str]) -> Result<bool, String> {
@@ -514,6 +534,7 @@ fn snapshot(cwd: Option<&str>) -> Result<OmpConfigSnapshot, String> {
         task_max_concurrency: number_at(&root, &["task", "maxConcurrency"]),
         task_per_call_model: string_at(&root, &["task", "perCallModel"]),
         task_max_effort: string_at(&root, &["task", "maxEffort"]),
+        mcp_namespace_threshold: number_at(&root, &["mcp", "namespaceThreshold"]),
         hindsight_global_scope: bool_at(&root, &["hindsight", "globalScope"]),
         btw_inject: bool_at(&root, &["btw", "inject"]),
         composer_prediction_alternatives: bool_at(&root, &["composer", "predictionAlternatives"]),
@@ -620,6 +641,13 @@ fn save_omp_config_impl(
     }
     if let Some(value) = patch.task_max_effort.as_deref() {
         set_enum_string(&mut root, &["task", "maxEffort"], value, &TASK_MAX_EFFORTS)?;
+    }
+    if let Some(threshold) = patch.mcp_namespace_threshold {
+        match threshold {
+            Some(value) => set_mcp_namespace_threshold(&mut root, value)?,
+            // 清空 = 删键，回退 omp 默认 12
+            None => remove_at(&mut root, &["mcp", "namespaceThreshold"])?,
+        }
     }
     // 三态：None = 不修改；Some(None) = 删键（回退 omp 默认 false）；Some(Some(v)) = 写入
     if let Some(flag) = patch.hindsight_global_scope {
@@ -1601,6 +1629,42 @@ mod tests {
         let mut ok = parse("{}\n");
         set_task_max_concurrency(&mut ok, 64).unwrap();
         assert_eq!(number_at(&ok, &["task", "maxConcurrency"]), Some(64));
+    }
+
+    #[test]
+    fn mcp_namespace_threshold_round_trips_allows_zero_and_rejects_over_max() {
+        let mut root = parse("modelRoles:\n  default: a/b\n");
+        // 0 是合法值（显式禁用聚合）
+        set_mcp_namespace_threshold(&mut root, 0).unwrap();
+        assert_eq!(number_at(&root, &["mcp", "namespaceThreshold"]), Some(0));
+        assert_eq!(string_at(&root, &["modelRoles", "default"]), "a/b");
+        set_mcp_namespace_threshold(&mut root, 20).unwrap();
+        assert_eq!(number_at(&root, &["mcp", "namespaceThreshold"]), Some(20));
+
+        // 删除：键与空的父映射 mcp 一并清掉（不残留 `mcp: {}`）
+        remove_at(&mut root, &["mcp", "namespaceThreshold"]).unwrap();
+        assert_eq!(number_at(&root, &["mcp", "namespaceThreshold"]), None);
+        assert!(!render(&root).contains("mcp"), "应连带清掉空的 mcp 段");
+
+        // 越界拒绝且不留半写状态
+        for bad in [1001u64, 9999] {
+            let mut root = parse("{}\n");
+            let error = set_mcp_namespace_threshold(&mut root, bad).unwrap_err();
+            assert!(error.contains("mcp.namespaceThreshold"), "错误信息要点名键：{error}");
+            assert_eq!(number_at(&root, &["mcp", "namespaceThreshold"]), None);
+        }
+    }
+
+    #[test]
+    fn mcp_namespace_threshold_patch_distinguishes_absent_from_null() {
+        let absent: OmpConfigPatch = serde_json::from_str("{}").unwrap();
+        assert!(absent.mcp_namespace_threshold.is_none());
+        let explicit_null: OmpConfigPatch =
+            serde_json::from_str(r#"{"mcpNamespaceThreshold": null}"#).unwrap();
+        assert_eq!(explicit_null.mcp_namespace_threshold, Some(None));
+        let value: OmpConfigPatch =
+            serde_json::from_str(r#"{"mcpNamespaceThreshold": 0}"#).unwrap();
+        assert_eq!(value.mcp_namespace_threshold, Some(Some(0)));
     }
 
     #[test]

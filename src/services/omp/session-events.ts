@@ -117,6 +117,9 @@ export const CONTROL_FRAME_TYPES: readonly string[] = [
   // 运行时事件上报
   'config_update',
   'extension_error',
+  // 循环模式（19.8.7+）：omp 把它放在通知联合（RpcNotification）里下发，不经事件过滤；
+  // 帧内带完整 LoopState 或 null，由 transcript 的 loop_updated 分支直写状态。
+  'loop_updated',
   // 子智能体（由 set_subagent_subscription 单独控档，不走事件过滤）
   'subagent_lifecycle',
   'subagent_progress',
@@ -134,6 +137,13 @@ export const CONTROL_FRAME_TYPES: readonly string[] = [
   'live_levels',
   'live_transcript',
   'live_end',
+  // 语音听写：同样是通知联合帧，在 rpc-client 的 onFrame 里经 isDictationFrame 分流给
+  // 输入栏（不进转录），不依赖事件过滤；列在这里只是标明「本来就绕过」。
+  // dictation_levels 为 19.8.3+ 的麦克风电平（RMS 0–1，录制期间每 100ms 至多一帧）。
+  'dictation_state',
+  'dictation_transcript',
+  'dictation_levels',
+  'dictation_end',
 ] as const
 
 /**
