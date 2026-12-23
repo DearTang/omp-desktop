@@ -1422,6 +1422,18 @@ describe('omp transcript 归并', () => {
     expect(state.status.model).toBe('glm-5.3')
   })
 
+  it('get_state 能力字段：fastModeSupported / dictationAvailable 只在引擎上报布尔值时写入', () => {
+    const state = createTranscriptState()
+    // 老版本 omp 不上报：保持 undefined，界面回落启发式 / 引导启用
+    applySnapshot(state, { model: 'glm-5.3' })
+    expect(state.status.fastModeSupported).toBeUndefined()
+    expect(state.status.dictationAvailable).toBeUndefined()
+
+    applySnapshot(state, { fastModeSupported: false, dictationAvailable: true })
+    expect(state.status.fastModeSupported).toBe(false)
+    expect(state.status.dictationAvailable).toBe(true)
+  })
+
   it('get_state 的 systemPrompt/dumpTools 估算上下文明细（消息取差额）', () => {
     const state = createTranscriptState()
     applySnapshot(state, {

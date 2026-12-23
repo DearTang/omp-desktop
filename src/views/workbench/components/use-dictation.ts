@@ -171,6 +171,15 @@ export function useDictation(options: {
         await enableAndStart()
         return
       }
+      // omp 19.8.3+ 的 get_state.dictationAvailable 是引擎对「当前能不能听写」的判定：
+      // 不是 true 说明 stt 没启用（或离线模式的听写模型角色未就绪），走引导启用；
+      // 已是 true 还报这句，说明桥接已释放（进程侧异常），只能提示重试。
+      if (/Dictation is unavailable/i.test(message) && session.state.status.dictationAvailable !== true) {
+        state.value = DICTATION_IDLE
+        detachCapture()
+        await enableAndStart()
+        return
+      }
       // 旧 worker 里 sherpa 与 transformers 的 onnxruntime.dll 冲突：重启后重试一次
       if (!retried && /LoadLibrary failed|Unable to install or load/i.test(message)) {
         state.value = DICTATION_IDLE

@@ -617,6 +617,10 @@ const fastSupported = computed(() => {
   if (remoteSession.value) return false
   const session = props.session
   if (!session || !settings.fastModeFeatureEnabled) return false
+  // 引擎上报优先（omp 19.8.3+ 的 get_state.fastModeSupported）：能否切服务层级要看
+  // 账号类型与模型 serviceTier 组合，前端按模型族猜只是老版本的兜底。
+  const reported = session.state.status.fastModeSupported
+  if (typeof reported === 'boolean') return reported
   return supportsFastMode(currentModel.value ?? { id: session.state.status.model ?? '' })
 })
 /**

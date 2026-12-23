@@ -54,6 +54,7 @@ beforeEach(() => {
 interface FakeSession {
   tabId: string
   isDisposed: boolean
+  state: { status: { dictationAvailable?: boolean } }
   onDictation?: (frame: RawFrame) => void
   startDictation: Mock
   stopDictation: Mock
@@ -63,6 +64,7 @@ function makeSession(tabId: string): FakeSession {
   return {
     tabId,
     isDisposed: false,
+    state: { status: {} },
     onDictation: undefined,
     startDictation: vi.fn(async () => undefined),
     stopDictation: vi.fn(async () => ({ text: `来自${tabId}的识别文本` })),
@@ -256,6 +258,39 @@ describe('输入栏听写的会话绑定', () => {
     await nextTick()
 
     await ctx.dictation().toggle()
+    expect(ctx.dictation().state.value.phase).toBe('idle')
+    expect(ui.toast).toHaveBeenCalledTimes(1)
+    expect(String(ui.toast.mock.calls[0]![0])).toContain('语音输入启动失败')
+  })
+
+  it('omp 报 Dictation is unavailable 且引擎判定听写不可用：走启用确认并重试', async () => {
+    const ctx = mountHost()
+    const session = makeSession('unavailable-enable')
+    session.state.status.dictationAvailable = false
+    session.startDictation = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Dictation is unavailable'))
+      .mockResolvedValueOnce(undefined)
+    ctx.session.value = session
+    await nextTick()
+
+    await ctx.dictation().toggle()
+    expect(ui.confirmDialog).toHaveBeenCalledTimes(1)
+    expect(session.startDictation).toHaveBeenCalledTimes(2)
+    expect(ctx.dictation().state.value.phase).toBe('starting')
+    expect(ui.toast).not.toHaveBeenCalled()
+  })
+
+  it('引擎判定听写可用却仍报 Dictation is unavailable：提示启动失败，不弹启用确认', async () => {
+    const ctx = mountHost()
+    const session = makeSession('unavailable-fail')
+    session.state.status.dictationAvailable = true
+    session.startDictation = vi.fn().mockRejectedValueOnce(new Error('Dictation is unavailable'))
+    ctx.session.value = session
+    await nextTick()
+
+    await ctx.dictation().toggle()
+    expect(ui.confirmDialog).not.toHaveBeenCalled()
     expect(ctx.dictation().state.value.phase).toBe('idle')
     expect(ui.toast).toHaveBeenCalledTimes(1)
     expect(String(ui.toast.mock.calls[0]![0])).toContain('语音输入启动失败')

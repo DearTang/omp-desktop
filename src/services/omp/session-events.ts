@@ -60,8 +60,10 @@ export const SESSION_EVENT_ALLOWLIST: readonly string[] = [
   // 模型降级链可见性（18.4.x 新增）：不加则用户只看到裸 model_changed，不知为何换模型
   'retry_fallback_applied',
   'retry_fallback_succeeded',
-  // 计划任务：引擎判定计划作废后的清空信号（todo_reminder 桌面端不消费，
+  // 计划任务：清单变化帧（19.8.7+，带完整 phases，桌面端直写面板、不必再补拉
+  // get_state）与引擎判定计划作废后的清空信号（todo_reminder 桌面端不消费，
   // 已从白名单移除，省一次 IPC 下发）
+  'todo_updated',
   'todo_auto_clear',
   // 系统提示（扩展 notice / omp 自身提示）
   'notice',

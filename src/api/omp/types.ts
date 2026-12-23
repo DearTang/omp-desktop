@@ -118,6 +118,10 @@ export interface OmpAgentSnapshot {
   sessionName?: string
   sessionFile?: string
   fastMode?: boolean
+  /** 引擎判定当前模型是否支持极速模式（19.8.3+；缺键 = 老版本，前端回落启发式） */
+  fastModeSupported?: boolean
+  /** 引擎判定语音听写当前是否可用（19.8.3+；缺键 = 老版本未上报） */
+  dictationAvailable?: boolean
   steeringMode?: string
   followUpMode?: string
   tokensPerSecond?: number

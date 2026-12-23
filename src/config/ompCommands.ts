@@ -65,7 +65,6 @@ export const BUILTIN_SLASH_COMMANDS: OmpSlashCommand[] = [
   { name: 'plugins', aliases: ['plugin'], description: 'Manage plugins', hint: '', subcommands: [], source: 'builtin' },
   { name: 'marketplace', aliases: [], description: 'Manage plugins from marketplaces', hint: '', subcommands: [], source: 'builtin' },
   { name: 'reload', aliases: ['refresh'], description: 'Reload prompts, skills, task agents, commands and plugins', hint: '<keep|tree>', subcommands: [], source: 'builtin' },
-  { name: 'wrapped', aliases: [], description: 'Review your year in omp', hint: '[year]', subcommands: [], source: 'builtin' },
   { name: 'skillful', aliases: [], description: 'Toggle skill listing', hint: '', subcommands: [], source: 'builtin' },
   { name: 'extended-context', aliases: [], description: 'Toggle extended context', hint: '', subcommands: [], source: 'builtin' },
   { name: 'advisor', aliases: [], description: 'Toggle advisor', hint: '', subcommands: [], source: 'builtin' },

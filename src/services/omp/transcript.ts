@@ -565,6 +565,17 @@ export interface AgentStatus {
   tokensPerSecond: number
   messageCount: number
   fastMode: boolean
+  /**
+   * 引擎上报的极速模式支持判定（get_state.fastModeSupported，omp 19.8.3+）。
+   * undefined = 老版本未上报，界面回落到按模型族的启发式判定。
+   */
+  fastModeSupported?: boolean
+  /**
+   * 引擎上报的语音听写可用性（get_state.dictationAvailable，omp 19.8.3+）：
+   * stt.enabled 已开且离线模式下听写模型角色就绪才算 true。
+   * undefined = 老版本未上报，界面按「先引导启用」处理。
+   */
+  dictationAvailable?: boolean
   exited: boolean
   exitCode: number | null
   /** 上下文分类估算（token） */
@@ -1855,6 +1866,9 @@ export function applySnapshot(state: TranscriptState, snapshot: unknown): void {
   }
   if (typeof snapshot.fastMode === 'boolean') status.fastMode = snapshot.fastMode
   if (typeof snapshot.fastModeEnabled === 'boolean') status.fastMode = snapshot.fastModeEnabled
+  // 能力判定以引擎上报为准（19.8.3+）：缺键保持 undefined，让界面回落到启发式
+  if (typeof snapshot.fastModeSupported === 'boolean') status.fastModeSupported = snapshot.fastModeSupported
+  if (typeof snapshot.dictationAvailable === 'boolean') status.dictationAvailable = snapshot.dictationAvailable
   if (typeof snapshot.tokensPerSecond === 'number') status.tokensPerSecond = snapshot.tokensPerSecond
   if (typeof snapshot.messageCount === 'number') status.messageCount = snapshot.messageCount
   if (typeof snapshot.queuedMessageCount === 'number') status.queuedMessageCount = snapshot.queuedMessageCount
@@ -2576,7 +2590,7 @@ const TOOL_FRAMES = new Set(['tool_execution_start', 'tool_execution_update', 't
 /** session 帧族的成员清单（applyFrame 按它分派） */
 const SESSION_FRAMES = new Set(['session_info_update', 'model_changed', 'thinking_level_changed', 'fast_mode_changed', 'available_commands_update'])
 /** engine 帧族的成员清单（applyFrame 按它分派） */
-const ENGINE_FRAMES = new Set(['auto_compaction_start', 'auto_compaction_end', 'manual_compaction_start', 'manual_compaction_end', 'auto_retry_start', 'auto_retry_end', 'retry_fallback_applied', 'retry_fallback_succeeded', 'command_output', 'prompt_result', 'session_settled', 'todo_auto_clear', 'notice', 'extension_error', 'ttsr_triggered', 'config_warnings_changed', 'advisor_yielded', 'advisor_catchup_start', 'advisor_catchup_end'])
+const ENGINE_FRAMES = new Set(['auto_compaction_start', 'auto_compaction_end', 'manual_compaction_start', 'manual_compaction_end', 'auto_retry_start', 'auto_retry_end', 'retry_fallback_applied', 'retry_fallback_succeeded', 'command_output', 'prompt_result', 'session_settled', 'todo_updated', 'todo_auto_clear', 'notice', 'extension_error', 'ttsr_triggered', 'config_warnings_changed', 'advisor_yielded', 'advisor_catchup_start', 'advisor_catchup_end'])
 /** subagent 帧族的成员清单（applyFrame 按它分派） */
 const SUBAGENT_FRAMES = new Set(['subagent_lifecycle', 'subagent_progress', 'btw_record', 'btw_delta', 'goal_updated'])
 /** extension 帧族的成员清单（applyFrame 按它分派） */
@@ -3052,6 +3066,14 @@ function applyEngineEventGroup(state: TranscriptState, frame: RawFrame, type: st
       // 这帧同时带着「后台是否仍有活干」——settled 不等于做完了，可能只是暂时没有轮次。
       // 丢了它，界面就无法区分「在等子代理」和「卡死」。
       assignPendingAsyncWork(state.status, frame, 'hasPendingAsyncWork')
+      break
+    }
+    case 'todo_updated': {
+      // 19.8.7+：清单变化帧直接带完整 phases（除 todo 工具外，/goal、/plan 等引擎侧
+      // 改动也走这里），直写面板省一次 get_state 补拉；空数组 = 计划被清空。
+      // 解析与快照同一条路径（parseTodoPhases），两处视图不会分叉。
+      const phases = list(frame, 'phases')
+      if (phases) state.todos = parseTodoPhases(phases)
       break
     }
     case 'todo_auto_clear': {

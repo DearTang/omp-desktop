@@ -280,6 +280,32 @@ describe('ComposerBar 极速模式开关可见性', () => {
     // 未选中模型 / 未知一律隐藏
     expect(fastToggleCount('')).toBe(0)
   })
+
+  it('引擎上报 fastModeSupported 优先于模型族启发式（omp 19.8.3+）', () => {
+    const countWithReported = (reported: boolean | undefined, model: string) => {
+      const pinia = createPinia()
+      setActivePinia(pinia)
+      useOmpSettingsStore(pinia).fastModeFeatureEnabled = true
+      const session = makeSession(COMMANDS, model)
+      if (reported !== undefined) {
+        ;(session.state.status as Record<string, unknown>).fastModeSupported = reported
+      }
+      const wrapper = mount(ComposerBar, {
+        props: { session: session as never },
+        global: { plugins: [i18n, ElementPlus, pinia], stubs: { ElInput: ElInputStub } },
+        attachTo: document.body,
+      })
+      const count = wrapper.findAllComponents({ name: 'MyToggle' }).length
+      wrapper.unmount()
+      return count
+    }
+    // 引擎判定不支持（如账号 / 网关无服务层级）：模型族支持也不出开关
+    expect(countWithReported(false, 'anthropic/claude-sonnet-4-6')).toBe(0)
+    // 引擎判定支持：启发式名单外的模型也出开关
+    expect(countWithReported(true, 'my-gateway/deepseek-chat')).toBe(1)
+    // 老版本未上报：回落启发式
+    expect(countWithReported(undefined, 'anthropic/claude-sonnet-4-6')).toBe(1)
+  })
 })
 
 describe('ComposerBar 会话切换草稿隔离', () => {

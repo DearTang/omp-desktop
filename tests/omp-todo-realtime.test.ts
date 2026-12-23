@@ -184,7 +184,27 @@ describe('工具帧按 RPC 契约键名挂载（toolCallId/toolName/result/isErr
   })
 })
 
-describe('契约帧补接（todo_auto_clear / prompt_result / subagent_progress）', () => {
+describe('契约帧补接（todo_updated / todo_auto_clear / prompt_result / subagent_progress）', () => {
+  it('todo_updated（19.8.7+）：帧内完整 phases 直写面板，未知状态归一为 pending，空数组清空', () => {
+    const state = createTranscriptState()
+    applyFrame(
+      state,
+      frame('todo_updated', {
+        phases: [
+          { name: '实现', tasks: [{ content: '写代码', status: 'in_progress' }] },
+          { name: '验证', tasks: [{ content: '跑页面', status: 'completed' }, { content: '未知态', status: 'weird' }] },
+        ],
+      }),
+    )
+    expect(state.todos).toHaveLength(2)
+    expect(state.todos[0]?.name).toBe('实现')
+    expect(state.todos[0]?.tasks[0]?.status).toBe('in_progress')
+    expect(state.todos[1]?.tasks[1]?.status).toBe('pending')
+
+    applyFrame(state, frame('todo_updated', { phases: [] }))
+    expect(state.todos).toHaveLength(0)
+  })
+
   it('todo_auto_clear：面板计划立即清空，不留作废残影', () => {
     const state = createTranscriptState()
     state.todos = [{ name: '验证', tasks: [{ content: '跑页面', status: 'pending' }] }]
