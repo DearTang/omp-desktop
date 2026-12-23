@@ -12,6 +12,8 @@
 
 baseline: v2.16.0
 - ✨ 斜杠命令补齐 omp 19.8 的 `/goal`、`/guided-goal`、`/loop` 兜底补全与二级子命令提示（goal 六个子命令、loop 的 `off` 与 `--until`/`--while` 门禁参数）
+- ✨ 斜杠命令补齐 `/plan` 兜底补全与 `on`/`off` 二级提示
+- 🛠️ 模型角色写入位置新增「本会话」（`modelRoleStorage: session`，omp 19.8.7+）
 - ✨ 新增 Tauri/GPUI 本机共享数据导入导出桥：真实快照交互人格、提示词、记忆、欢迎草稿与 worktree 归属，保留未知字段并拒绝只读及损坏数据覆盖
 - 🐛 修复 GPUI 读取 `omp models --json` 时空数值字段（contextWindow / maxTokens / reasoning）导致模型目录解析失败
 - 🐛 修复 GPUI 读取 `omp models --json` 时 `thinking` 裸等级数组反序列化失败，模型目录不再报错

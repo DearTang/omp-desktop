@@ -47,11 +47,13 @@ describe('二级子命令清单完整性', () => {
     }
   })
 
-  it('goal / loop 二级清单覆盖 omp 19.8 的子命令与门禁参数', () => {
+  it('goal / loop / plan 二级清单覆盖 omp 19.8 的子命令与门禁参数', () => {
     const goal = OMP_SUBCOMMAND_GROUPS.goal.subcommands.map((item) => item.name)
     for (const expected of ['set', 'show', 'pause', 'resume', 'drop', 'budget']) expect(goal).toContain(expected)
     const loop = OMP_SUBCOMMAND_GROUPS.loop.subcommands.map((item) => item.name)
     for (const expected of ['off', '--until', '--while']) expect(loop).toContain(expected)
+    const plan = OMP_SUBCOMMAND_GROUPS.plan.subcommands.map((item) => item.name)
+    for (const expected of ['on', 'off']) expect(plan).toContain(expected)
   })
 })
 
@@ -69,6 +71,13 @@ describe('use-slash-commands 二级语境', () => {
     expect(state.sub.value?.items.map((item) => item.name)).toEqual(['--until', '--while'])
     expect(contextOf('/loop 20').sub.value).toBeNull()
     expect(contextOf('/goal p').sub.value?.items.map((item) => item.name)).toEqual(['pause'])
+  })
+
+  it('「/plan o」过滤出 on/off，「/plan off」只剩 off，自由需求文本收起二级', () => {
+    expect(contextOf('/plan ').sub.value?.items.map((item) => item.name)).toEqual(['on', 'off'])
+    expect(contextOf('/plan o').sub.value?.items.map((item) => item.name)).toEqual(['on', 'off'])
+    expect(contextOf('/plan off').sub.value?.items.map((item) => item.name)).toEqual(['off'])
+    expect(contextOf('/plan 重构登录').sub.value).toBeNull()
   })
 
   it('「/mcp + 空格」进入二级提示，展示全部子命令', () => {

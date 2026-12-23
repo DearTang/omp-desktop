@@ -70,7 +70,7 @@ export type OmpApprovalMode = (typeof OMP_APPROVAL_MODES)[number]
 export const OMP_MARKETPLACE_AUTO_UPDATE = ['off', 'notify', 'auto'] as const
 export type OmpMarketplaceAutoUpdate = (typeof OMP_MARKETPLACE_AUTO_UPDATE)[number]
 
-export const OMP_ROLE_STORAGE = ['global', 'project'] as const
+export const OMP_ROLE_STORAGE = ['global', 'project', 'session'] as const
 export type OmpRoleStorage = (typeof OMP_ROLE_STORAGE)[number]
 
 /** omp 内置主题默认值（未配置时使用） */
@@ -103,6 +103,7 @@ type OmpI18nKey =
   | 'omp.marketAutoUpdateAuto'
   | 'omp.roleStorageGlobal'
   | 'omp.roleStorageProject'
+  | 'omp.roleStorageSession'
   | 'omp.outputLangZh'
   | 'omp.outputLangEn'
 
@@ -148,6 +149,7 @@ export const OMP_MARKETPLACE_AUTO_UPDATE_LABEL_KEYS: Record<OmpMarketplaceAutoUp
 export const OMP_ROLE_STORAGE_LABEL_KEYS: Record<OmpRoleStorage, OmpI18nKey> = {
   global: 'omp.roleStorageGlobal',
   project: 'omp.roleStorageProject',
+  session: 'omp.roleStorageSession',
 }
 
 /* ---------- 会话输出语言 ---------- */

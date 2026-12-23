@@ -123,6 +123,14 @@ export const OMP_SUBCOMMAND_GROUPS: Record<string, OmpSubcommandGroup> = {
       { name: '--while', args: "'<cmd>'", usageKey: 'omp.loopUsageWhile' },
     ],
   },
+  plan: {
+    command: 'plan',
+    aboutKey: 'omp.planAbout',
+    subcommands: [
+      { name: 'on', args: '', usageKey: 'omp.planUsageOn' },
+      { name: 'off', args: '', usageKey: 'omp.planUsageOff' },
+    ],
+  },
 }
 
 /** 父命令是否有二级提示（一级菜单里给「空格查看子命令」标记用） */

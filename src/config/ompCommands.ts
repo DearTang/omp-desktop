@@ -99,4 +99,5 @@ export const BUILTIN_SLASH_COMMANDS: OmpSlashCommand[] = [
   { name: 'goal', aliases: [], description: 'Toggle goal mode (persistent autonomous objective for this session)', hint: '[objective]', subcommands: [], source: 'builtin' },
   { name: 'guided-goal', aliases: [], description: 'Have the agent interview you in chat, then set up goal mode', hint: '[rough objective]', subcommands: [], source: 'builtin' },
   { name: 'loop', aliases: [], description: 'Toggle loop mode: re-send the next prompt after every yield, bounded by a count, duration or --while/--until command', hint: "[count|duration] [--while|--until '<cmd>'] [prompt]", subcommands: [], source: 'builtin' },
+  { name: 'plan', aliases: [], description: 'Toggle plan mode (agent plans before executing)', hint: '[on|off|prompt]', subcommands: [], source: 'builtin' },
 ]
