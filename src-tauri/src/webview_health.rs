@@ -13,8 +13,9 @@
 //! 返回成功，WebView2 已死时它照样返回 Ok，失败只在运行时内部打一条日志
 //! （实测：浏览器进程被结束后 `eval` 连续九次「成功」）。
 //!
-//! 同一模块顺带打开 Chromium 自身的日志：默认不开，浏览器进程的断言崩溃
-//! 只留一个 `int 3` 转储，原因无从得知。
+//! 同一模块顺带保留 Chromium 日志入口，但默认关闭：WebView2 对 `--enable-logging`
+//! 一律分配前台控制台窗口（官方明确是设计行为、无只写文件的开关，
+//! WebView2Feedback#3192），只能用 `OMPDESKTOP_WEBVIEW_LOG=1` 临时开启。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -34,7 +35,14 @@ const STAMP_FILE: &str = "webview-restart.stamp";
 
 /// 打开 Chromium 自身的日志（警告级及以上）。必须在任何 WebView 创建之前调用：
 /// WebView2 只在创建环境时读这两个变量。
+///
+/// 默认关闭：WebView2 对 `--enable-logging` 一律给浏览器进程分配前台控制台窗口，
+/// 官方明确是设计行为、没有只写文件的开关（WebView2Feedback#3192）。排查崩溃时
+/// 临时设 `OMPDESKTOP_WEBVIEW_LOG=1`，接受多出的黑窗换取 `chromium.log`。
 pub fn enable_chromium_log() {
+    if !chromium_log_requested(std::env::var("OMPDESKTOP_WEBVIEW_LOG").ok().as_deref()) {
+        return;
+    }
     let Some(local) = std::env::var_os("LOCALAPPDATA") else {
         return;
     };
@@ -60,8 +68,12 @@ pub fn enable_chromium_log() {
     std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
 }
 
-/// `--enable-logging` 必须带 `=file`：裸开关等价于 `=stderr`，Windows 上
-/// Chromium 会给浏览器进程分配一个前台控制台窗口（2.17 实测带出黑框）。
+/// 只有显式设置环境变量才开启；默认关闭以免终端用户看到 WebView2 的前台黑窗。
+fn chromium_log_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// `=file` 让日志落盘：裸开关等价于 `=stderr`，只写控制台；两者都会弹黑窗。
 fn chromium_log_args(path: &Path) -> String {
     format!(
         "--enable-logging=file --log-file=\"{}\"",
@@ -185,6 +197,14 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chromium_log_requires_explicit_env() {
+        assert!(!chromium_log_requested(None));
+        assert!(!chromium_log_requested(Some("")));
+        assert!(!chromium_log_requested(Some("0")));
+        assert!(chromium_log_requested(Some("1")));
+    }
 
     #[test]
     fn chromium_log_args_write_to_file_not_stderr() {
