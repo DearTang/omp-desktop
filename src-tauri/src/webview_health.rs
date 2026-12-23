@@ -16,6 +16,8 @@
 //! 同一模块顺带保留 Chromium 日志入口，但默认关闭：WebView2 对 `--enable-logging`
 //! 一律分配前台控制台窗口（官方明确是设计行为、无只写文件的开关，
 //! WebView2Feedback#3192），只能用 `OMPDESKTOP_WEBVIEW_LOG=1` 临时开启。
+//! 旧版本（2.17.0/2.17.1）无条件把日志参数写进进程环境，自更新/自愈重启派生出的
+//! 新进程会整份继承；所以启动时要先剥离继承来的日志参数。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -40,17 +42,27 @@ const STAMP_FILE: &str = "webview-restart.stamp";
 /// 官方明确是设计行为、没有只写文件的开关（WebView2Feedback#3192）。排查崩溃时
 /// 临时设 `OMPDESKTOP_WEBVIEW_LOG=1`，接受多出的黑窗换取 `chromium.log`。
 pub fn enable_chromium_log() {
-    if !chromium_log_requested(std::env::var("OMPDESKTOP_WEBVIEW_LOG").ok().as_deref()) {
-        return;
-    }
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+    let log_path = std::env::var_os("LOCALAPPDATA").map(|local| {
+        PathBuf::from(local)
+            .join("com.argustang.ompdesktop")
+            .join("logs")
+            .join("webview2")
+            .join("chromium.log")
+    });
+    let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    // 2.17.0/2.17.1 把日志参数写进进程环境，自更新或自愈重启派生出的新进程会
+    // 整份继承 —— 即使本版本默认关闭，WebView2 仍会读到并弹黑窗。
+    let cleaned = strip_inherited_log_args(&existing, log_path.as_deref());
+    let requested =
+        chromium_log_requested(std::env::var("OMPDESKTOP_WEBVIEW_LOG").ok().as_deref());
+    let Some(path) = log_path else {
+        apply_browser_args(&existing, &cleaned);
         return;
     };
-    let path = PathBuf::from(local)
-        .join("com.argustang.ompdesktop")
-        .join("logs")
-        .join("webview2")
-        .join("chromium.log");
+    if !requested {
+        apply_browser_args(&existing, &cleaned);
+        return;
+    }
     // 放子目录：诊断导出与日志保留清理都只扫日志目录一层，这份未经应用脱敏的
     // 日志不会随诊断包外发。超限时删掉重来，不让它无限长。
     if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 16 * 1024 * 1024) {
@@ -60,12 +72,82 @@ pub fn enable_chromium_log() {
         let _ = std::fs::create_dir_all(dir);
     }
     // 追加而不是覆盖：用户自己设过的参数（如 --disable-gpu）要留着
-    let mut args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
-    if !args.is_empty() && !args.ends_with(char::is_whitespace) {
+    let mut args = cleaned;
+    if !args.is_empty() {
         args.push(' ');
     }
     args.push_str(&chromium_log_args(&path));
     std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
+}
+
+/// 把清理后的参数写回环境（没变化就不动；清空则删除变量）。
+fn apply_browser_args(existing: &str, cleaned: &str) {
+    if cleaned == existing {
+        return;
+    }
+    if cleaned.is_empty() {
+        std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+    } else {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", cleaned);
+    }
+}
+
+/// 剥离本应用注入的 Chromium 日志参数：2.17.0 的裸 `--enable-logging`，以及
+/// 2.17.1 的 `--enable-logging=file --log-file="<本应用日志路径>"`。
+/// 保留用户自己设的其他参数与指向别处的日志参数。
+fn strip_inherited_log_args(args: &str, own_log: Option<&Path>) -> String {
+    let own = own_log.map(|p| normalize_path(&p.to_string_lossy()));
+    let tokens = split_browser_args(args);
+    let mut drop = vec![false; tokens.len()];
+    for (i, token) in tokens.iter().enumerate() {
+        if *token == "--enable-logging" {
+            drop[i] = true;
+        } else if let Some(value) = token.strip_prefix("--log-file=") {
+            let value = value.trim_matches('"');
+            if own.as_deref() == Some(normalize_path(value).as_str()) {
+                drop[i] = true;
+                if i > 0 && matches!(tokens[i - 1], "--enable-logging" | "--enable-logging=file") {
+                    drop[i - 1] = true;
+                }
+            }
+        }
+    }
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !drop[*i])
+        .map(|(_, token)| *token)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 按空白切分，但引号内的空白不切；保留每个 token 的原始文本（含引号）。
+fn split_browser_args(args: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = None;
+    let mut quoted = false;
+    for (i, c) in args.char_indices() {
+        if c == '"' {
+            if start.is_none() {
+                start = Some(i);
+            }
+            quoted = !quoted;
+        } else if c.is_whitespace() && !quoted {
+            if let Some(s) = start.take() {
+                out.push(&args[s..i]);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        out.push(&args[s..]);
+    }
+    out
+}
+
+fn normalize_path(path: &str) -> String {
+    path.replace('/', "\\").to_ascii_lowercase()
 }
 
 /// 只有显式设置环境变量才开启；默认关闭以免终端用户看到 WebView2 的前台黑窗。
@@ -204,6 +286,27 @@ mod tests {
         assert!(!chromium_log_requested(Some("")));
         assert!(!chromium_log_requested(Some("0")));
         assert!(chromium_log_requested(Some("1")));
+    }
+
+    #[test]
+    fn inherited_log_args_from_old_version_are_stripped() {
+        let own = Path::new(
+            r"C:\Users\A B\AppData\Local\com.argustang.ompdesktop\logs\webview2\chromium.log",
+        );
+        // 2.17.1 注入并被自更新/重启继承的形态：剥离日志参数，保留用户参数
+        let inherited = r#"--disable-gpu --enable-logging=file --log-file="C:\Users\A B\AppData\Local\com.argustang.ompdesktop\logs\webview2\chromium.log" --lang=zh-CN"#;
+        assert_eq!(
+            strip_inherited_log_args(inherited, Some(own)),
+            "--disable-gpu --lang=zh-CN"
+        );
+        // 2.17.0 的裸开关形态
+        assert_eq!(strip_inherited_log_args("--enable-logging", Some(own)), "");
+        // 用户自己的日志参数（别的路径 / stderr）保留
+        let user = r#"--enable-logging=stderr --log-file="C:\other\my.log""#;
+        assert_eq!(strip_inherited_log_args(user, Some(own)), user);
+        // 路径大小写与斜杠方向不影响识别
+        let mixed = r#"--enable-logging=file --log-file="c:/users/a b/appdata/local/com.argustang.ompdesktop/logs/webview2/chromium.log""#;
+        assert_eq!(strip_inherited_log_args(mixed, Some(own)), "");
     }
 
     #[test]

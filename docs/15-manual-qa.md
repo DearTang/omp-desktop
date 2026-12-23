@@ -1,7 +1,7 @@
 # 真机测试清单
 
 > 本文件由 `pnpm test:manual:sync` 从 `docs/manual-qa.json` 生成，请勿手改。
-> 项目版本：2.17.1。正式版只测登记版本严格小于运行版本的项；X.Y.Z-test 包还可测登记版本为 X.Y.Z 的项，更高版本仍不可测。
+> 项目版本：2.17.2。正式版只测登记版本严格小于运行版本的项；X.Y.Z-test 包还可测登记版本为 X.Y.Z 的项，更高版本仍不可测。
 
 ## 使用方式
 
@@ -304,7 +304,7 @@
 
 ### QA-077 · WebView 失活自愈
 
-- 待测试点：真实 Windows 测试包默认启动不弹前台控制台窗口、日志目录不生成 webview2/chromium.log，设 OMPDESKTOP_WEBVIEW_LOG=1 才生成 Chromium 日志；强制结束其 WebView2 浏览器进程后，应用在 30 秒内自动重启；10 分钟内再次触发只弹原生提示、不再自动重启。
+- 待测试点：真实 Windows 测试包默认启动不弹前台控制台窗口、日志目录不生成 webview2/chromium.log，设 OMPDESKTOP_WEBVIEW_LOG=1 才生成 Chromium 日志；从旧版本继承 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 日志参数启动时会剥离该参数且不弹窗；强制结束其 WebView2 浏览器进程后，应用在 30 秒内自动重启；10 分钟内再次触发只弹原生提示、不再自动重启。
 - 记录时间：2026-12-22T23:37:09.000+08:00
 - 版本号：2.16.0
 - 状态：pending
@@ -317,12 +317,13 @@
 
 **操作步骤**
 1. 默认（不设 OMPDESKTOP_WEBVIEW_LOG）启动测试包并等待 40 秒以上，确认没有多出的前台控制台窗口，应用日志目录下没有 webview2/chromium.log
-2. 结束测试包的 msedgewebview2.exe 浏览器进程，等待不超过 30 秒，确认应用自动重新拉起且界面可用
-3. 确认 app.log 记录 WebView 失活与自动重启，重新拉起后侧栏把上次运行中的会话标记为失败
-4. 在 10 分钟内再次结束浏览器进程，确认只弹出原生提示对话框而不再自动重启
-5. 设 OMPDESKTOP_WEBVIEW_LOG=1 重启测试包，确认日志目录生成 webview2/chromium.log 且含 Chromium 日志行、不含模型密钥等凭据（多出的前台控制台窗口是该开关的已知代价）
+2. 带环境变量 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--enable-logging=file --log-file="<日志目录>\webview2\chromium.log" 启动测试包（模拟旧版本自更新继承），确认同样不弹前台控制台窗口
+3. 结束测试包的 msedgewebview2.exe 浏览器进程，等待不超过 30 秒，确认应用自动重新拉起且界面可用
+4. 确认 app.log 记录 WebView 失活与自动重启，重新拉起后侧栏把上次运行中的会话标记为失败
+5. 在 10 分钟内再次结束浏览器进程，确认只弹出原生提示对话框而不再自动重启
+6. 设 OMPDESKTOP_WEBVIEW_LOG=1 重启测试包，确认日志目录生成 webview2/chromium.log 且含 Chromium 日志行、不含模型密钥等凭据（多出的前台控制台窗口是该开关的已知代价）
 
-**预期结果**：默认启动无前台控制台窗口且不写 Chromium 日志；浏览器进程被结束后应用自动重启恢复，界面可用；冷却期内不重复重启，只提示用户；失活原因有日志留痕；开启 OMPDESKTOP_WEBVIEW_LOG=1 时 Chromium 日志落盘在日志目录的 webview2 子目录。
+**预期结果**：默认启动无前台控制台窗口且不写 Chromium 日志；继承旧版本日志参数启动时该参数被剥离且不弹窗；浏览器进程被结束后应用自动重启恢复，界面可用；冷却期内不重复重启，只提示用户；失活原因有日志留痕；开启 OMPDESKTOP_WEBVIEW_LOG=1 时 Chromium 日志落盘在日志目录的 webview2 子目录。
 
 **验证历史**
 - 暂无
