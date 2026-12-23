@@ -56,9 +56,17 @@ pub fn enable_chromium_log() {
     if !args.is_empty() && !args.ends_with(char::is_whitespace) {
         args.push(' ');
     }
-    args.push_str("--enable-logging");
+    args.push_str(&chromium_log_args(&path));
     std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
-    std::env::set_var("CHROME_LOG_FILE", path);
+}
+
+/// `--enable-logging` 必须带 `=file`：裸开关等价于 `=stderr`，Windows 上
+/// Chromium 会给浏览器进程分配一个前台控制台窗口（2.17 实测带出黑框）。
+fn chromium_log_args(path: &Path) -> String {
+    format!(
+        "--enable-logging=file --log-file=\"{}\"",
+        path.display()
+    )
 }
 
 /// 启动看门狗线程。`log_dir` 是应用日志目录（`app_log_dir()`）。
@@ -177,6 +185,17 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chromium_log_args_write_to_file_not_stderr() {
+        let args = chromium_log_args(Path::new(
+            r"C:\Users\A B\AppData\Local\x\webview2\chromium.log",
+        ));
+        assert_eq!(
+            args,
+            r#"--enable-logging=file --log-file="C:\Users\A B\AppData\Local\x\webview2\chromium.log""#
+        );
+    }
 
     #[test]
     fn never_answered_probes_are_not_death() {
