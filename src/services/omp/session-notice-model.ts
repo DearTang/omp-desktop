@@ -45,8 +45,8 @@ export function isBlockingKind(kind: SessionNoticeKind): boolean {
   return kind === 'approval' || kind === 'choice' || kind === 'plan'
 }
 
-export function noticeKey(notice: Pick<SessionNotice, 'taskId' | 'kind'>): string {
-  return `${notice.taskId}:${notice.kind}`
+export function noticeKey(notice: Pick<SessionNotice, 'taskId'>): string {
+  return notice.taskId
 }
 
 /** 排序权重：阻塞类在前，失败次之，完成最后（同权重按时间倒序）。 */
@@ -56,7 +56,7 @@ export function noticePriority(kind: SessionNoticeKind): number {
 }
 
 /**
- * 合并一条提醒：同一会话同一类型只保留一条（新条目覆盖旧条目），
+ * 合并一条提醒：同一会话只保留最新一条（新条目覆盖旧条目，状态随会话推进），
  * 阻塞类排前、新的在前；超过上限时先丢最旧的非阻塞条目，全是阻塞才丢最旧。
  */
 export function mergeSessionNotices(
@@ -84,15 +84,18 @@ export function mergeSessionNotices(
 export type NoticeTarget = 'notify' | 'desktop' | 'none'
 
 /**
- * 呈现目标：桌面端窗口不可见 → 桌面右上角卡片窗；窗口可见时，用户正在看的
- * 会话由会话内 UI（居中授权框 / 消息流里的计划卡片 / 流式结果）接管，不再出
- * 卡片；其余会话 → 应用内右上角 notify。远程端没有本地桌面，恒走应用内。
+ * 呈现目标：窗口可见且正在看该会话时由会话内 UI（居中授权框 / 消息流里的计划
+ * 卡片 / 流式结果）接管，不出卡片——窗口失焦但没切走也算「正在看」；桌面端窗口
+ * 不可见或失焦 → 右上角卡片窗（隐藏时看不到界面，仍需提醒）；其余会话 → 应用内
+ * 右上角 notify。远程端没有本地桌面，恒走应用内。
  */
 export function noticeTarget(input: {
   desktop: boolean
+  visible: boolean
   foreground: boolean
   isCurrentSession: boolean
 }): NoticeTarget {
+  if (input.isCurrentSession && input.visible) return 'none'
   if (input.desktop && !input.foreground) return 'desktop'
   if (input.isCurrentSession) return 'none'
   return 'notify'

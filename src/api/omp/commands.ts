@@ -749,6 +749,34 @@ export function appLogTail(bytes?: number): Promise<LogTail> {
 }
 
 /** 本地诊断包预览：最近 24 小时 WARN/ERROR + 遥测摘要，全部已脱敏。 */
+export interface DesktopTransferSnapshot {
+  prompts?: unknown
+  personas?: unknown
+  memories?: unknown
+  worktreeOwners?: unknown
+  welcomeDrafts?: unknown
+}
+
+export interface DesktopTransferReport {
+  imported: string[]
+  skipped: string[]
+}
+
+export function desktopTransferExport(
+  welcomeDrafts?: unknown,
+  snapshot?: DesktopTransferSnapshot,
+): Promise<unknown> {
+  return invokeCommand('desktop_transfer_export', { welcomeDrafts, snapshot })
+}
+
+export function desktopTransferImport(payload: unknown): Promise<DesktopTransferReport> {
+  return invokeCommand('desktop_transfer_import', { payload })
+}
+
+export function desktopTransferImportLegacy(key: string, raw: string): Promise<void> {
+  return invokeCommand('desktop_transfer_import_legacy', { key, raw })
+}
+
 export function diagnosticsPreview(): Promise<DiagnosticsPreview> {
   return invokeCommand<DiagnosticsPreview>('diagnostics_preview')
 }

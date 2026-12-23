@@ -72,6 +72,10 @@ const DENY: Record<string, true> = {
   'app_state_save': true,
   'app_state_migrate_legacy': true,
   'app_state_release_lock': true,
+  // 人格、记忆与欢迎草稿可包含本机会话内容，共享数据桥仅桌面本地可用
+  'desktop_transfer_export': true,
+  'desktop_transfer_import': true,
+  'desktop_transfer_import_legacy': true,
   'app_control_settings_get': true,
   'app_control_settings_set': true,
   'app_control_ui_resolve': true,

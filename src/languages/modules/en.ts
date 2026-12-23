@@ -556,6 +556,9 @@ export default {
       'When a turn finishes “normally” with thinking only — no text and no tool calls — send one automatic “continue” (at most 1). If the next turn is still empty, stop and explain why.',
     emptyTurnResume: 'This turn produced thinking only — no text or tool calls. Sent “continue” automatically ({n}/{max}).',
     emptyTurnGaveUp: 'The model kept replying with thinking only — no text. Stopped after {n} automatic nudge(s); compact the context or switch models, then retry.',
+    /** Empty tool arguments hint: in-stream system line when the model keeps emitting tool calls with empty arguments */
+    emptyToolArgsHint:
+      'The model sent {n} tool call(s) in a row with empty arguments (last: {tool}). This is not a tool or desktop failure: the current model “{model}” failed to produce tool arguments in a long context, and retrying rarely helps. Compact the context or switch models.',
     autoRecoveryStarted: 'The turn {kind}. Automatically recovering (attempt {attempt}/{max}).',
     autoRecoveryFirstResponse: 'has not started responding for a long time',
     autoRecoveryStalled: 'has made no progress for a long time',
@@ -3743,8 +3746,8 @@ export default {
     gitBranchNameInvalid: 'Branch name cannot start with -, contain .., or end with / or .lock',
     gitBranchNameExists: 'A branch with that name already exists',
     gitBranchOccupied:
-      'This branch is already checked out in another worktree; remove that worktree first or pick another branch',
-    gitBranchOccupiedBadge: 'In use',
+      'This branch is checked out in another worktree; the session runs in that worktree',
+    gitBranchOccupiedBadge: 'Has worktree',
     gitBranchNewBadge: 'new',
     gitWorktreeListTitle: 'Worktrees',
     gitWorktreeEmpty: 'No worktrees to show',

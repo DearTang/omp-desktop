@@ -147,6 +147,12 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
     choice: NewSessionBranchChoice | null,
     isolate: boolean,
   ): Promise<{ workspace: string; worktreePath: string; sourceCwd: string } | null> {
+    // 分支已在其他 worktree 中检出：git 不允许重复检出，直接在那个目录里开
+    // 会话（与 worktree 列表的「新建会话」一致），不再创建新工作树。
+    if (choice?.worktreePath) {
+      rememberWorktreeOwner(choice.worktreePath, workspace)
+      return { workspace: choice.worktreePath, worktreePath: choice.worktreePath, sourceCwd: workspace }
+    }
     const explicit = !!choice && (choice.isNew || !choice.isCurrent)
     if (!isolate && !explicit) return { workspace, worktreePath: '', sourceCwd: '' }
     const options = choice?.isNew

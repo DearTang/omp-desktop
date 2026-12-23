@@ -174,6 +174,13 @@ export function firstLine(text: string): string {
 const HOOK_LOG_LINE = /^\[[a-z0-9][a-z0-9._-]*\]\s/i
 const HOOK_ERROR_MARKER = /\w*(?:error|exception)\b|\b(?:warn|failed|failure|fatal|panic|timeout|refused|denied|econn[a-z]+)\b|rejection|错误|失败|异常|拒绝|超时/i
 
+/**
+ * MCP 服务器启动失败只是 omp 的非致命日志（会话照常运行），不是进程退出原因。
+ * 实测 omp 19.8.11 因 RPC 输出 spool 溢出 exit(1) 时 stderr 里只有这条 MCP 报错
+ * （连同服务器打印的 STARTUP_FAILED 诊断块），把它当退出原因展示会掩盖真正的死因。
+ */
+const MCP_LOAD_FAILURE_LINE =
+  /^(?:MCP tool load failed\b|[\w.-]+-mcp: error \[|(?:Problem|Detected|Fix|More help):|Review the detected error\b|Run the same vault configuration\b)/i
 
 /** 跳过源码帧与 hook 信息行后的首个非空行：回落路径也不能把运行时源码当退出原因。 */
 function firstMeaningfulLine(stderr: string): string {
@@ -181,7 +188,13 @@ function firstMeaningfulLine(stderr: string): string {
     stderr
       .split('\n')
       .map((line) => line.trim())
-      .find((line) => line && !SOURCE_FRAME.test(line) && (!HOOK_LOG_LINE.test(line) || HOOK_ERROR_MARKER.test(line))) ?? ''
+      .find(
+        (line) =>
+          line &&
+          !SOURCE_FRAME.test(line) &&
+          !MCP_LOAD_FAILURE_LINE.test(line) &&
+          (!HOOK_LOG_LINE.test(line) || HOOK_ERROR_MARKER.test(line)),
+      ) ?? ''
   )
 }
 
@@ -199,7 +212,10 @@ function firstMeaningfulLine(stderr: string): string {
  * 只剩 hook 信息行时返回空串（调用方回落通用文案）：那些行说不了进程为什么死。
  */
 export function errorLine(stderr: string): string {
-  const lines = stderr.split('\n').map((line) => line.trim())
+  const lines = stderr
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => !MCP_LOAD_FAILURE_LINE.test(line))
   const error = lines.find((line) => /^error:\s*\S/.test(line))
   if (error) return error.replace(/^error:\s*/, '')
   return firstMeaningfulLine(stderr)

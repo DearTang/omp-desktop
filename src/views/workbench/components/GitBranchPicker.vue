@@ -53,12 +53,13 @@ const worktrees = ref<GitWorktreeEntry[]>([])
 let generation = 0
 
 const usable = computed(() => !!status.value?.isRepository && !!status.value?.gitAvailable)
-/** 已被其他 worktree 检出的分支：不能再次被新 worktree 检出 */
+/** 已被其他 worktree 检出的分支 → 该工作树路径（选中即复用，不再新建） */
 const occupied = computed(() => {
-  const names = worktrees.value
-    .filter((item) => !item.isMain && item.branch)
-    .map((item) => item.branch as string)
-  return new Set(names)
+  const paths = new Map<string, string>()
+  for (const item of worktrees.value) {
+    if (!item.isMain && item.branch) paths.set(item.branch, item.path)
+  }
+  return paths
 })
 
 const filtered = computed(() => {
@@ -114,7 +115,7 @@ async function load(): Promise<void> {
       branches: nextBranches,
       currentBranch: nextStatus.branch,
       stored: projectsStore.projectBranchOf(workspace),
-      occupied: [...occupied.value],
+      occupied: [...occupied.value].map(([name, path]) => ({ name, path })),
     })
     emitChoice(choice)
   } catch (cause) {
@@ -143,11 +144,14 @@ onMounted(() => window.addEventListener(WORKTREE_CHANGED_EVENT, onWorktreeChange
 onBeforeUnmount(() => window.removeEventListener(WORKTREE_CHANGED_EVENT, onWorktreeChanged))
 
 function pick(branch: GitBranchEntry): void {
-  if (occupied.value.has(branch.name) && !branch.isCurrent) return
+  // 已被其他 worktree 检出的分支复用那个目录开会话：git 不允许重复检出，
+  // 再建 worktree 必然失败。
+  const worktreePath = branch.isCurrent ? undefined : occupied.value.get(branch.name)
   const choice: NewSessionBranchChoice = {
     name: branch.name,
     isNew: false,
     isCurrent: branch.isCurrent,
+    ...(worktreePath ? { worktreePath } : {}),
   }
   emitChoice(choice)
   // 只记「已有分支」；新建分支名在会话启动后才真正存在，提前记住下次会命中占用。
@@ -164,7 +168,6 @@ function validateBranchName(raw: string): true | string {
     return t('omp.gitBranchNameInvalid')
   }
   if (branches.value.some((branch) => branch.name === name)) return t('omp.gitBranchNameExists')
-  if (occupied.value.has(name)) return t('omp.gitBranchOccupied')
   return true
 }
 
@@ -199,7 +202,7 @@ async function aiGenerateBranch(): Promise<void> {
   try {
     const name = await generateBranchName(prompt, {
       cwd: props.workspace,
-      taken: [...branches.value.map((branch) => branch.name), ...occupied.value],
+      taken: [...branches.value.map((branch) => branch.name), ...occupied.value.keys()],
     })
     emitChoice({ name, isNew: true, isCurrent: false })
     open.value = false
@@ -302,7 +305,6 @@ function manage(): void {
               type="button"
               class="branch-item"
               :class="{ 'is-active': branch.name === modelValue?.name && !modelValue?.isNew }"
-              :disabled="occupied.has(branch.name) && !branch.isCurrent"
               :title="occupied.has(branch.name) && !branch.isCurrent ? t('omp.gitBranchOccupied') : branch.name"
               @click="pick(branch)"
             >
@@ -459,11 +461,6 @@ function manage(): void {
   &.is-active {
     color: var(--accent);
     background: var(--accent-subtle);
-  }
-
-  &:disabled {
-    cursor: not-allowed;
-    opacity: 0.45;
   }
 }
 

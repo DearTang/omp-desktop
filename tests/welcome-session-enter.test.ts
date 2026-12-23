@@ -26,7 +26,14 @@ vi.mock('@/components/MyUI', async (importOriginal) => ({
 
 interface RouteLocation { path?: string; query?: Record<string, string> }
 
-function setup(options: { createError?: Error; promptThrowsSync?: Error; worktree?: boolean } = {}) {
+function setup(
+  options: {
+    createError?: Error
+    promptThrowsSync?: Error
+    worktree?: boolean
+    branch?: { name: string; isNew: boolean; isCurrent: boolean; worktreePath?: string }
+  } = {},
+) {
   const route = reactive({
     path: '/workbench',
     query: { task: 'new' } as Record<string, string>,
@@ -52,7 +59,7 @@ function setup(options: { createError?: Error; promptThrowsSync?: Error; worktre
     prompt: promptSpy,
     goal: vi.fn(async () => null),
   } as never
-  const createSession = vi.fn(async () => {
+  const createSession = vi.fn(async (_options: { workspace: string }) => {
     if (options.createError) throw options.createError
     return { session, ready: ready.promise }
   })
@@ -77,7 +84,7 @@ function setup(options: { createError?: Error; promptThrowsSync?: Error; worktre
         welcomeDraft, creating: ref(false), pendingSequence: ref([]),
         handleSlashKeydown: () => false, handleWelcomeFileKeydown: () => false,
         currentProjectHome: ref('F:/demo'), selectedRemoteHostId: ref(''), remoteWorkspace: ref(''),
-        hermesMode: ref(false), newSessionBranch: ref(null), newSessionWorktree: ref(options.worktree ?? false), newSessionLean: ref(false),
+        hermesMode: ref(false), newSessionBranch: ref(options.branch ?? null), newSessionWorktree: ref(options.worktree ?? false), newSessionLean: ref(false),
         composerRef: ref(null), ensureWorkspace: async () => 'F:/demo',
         createSession,
         defaultSessionTitle: () => '新会话', titleFromText: () => '标题',
@@ -129,6 +136,29 @@ describe('新会话提前切页', () => {
     expect(state.replace).toHaveBeenCalled()
     const last = state.replace.mock.calls.at(-1)?.[0]
     expect(last?.query?.task).toBe('real-session-id')
+    state.wrapper.unmount()
+  })
+
+  it('分支已在其他 worktree 检出：直接在该目录开会话，不新建 worktree', async () => {
+    const state = setup({
+      branch: {
+        name: 'gpui-new',
+        isNew: false,
+        isCurrent: false,
+        worktreePath: 'C:/Users/x/.omp/wt/gpui-new-1',
+      },
+    })
+    const sending = state.send()
+    await vi.waitFor(() => expect(state.createSession).toHaveBeenCalled())
+
+    expect(worktreeMocks.gitWorktreeCreate).not.toHaveBeenCalled()
+    expect(state.createSession.mock.calls[0]?.[0]).toMatchObject({
+      workspace: 'C:/Users/x/.omp/wt/gpui-new-1',
+    })
+
+    state.sessionStatus.sessionId = 'real-session-id'
+    state.ready.resolve()
+    await sending
     state.wrapper.unmount()
   })
 

@@ -57,7 +57,14 @@ pub(crate) fn build_window(
         .build()
         .map_err(|e| e.to_string())?;
     compact_style(&window, width, height);
-    watch_transparency(&window);
+    // build_window 在非主线程调用（见模块注释）：SetWindowSubclass 要求窗口所属线程，
+    // 直接调用必返回 0（GetLastError=0）——透明重登记子类化静默缺失。排到主线程再挂。
+    let transparency_target = window.clone();
+    if let Err(error) = window.run_on_main_thread(move || {
+        watch_transparency(&transparency_target);
+    }) {
+        log::warn!("float: 调度透明子类化挂载失败：{error}");
+    }
     Ok(window)
 }
 

@@ -1139,6 +1139,19 @@ export function isTaskBusy(taskId: string): boolean {
 /** 组件级首选（当前打开任务的会话）；失效时回落最新存活会话。shallowRef：会话是类实例，不做深层解包 */
 const uiCarrierPreferred = shallowRef<OmpSession | null>(null)
 
+/**
+ * 用户当前正在看的任务 id（workbench 打开中的任务）；null = 没停在会话界面。
+ * 会话提醒据此判定「已在对应会话界面」：不随 uiCarrierSession 回落，避免把别的
+ * 存活会话误判成正在看而清掉它的提醒。
+ */
+const viewedTask = shallowRef<string | null>(null)
+
+export const viewedTaskId = computed<string | null>(() => viewedTask.value)
+
+export function setViewedTaskId(taskId: string | null): void {
+  if (viewedTask.value !== taskId) viewedTask.value = taskId
+}
+
 export function setUiCarrierPreferred(session: OmpSession | null): void {
   uiCarrierPreferred.value = session
   preferredTabId = session?.tabId ?? null

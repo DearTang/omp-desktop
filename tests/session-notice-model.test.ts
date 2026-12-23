@@ -31,13 +31,24 @@ function makeNotice(
 }
 
 describe('session notice model', () => {
-  it('merges same session + kind into one entry, newer replaces older', () => {
+  it('merges same session into one entry, newer kind replaces older', () => {
     const first = makeNotice({ kind: 'approval', taskId: 't1', createdAt: 10, detail: 'bash' })
     const second = makeNotice({ kind: 'approval', taskId: 't1', createdAt: 20, detail: 'edit' })
     const merged = mergeSessionNotices([first], second)
     expect(merged).toHaveLength(1)
     expect(merged[0].detail).toBe('edit')
-    expect(noticeKey(merged[0])).toBe('t1:approval')
+    expect(noticeKey(merged[0])).toBe('t1')
+  })
+
+  it('keeps only the latest status per session when kinds differ (plan then done)', () => {
+    const plan = makeNotice({ kind: 'plan', taskId: 't1', createdAt: 10 })
+    const done = makeNotice({ kind: 'done', taskId: 't1', createdAt: 20 })
+    const merged = mergeSessionNotices(mergeSessionNotices([], plan), done)
+    expect(merged).toHaveLength(1)
+    expect(merged[0].kind).toBe('done')
+    // 另一会话的提醒不受影响
+    const both = mergeSessionNotices(merged, makeNotice({ kind: 'approval', taskId: 't2', createdAt: 30 }))
+    expect(both.map((n) => `${n.taskId}:${n.kind}`)).toEqual(['t2:approval', 't1:done'])
   })
 
   it('orders blocking kinds before failed before done, newest first inside a tier', () => {
@@ -92,14 +103,18 @@ describe('session notice model', () => {
     expect(allBlocking.some((n) => n.taskId === 'ap-0')).toBe(false)
   })
 
-  it('routes desktop window only when desktop and not foreground', () => {
-    expect(noticeTarget({ desktop: true, foreground: false, isCurrentSession: true })).toBe('desktop')
-    expect(noticeTarget({ desktop: true, foreground: false, isCurrentSession: false })).toBe('desktop')
-    expect(noticeTarget({ desktop: true, foreground: true, isCurrentSession: true })).toBe('none')
-    expect(noticeTarget({ desktop: true, foreground: true, isCurrentSession: false })).toBe('notify')
+  it('routes desktop window only when not foreground, current session always suppresses cards while visible', () => {
+    // 窗口可见且正在看该会话：即使主窗口失焦（没切走）也不出卡片
+    expect(noticeTarget({ desktop: true, visible: true, foreground: false, isCurrentSession: true })).toBe('none')
+    expect(noticeTarget({ desktop: true, visible: true, foreground: false, isCurrentSession: false })).toBe('desktop')
+    expect(noticeTarget({ desktop: true, visible: true, foreground: true, isCurrentSession: true })).toBe('none')
+    expect(noticeTarget({ desktop: true, visible: true, foreground: true, isCurrentSession: false })).toBe('notify')
+    // 窗口隐藏时看不到界面，当前会话仍需桌面窗提醒
+    expect(noticeTarget({ desktop: true, visible: false, foreground: false, isCurrentSession: true })).toBe('desktop')
+    expect(noticeTarget({ desktop: true, visible: false, foreground: false, isCurrentSession: false })).toBe('desktop')
     // 远程端没有桌面窗：当前会话由会话内 UI 接管，其余走应用内
-    expect(noticeTarget({ desktop: false, foreground: false, isCurrentSession: true })).toBe('none')
-    expect(noticeTarget({ desktop: false, foreground: false, isCurrentSession: false })).toBe('notify')
+    expect(noticeTarget({ desktop: false, visible: true, foreground: false, isCurrentSession: true })).toBe('none')
+    expect(noticeTarget({ desktop: false, visible: true, foreground: false, isCurrentSession: false })).toBe('notify')
   })
 
   it('throttles unseen alerts per window', () => {

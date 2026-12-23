@@ -1160,7 +1160,7 @@ function contentText(value: unknown): string {
  * stringify 后用户看到几 KB 的 `{"content":[…],"details":{"trace":…}}`（2026-11-27
  * 实测：缓存里的工具输出整段包封还重复出现两次）。没有文本就返回空串。
  */
-function toolResultText(value: unknown): string {
+export function toolResultText(value: unknown): string {
   const text = contentText(value)
   if (text) return text
   if (isRecord(value) && Array.isArray(value.content)) return ''
@@ -2740,15 +2740,20 @@ function applyToolEventGroup(state: TranscriptState, frame: RawFrame, type: stri
     case 'tool_execution_update': {
       const tool = toolOfFrame(state, frame)
       if (tool) {
-        // 累加后立即收口：omp 对同一工具会发大量 update 帧，每帧一段 partialResult。
-        // 不裁就会一路涨到 renderer 的 V8 堆上限（2026-11-17 OOM 定案，见 clampToolText）。
-        tool.output = clampToolText(
-          tool.output + (toolResultText(field(frame, 'partialResult')) || toolResultText(str(frame, 'partialOutput', 'delta', 'chunk', 'output'))),
-        )
+        // omp 的 partialResult 是当前累积全量快照（bash/streaming-output 每次发完整
+        // preview + trace），按覆盖处理；旧键 partialOutput/delta/chunk/output 才是增量。
+        // 全量帧逐帧 += 会重复拼接并把渲染进程拖慢（2026-11-17 OOM 定案，见 clampToolText）。
+        const partial = field(frame, 'partialResult')
+        const full = toolResultText(partial)
+        if (full) {
+          tool.output = clampToolText(full)
+        } else {
+          const delta = toolResultText(str(frame, 'partialOutput', 'delta', 'chunk', 'output'))
+          if (delta) tool.output = clampToolText(tool.output + delta)
+        }
         // 刷新自身活动时刻：存活上界按它判（见 ToolCallView.lastActivityAt）
         tool.lastActivityAt = Date.now()
         // 后台任务结束走同一 toolCallId 的 update 帧（partialResult.details.async 终态）→ 撤标记
-        const partial = field(frame, 'partialResult')
         applyBackgroundJobState(tool, isRecord(partial) ? partial.details : undefined)
       }
       break

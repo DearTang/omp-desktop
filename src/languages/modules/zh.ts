@@ -562,6 +562,9 @@ export default {
       '回合「正常完成」却只有思考、没有正文和工具调用时，自动发一条「继续」，最多 1 次；连续仍无产出则停止并提示。',
     emptyTurnResume: '本轮模型只输出了思考，没有正文和工具调用，已自动发送「继续」（{n}/{max}）。',
     emptyTurnGaveUp: '模型连续只输出思考、没有正文；已自动催促 {n} 次后停止。建议压缩上下文或换模型再试。',
+    /** 空参工具调用提示：模型连续发出参数为空对象的工具调用时的消息流系统行 */
+    emptyToolArgsHint:
+      '模型连续 {n} 次发出参数为空的工具调用（最近一次：{tool}）。这不是工具或桌面端的故障，而是当前模型「{model}」在长上下文下没能生成工具参数，重试通常无效；建议压缩上下文或换一个模型。',
     autoRecoveryStarted: '检测到回合{kind}，正在自动恢复（{attempt}/{max}）。',
     autoRecoveryFirstResponse: '长时间未开始回应',
     autoRecoveryStalled: '长时间无进展',
@@ -3717,8 +3720,8 @@ export default {
     gitBranchNameNoSpace: '分支名不能包含空格',
     gitBranchNameInvalid: '分支名不能以 - 开头，不能包含 ..，不能以 / 或 .lock 结尾',
     gitBranchNameExists: '同名分支已存在',
-    gitBranchOccupied: '该分支已在其他 worktree 中检出，不能重复检出；可先到 worktree 列表移除或换一个分支',
-    gitBranchOccupiedBadge: '占用',
+    gitBranchOccupied: '该分支已在其他 worktree 中检出；选中后会话直接在该工作树中进行',
+    gitBranchOccupiedBadge: '已有工作树',
     gitBranchNewBadge: '新',
     gitWorktreeListTitle: 'Worktree 列表',
     gitWorktreeEmpty: '没有可显示的 worktree',

@@ -38,6 +38,7 @@ import {
 import type { BtwRecordView, ChatMessage, SessionTreeView, TodoPhaseView, TranscriptState } from './transcript'
 import { notifyPetTool } from './pet-bridge'
 import { reportDesktopToolStart } from './desktop-activity'
+import { reportEmptyToolArgs } from './empty-tool-args'
 import { reportUiRequestFrame } from './session-notice'
 import { MESSAGE_UPDATES_MODE, SESSION_EVENT_ALLOWLIST } from './session-events'
 import { stashSessionTodos } from './session-registry'
@@ -1197,6 +1198,10 @@ export class OmpSession {
       void notifyPetTool(startedTool)
       // 桌面操作提示：命中内置技能 pc 的动作，在右下角小窗说明会话与目标
       reportDesktopToolStart(this.tabId, startedTool, frame)
+    }
+    // 模型发出 arguments={} 被校验拒绝、且连续出现时，在会话流里说明真实原因
+    if (frame.type === 'tool_execution_end') {
+      this.safeVoid('emptyToolArgs', () => reportEmptyToolArgs(this, frame))
     }
     if (!mirrored) this.safeVoid('flushSilentRequests', () => this.flushSilentRequests())
     if (frame.type === 'message_end' || frame.type === 'agent_end') this.scheduleStatsRefresh()

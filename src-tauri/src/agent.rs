@@ -346,6 +346,7 @@ fn emit_frame(app: &AppHandle, tab_id: &str, line: &str) {
 /// message_update 帧前缀：omp 的 NDJSON 固定把 type 放首位（实测 10k+ 帧全部命中）。
 /// 前缀不命中时合流自动失效、退化为逐帧直传——失败模式是「没优化」而不是「丢内容」。
 const MESSAGE_UPDATE_PREFIX: &str = "{\"type\":\"message_update\"";
+const TOOL_UPDATE_PREFIX: &str = "{\"type\":\"tool_execution_update\"";
 const RPC_CHUNK_PREFIX: &str = "{\"type\":\"rpc_chunk\"";
 const RPC_CHUNK_BYTES: usize = 256 * 1024;
 const RPC_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -481,7 +482,7 @@ const COALESCE_MAX_INTERVAL_MS: u64 = 2_000;
 /// 被合并丢弃的字节累计到这个量就强制冲刷：限制「UI 看到的内容落后真相」的最大字节差。
 const COALESCE_DROP_CAP_BYTES: usize = 8 * 1024 * 1024;
 
-/// message_update 合流器（stdout 帧路径专用）。
+/// 高频全量帧合流器（stdout 帧路径专用）。
 ///
 /// omp 对每个 assistant 增量事件都**重发整条消息**：实测一场 75 秒的思考流出
 /// 10655 条 message_update、392.5MB 帧字节（约 142 帧/秒、单帧中位 39KB——34KB
@@ -491,10 +492,15 @@ const COALESCE_DROP_CAP_BYTES: usize = 8 * 1024 * 1024;
 /// 界面表现为「此页存在问题 Out of Memory」（2026-10-05 取证定案的 v1.28.0
 /// 夜间崩溃；WebView2 浏览器主进程同帧积压 eval 串滞留 2.7GB 也是同一根源）。
 ///
-/// message_update 携带的 message.content 是**全量**内容（实测单调递增、每帧
-/// 完整覆盖上一帧，前端 applyMessageEvent 亦按权威重建处理），所以连续的
-/// message_update 只保留最新一帧是安全的：丢的只是中间渲染态，不丢内容。
+/// tool_execution_update 同理：omp 的 bash/streaming-output 每次发当前**全量**
+/// preview + trace（每 50ms 一帧，Maven 编译输出下帧可达数百 KB）。逐帧直传会
+/// 填满 GUI 队列，读线程被 `tx.send` 阻塞后不再消费 stdout，omp 写流积压超过
+/// 128MiB spool 上限就 `process.exit(1)`（2026-12-23 实测：恢复会话跑
+/// `mvn compile` 后 7 秒内必退）。按 toolCallId 只保留最新一帧是安全的：
+/// 丢的只是中间渲染态，终态由 tool_execution_end 兜底。
+///
 /// 其余帧类型到达时先冲刷再直传，帧序不乱。
+#[derive(Default)]
 struct MessageUpdateCoalescer {
     /// 扣住中的最新 message_update 原始行（后到覆盖先到）
     pending: Option<String>,
@@ -502,10 +508,45 @@ struct MessageUpdateCoalescer {
     pending_since: Option<Instant>,
     /// 自上次冲刷起被合并丢弃的字节
     dropped_bytes: usize,
+    /// 每个 toolCallId 的最新 tool_execution_update（并行工具互不覆盖）
+    tool_pending: std::collections::HashMap<String, ToolUpdateSlot>,
+}
+
+/// 单个工具的最新 update 帧与其冲刷计时
+struct ToolUpdateSlot {
+    line: String,
+    since: Instant,
+    dropped_bytes: usize,
+}
+
+/// 从 tool_execution_update 帧取 toolCallId。帧是可能上 MB 的大 JSON，整帧反序列化
+/// 得不偿失；字段由 omp 的 JSON.stringify 生成，取不到时归到同一槽位（最坏只是
+/// 并行工具互相覆盖，终态仍由 tool_execution_end 兜底）。
+fn frame_tool_call_id(line: &str) -> &str {
+    const KEY: &str = "\"toolCallId\":";
+    let Some(at) = line.find(KEY) else {
+        return "";
+    };
+    let rest = line[at + KEY.len()..].trim_start();
+    let Some(rest) = rest.strip_prefix('"') else {
+        return "";
+    };
+    let Some(end) = rest.find('"') else {
+        return "";
+    };
+    &rest[..end]
+}
+
+fn coalesce_interval_ms(held_len: usize) -> u64 {
+    (held_len as u64 / 1000).clamp(COALESCE_MIN_INTERVAL_MS, COALESCE_MAX_INTERVAL_MS)
 }
 
 impl MessageUpdateCoalescer {
     fn push(&mut self, line: &str, now: Instant, emit: &mut impl FnMut(&str)) {
+        if line.starts_with(TOOL_UPDATE_PREFIX) {
+            self.push_tool_update(line, now, emit);
+            return;
+        }
         if !line.starts_with(MESSAGE_UPDATE_PREFIX) {
             self.flush(emit);
             emit(line);
@@ -522,13 +563,50 @@ impl MessageUpdateCoalescer {
             }
         }
         let held_len = self.pending.as_ref().map_or(0, String::len);
-        let interval_ms =
-            (held_len as u64 / 1000).clamp(COALESCE_MIN_INTERVAL_MS, COALESCE_MAX_INTERVAL_MS);
         let held_ms = self
             .pending_since
             .map_or(0, |at| now.saturating_duration_since(at).as_millis() as u64);
-        if held_ms >= interval_ms || self.dropped_bytes >= COALESCE_DROP_CAP_BYTES {
+        if held_ms >= coalesce_interval_ms(held_len)
+            || self.dropped_bytes >= COALESCE_DROP_CAP_BYTES
+        {
             self.flush(emit);
+        }
+    }
+
+    fn push_tool_update(&mut self, line: &str, now: Instant, emit: &mut impl FnMut(&str)) {
+        let key = frame_tool_call_id(line).to_string();
+        match self.tool_pending.get_mut(&key) {
+            Some(slot) => {
+                slot.dropped_bytes += slot.line.len();
+                slot.line = line.to_string();
+            }
+            None => {
+                self.tool_pending.insert(
+                    key,
+                    ToolUpdateSlot {
+                        line: line.to_string(),
+                        since: now,
+                        dropped_bytes: 0,
+                    },
+                );
+            }
+        }
+        // 到点的槽位立即冲刷；其余继续扣住等下一帧或终态帧触发
+        let mut ready: Vec<String> = self
+            .tool_pending
+            .iter()
+            .filter_map(|(name, slot)| {
+                let held_ms = now.saturating_duration_since(slot.since).as_millis() as u64;
+                (held_ms >= coalesce_interval_ms(slot.line.len())
+                    || slot.dropped_bytes >= COALESCE_DROP_CAP_BYTES)
+                    .then(|| name.clone())
+            })
+            .collect();
+        ready.sort();
+        for name in ready {
+            if let Some(slot) = self.tool_pending.remove(&name) {
+                emit(&slot.line);
+            }
         }
     }
 
@@ -538,6 +616,13 @@ impl MessageUpdateCoalescer {
         }
         self.pending_since = None;
         self.dropped_bytes = 0;
+        let mut names: Vec<String> = self.tool_pending.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            if let Some(slot) = self.tool_pending.remove(&name) {
+                emit(&slot.line);
+            }
+        }
     }
 }
 
@@ -571,9 +656,10 @@ fn spawn_frame_dispatcher(app: AppHandle, tab_id: String) -> SyncSender<Outgoing
     tx
 }
 
-/// 入队一条投递项。队列满 = GUI 已经卡住：message_update 与 stderr 日志直接丢弃
-/// （前者由合流器保证只保留最新全量帧，最终内容由 message_end 兜底；后者只是诊断
-/// 文本），其余帧阻塞等待——工具卡终态、审批请求这类帧丢了会让界面与引擎分叉。
+/// 入队一条投递项。队列满 = GUI 已经卡住：message_update、tool_execution_update
+/// 与 stderr 日志直接丢弃（前两者由合流器保证只保留最新全量帧，最终内容由
+/// message_end / tool_execution_end 兜底；后者只是诊断文本），其余帧阻塞等待——
+/// 工具卡终态、审批请求这类帧丢了会让界面与引擎分叉。
 fn enqueue_outgoing(tx: &SyncSender<Outgoing>, item: Outgoing) {
     match tx.try_send(item) {
         Ok(()) => {}
@@ -590,7 +676,10 @@ fn enqueue_outgoing(tx: &SyncSender<Outgoing>, item: Outgoing) {
                     None,
                 );
             }
-            Outgoing::Frame(line) if line.starts_with(MESSAGE_UPDATE_PREFIX) => {
+            Outgoing::Frame(line)
+                if line.starts_with(MESSAGE_UPDATE_PREFIX)
+                    || line.starts_with(TOOL_UPDATE_PREFIX) =>
+            {
                 crate::telemetry_v2::record_transport(
                     "frame_drop",
                     "backpressure",
@@ -1355,11 +1444,7 @@ pub(crate) fn start_agent_process(
     let ready_for_telemetry = Arc::new(AtomicBool::new(false));
     let ready_observer = ready_for_telemetry.clone();
     let mut reassembler = RpcChunkReassembler::default();
-    let mut coalescer = MessageUpdateCoalescer {
-        pending: None,
-        pending_since: None,
-        dropped_bytes: 0,
-    };
+    let mut coalescer = MessageUpdateCoalescer::default();
     pipe_lines(
         app.clone(),
         tab_id.clone(),
@@ -1371,14 +1456,17 @@ pub(crate) fn start_agent_process(
             if line.contains("\"type\":\"ready\"") {
                 ready_observer.store(true, Ordering::Relaxed);
             }
-            if let Some(tx) = &frame_tx {
-                coalescer.push(&line, Instant::now(), &mut |l| {
-                    enqueue_outgoing(tx, Outgoing::Frame(l.to_string()))
-                });
-            }
-            if let Some(observer) = &stdout_observer {
-                observer(line);
-            }
+            // 合流后的帧同时喂 GUI 与远程转发：逐帧转发高频全量 update 会让
+            // 远程端每帧加密一遍大 JSON，拖慢读线程（本地无远程连接时是空操作）。
+            let mut emit = |l: &str| {
+                if let Some(tx) = &frame_tx {
+                    enqueue_outgoing(tx, Outgoing::Frame(l.to_string()));
+                }
+                if let Some(observer) = &stdout_observer {
+                    observer(l.to_string());
+                }
+            };
+            coalescer.push(&line, Instant::now(), &mut emit);
         },
     );
     pipe_lines(app.clone(), tab_id.clone(), stderr, {
@@ -1435,10 +1523,11 @@ pub(crate) fn start_agent_process(
                 }
             }
             if removed.is_some() && !is_workflow_actor_tab_id(&watch_tab) {
-                // 先读 CLI 的致命原因：stderr 的早期启动提示会把它淹没。
-                let detail = omp_cli_exit_detail(watch_pid);
-                // 等 stderr 读完后再判启动阶段，避免把尚未消费的 phase 当成未知。
+                // 等 stderr 读完再判启动阶段，避免把尚未消费的 phase 当成未知；
+                // 同时给 omp 日志落盘留一点时间——进程刚退出就立刻读会读到较早的
+                // 非致命错误（如 MCP 启动失败），掩盖真正的退出原因。
                 thread::sleep(Duration::from_millis(200));
+                let detail = omp_cli_exit_detail(watch_pid);
                 let uptime = watch_started.elapsed().as_secs_f64();
                 let startup_phase = crate::telemetry_v2::startup_phase(
                     ready_for_telemetry.load(Ordering::Relaxed),
@@ -1523,6 +1612,11 @@ fn cli_error_detail(text: &str) -> Option<String> {
             return None;
         }
         let message = record.get("message")?.as_str()?;
+        // MCP 服务器启动失败只是非致命日志（会话照常运行），不解释进程为什么退出；
+        // 跳过它，继续往前找真正的致命错误（如 RPC 输出 spool 溢出）。
+        if message == "MCP tool load failed" {
+            return None;
+        }
         let error = record.get("error").and_then(Value::as_str);
         Some(error.map_or_else(
             || message.to_string(),
@@ -1990,11 +2084,7 @@ mod tests {
         let first = mu_line(1024 * 1024);
         let second = first.replace(&"x".repeat(1024), &"y".repeat(1024));
         let mut reassembler = RpcChunkReassembler::default();
-        let mut coalescer = MessageUpdateCoalescer {
-            pending: None,
-            pending_since: None,
-            dropped_bytes: 0,
-        };
+        let mut coalescer = MessageUpdateCoalescer::default();
         let mut out = Vec::new();
         for (seq, line) in [&first, &second].into_iter().enumerate() {
             let bytes = line.as_bytes();
@@ -2204,6 +2294,27 @@ mod tests {
         assert_eq!(cli_error_detail("not json"), None);
     }
 
+    /// MCP 启动失败是非致命日志，不能盖过真正的退出原因
+    #[test]
+    fn cli_exit_detail_skips_mcp_load_failure() {
+        let text = [
+            "{\"level\":\"error\",\"message\":\"RPC output delivery failed\",\"error\":\"Error: RPC output spool limit exceeded\"}",
+            "{\"level\":\"error\",\"message\":\"MCP tool load failed\",\"error\":\"MCP subprocess exited with code 1 before responding\"}",
+            "{\"level\":\"warn\",\"message\":\"Session exit recorded\"}",
+        ]
+        .join("\n");
+        assert_eq!(
+            cli_error_detail(&text).as_deref(),
+            Some("RPC output delivery failed: Error: RPC output spool limit exceeded")
+        );
+        assert_eq!(
+            cli_error_detail(
+                "{\"level\":\"error\",\"message\":\"MCP tool load failed\",\"error\":\"exit 1\"}"
+            ),
+            None
+        );
+    }
+
     #[test]
     fn max_cost_maps_to_cli_and_rejects_invalid_amounts() {
         let mut args = Vec::new();
@@ -2258,11 +2369,7 @@ mod tests {
     /// 时限内连续 message_update：只扣不发，冲刷时只出最新一帧
     #[test]
     fn consecutive_message_updates_collapse_to_latest() {
-        let mut coalescer = MessageUpdateCoalescer {
-            pending: None,
-            pending_since: None,
-            dropped_bytes: 0,
-        };
+        let mut coalescer = MessageUpdateCoalescer::default();
         let mut out: Vec<String> = Vec::new();
         let now = Instant::now();
         coalescer.push(&mu_line(10), now, &mut |l| out.push(l.to_string()));
@@ -2273,14 +2380,54 @@ mod tests {
         assert!(out[0].contains(&"x".repeat(20)), "留下的必须是最新内容");
     }
 
+    /// tool_execution_update 按 toolCallId 分别合流：并行工具互不覆盖，
+    /// 同一工具只留最新全量快照
+    #[test]
+    fn tool_execution_updates_coalesce_per_tool_call() {
+        let tool_line = |id: &str, text: &str| {
+            format!(
+                "{{\"type\":\"tool_execution_update\",\"toolCallId\":\"{id}\",\"toolName\":\"bash\",\"partialResult\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}"
+            )
+        };
+        let mut coalescer = MessageUpdateCoalescer::default();
+        let mut out: Vec<String> = Vec::new();
+        let now = Instant::now();
+        coalescer.push(&tool_line("call-a", "first"), now, &mut |l| {
+            out.push(l.to_string())
+        });
+        coalescer.push(&tool_line("call-a", "second"), now, &mut |l| {
+            out.push(l.to_string())
+        });
+        coalescer.push(&tool_line("call-b", "other"), now, &mut |l| {
+            out.push(l.to_string())
+        });
+        assert!(out.is_empty(), "时限内不得提前冲刷");
+        coalescer.flush(&mut |l| out.push(l.to_string()));
+        assert_eq!(out.len(), 2, "每个工具只留最新一帧");
+        assert!(out.iter().any(|line| line.contains("second")));
+        assert!(out.iter().any(|line| line.contains("other")));
+        assert!(!out.iter().any(|line| line.contains("first")));
+    }
+
+    /// tool_execution_update 超过自适应间隔后冲刷，不无限扣住
+    #[test]
+    fn aged_tool_update_flushes_on_next_frame() {
+        let line = "{\"type\":\"tool_execution_update\",\"toolCallId\":\"call-x\",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":\"progress\"}]}}";
+        let mut coalescer = MessageUpdateCoalescer::default();
+        let mut out: Vec<String> = Vec::new();
+        let first = Instant::now();
+        coalescer.push(line, first, &mut |l| out.push(l.to_string()));
+        assert!(out.is_empty());
+        coalescer.push(line, first + Duration::from_millis(250), &mut |l| {
+            out.push(l.to_string())
+        });
+        assert_eq!(out.len(), 1, "超过 120ms 间隔应冲刷");
+    }
+
     /// 非 message_update 帧到达：先冲掉扣住帧再直传，帧序不乱
     #[test]
     fn non_message_update_frame_flushes_pending_first() {
-        let mut coalescer = MessageUpdateCoalescer {
-            pending: None,
-            pending_since: None,
-            dropped_bytes: 0,
-        };
+        let mut coalescer = MessageUpdateCoalescer::default();
         let mut out: Vec<String> = Vec::new();
         let now = Instant::now();
         coalescer.push(&mu_line(10), now, &mut |l| out.push(l.to_string()));
@@ -2299,11 +2446,7 @@ mod tests {
     /// 时间阈值：超过按帧大小算出的冲刷间隔后，下一条（或时间检查）触发冲刷
     #[test]
     fn age_over_adaptive_interval_flushes() {
-        let mut coalescer = MessageUpdateCoalescer {
-            pending: None,
-            pending_since: None,
-            dropped_bytes: 0,
-        };
+        let mut coalescer = MessageUpdateCoalescer::default();
         let mut out: Vec<String> = Vec::new();
         // 200KB 的帧 → interval = 200ms（在 120~2000 区间内）
         let first = Instant::now();
@@ -2330,11 +2473,7 @@ mod tests {
     /// 字节兜底：被丢弃的量超过 DROP_CAP 立即冲刷，不等到时间阈值
     #[test]
     fn drop_cap_forces_flush() {
-        let mut coalescer = MessageUpdateCoalescer {
-            pending: None,
-            pending_since: None,
-            dropped_bytes: 0,
-        };
+        let mut coalescer = MessageUpdateCoalescer::default();
         let mut out: Vec<String> = Vec::new();
         let now = Instant::now();
         let big = mu_line(4 * 1024 * 1024);
@@ -2349,11 +2488,7 @@ mod tests {
     /// 前缀不匹配（帧形态变化）时直传：合流失效 = 退化为旧行为，不是丢内容
     #[test]
     fn unknown_frame_shape_passes_through() {
-        let mut coalescer = MessageUpdateCoalescer {
-            pending: None,
-            pending_since: None,
-            dropped_bytes: 0,
-        };
+        let mut coalescer = MessageUpdateCoalescer::default();
         let mut out: Vec<String> = Vec::new();
         let now = Instant::now();
         coalescer.push(&mu_line(10), now, &mut |l| out.push(l.to_string()));
@@ -2387,6 +2522,25 @@ mod tests {
             _ => panic!("应先取到 message_end"),
         }
         assert!(rx.try_recv().is_err(), "message_update 不得留在队列里");
+    }
+
+    /// GUI 卡住时 tool_execution_update 同样必须丢弃：它是高频全量大帧，
+    /// 逐帧阻塞读线程会让 omp 的 stdout spool 涨到 128MiB 上限并退出。
+    #[test]
+    fn full_outgoing_queue_drops_tool_update() {
+        let (tx, rx) = sync_channel::<Outgoing>(1);
+        enqueue_outgoing(&tx, Outgoing::Frame("{\"type\":\"message_end\"}".into()));
+        enqueue_outgoing(
+            &tx,
+            Outgoing::Frame(String::from(TOOL_UPDATE_PREFIX) + "}"),
+        );
+        match rx.recv() {
+            Ok(Outgoing::Frame(line)) => {
+                assert!(line.starts_with("{\"type\":\"message_end\""))
+            }
+            _ => panic!("应先取到 message_end"),
+        }
+        assert!(rx.try_recv().is_err(), "tool_execution_update 不得留在队列里");
     }
 
     /// 队列满时非 message_update 帧阻塞等待消费者腾位，顺序不变：

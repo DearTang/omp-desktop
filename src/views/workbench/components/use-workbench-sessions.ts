@@ -43,7 +43,7 @@ import { fetchLiveMcpReloadMinVersion, isLiveMcpReloadSupported } from '@/servic
 import { compareVersions } from '@/services/omp/omp-version'
 import { OMP_CLEAR_CONTEXT_MIN_VERSION, OMP_RELOAD_MIN_VERSION } from '@/config/ompInstall'
 import { onConfigRefreshRequested } from '@/services/omp/config-refresh'
-import { acknowledgeTaskFailure, allSessions, bindTaskSession, claimSessionStart, dropTaskBinding, finishSessionStart, getRenderSession, getSession, getTaskSession, isSessionBusy, isSessionFileLive, killTaskSession, markSessionPlansViewed, registerSession, rekeySessionKeepAlive, removeSession, setUiCarrierPreferred, takeStashedTodos } from '@/services/omp/session-registry'
+import { acknowledgeTaskFailure, allSessions, bindTaskSession, claimSessionStart, dropTaskBinding, finishSessionStart, getRenderSession, getSession, getTaskSession, isSessionBusy, isSessionFileLive, killTaskSession, markSessionPlansViewed, registerSession, rekeySessionKeepAlive, removeSession, setUiCarrierPreferred, setViewedTaskId, takeStashedTodos } from '@/services/omp/session-registry'
 import { formatDateTime, formatNumber } from '@/utils/format'
 import { composerStateKey, discardComposerState } from './composer-extras'
 import { discardSessionUi } from './session-ui-state'
@@ -134,11 +134,13 @@ function buildWorkbenchSessions(options: SessionOptions) {
   })
 
   watch(
-    activeSession,
-    (session) => {
+    [activeSession, activeTaskId],
+    ([session, taskId]) => {
       setUiCarrierPreferred(session)
-      if (activeTaskId.value) markSessionPlansViewed(activeTaskId.value)
-      if (activeTaskId.value) acknowledgeTaskFailure(activeTaskId.value)
+      // 会话提醒据此判定「用户已在对应会话界面」：有任务时才算出正在看，切走/关闭后清空
+      setViewedTaskId(session ? taskId || null : null)
+      if (taskId) markSessionPlansViewed(taskId)
+      if (taskId) acknowledgeTaskFailure(taskId)
     },
     { immediate: true },
   )
@@ -220,6 +222,8 @@ watch(
 /** keep-alive 重新激活：没有指定 task 时回到最近打开的会话（欢迎态 / 新建任务不受影响） */
 onActivated(() => {
   refreshPendingTasks()
+  // 失活期间清掉了「正在看」标记：回到工作台时按当前打开任务恢复（会话提醒据此判当前会话）
+  setViewedTaskId(activeTaskId.value && activeTaskId.value !== 'new' ? activeTaskId.value : null)
   // 失活时被停掉的评估循环在这里恢复（start 幂等，重复调用不会起第二个定时器）
   startAutoCompact()
   // 排队表可能跨组件销毁存活（模块级状态）：恢复时补起轮询，否则这些改动再没人应用
@@ -239,6 +243,8 @@ onActivated(() => {
  * 甚至会对已经不可见的会话触发 compact。
  */
 onDeactivated(() => {
+  // 工作台不可见（切到设置页等）：不再算「正在看该会话」，否则该会话的提醒会被误清
+  setViewedTaskId(null)
   stopAutoCompact()
   // 排队项保留在模块级 pending 表里；只停后台轮询，重新激活时再按表现恢复。
   stopMcpPendingTimer()
@@ -322,6 +328,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  setViewedTaskId(null)
   unlistenMirror?.()
   unlistenMirror = null
   unsubscribeConfigRefresh?.()

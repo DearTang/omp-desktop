@@ -3075,7 +3075,41 @@ describe('工具文本上限（renderer V8 OOM 回归）', () => {
     expect(clamped).toContain('已截断')
   })
 
-  it('流式增量：tool_execution_update 反复累加后 output 仍有界', () => {
+  it('全量快照：tool_execution_update 按覆盖处理，不重复拼接', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('agent_start'))
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 't1', toolName: 'bash', args: { command: 'mvn compile' } }))
+
+    // omp 的 partialResult 是当前累积全量文本：后一帧完整覆盖前一帧
+    applyFrame(state, frame('tool_execution_update', {
+      toolCallId: 't1',
+      partialResult: { content: [{ type: 'text', text: 'line1\nline2' }] },
+    }))
+    applyFrame(state, frame('tool_execution_update', {
+      toolCallId: 't1',
+      partialResult: { content: [{ type: 'text', text: 'line1\nline2\nline3' }] },
+    }))
+
+    const tool = state.messages.at(-1)?.tools.find((item) => item.id === 't1')
+    expect(tool?.output).toBe('line1\nline2\nline3')
+    expect(tool?.output).not.toContain('line1\nline1')
+  })
+
+  it('全量快照超大帧仍裁剪到上限', () => {
+    const state = createTranscriptState()
+    applyFrame(state, frame('agent_start'))
+    applyFrame(state, frame('tool_execution_start', { toolCallId: 't1', toolName: 'bash', args: { command: 'cat huge' } }))
+    applyFrame(state, frame('tool_execution_update', {
+      toolCallId: 't1',
+      partialResult: { content: [{ type: 'text', text: huge(600 * 1024) }] },
+    }))
+
+    const tool = state.messages.at(-1)?.tools.find((item) => item.id === 't1')
+    expect(tool!.output.length).toBeLessThanOrEqual(256 * 1024)
+    expect(tool!.output).toContain('已截断')
+  })
+
+  it('旧键 partialOutput 仍按增量累加（兼容旧帧与 mock）', () => {
     const state = createTranscriptState()
     applyFrame(state, frame('agent_start'))
     applyFrame(state, frame('tool_execution_start', { toolCallId: 't1', toolName: 'bash', args: { command: 'cat huge' } }))
@@ -3083,7 +3117,7 @@ describe('工具文本上限（renderer V8 OOM 回归）', () => {
     // 200 帧 × 4KB 增量 = 800KB，远超 256KB 上限
     const chunk = huge(4 * 1024)
     for (let i = 0; i < 200; i += 1) {
-      applyFrame(state, frame('tool_execution_update', { toolCallId: 't1', partialResult: chunk }))
+      applyFrame(state, frame('tool_execution_update', { toolCallId: 't1', partialOutput: chunk }))
     }
 
     const tool = state.messages.at(-1)?.tools.find((item) => item.id === 't1')

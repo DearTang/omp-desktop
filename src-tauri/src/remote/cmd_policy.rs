@@ -144,6 +144,10 @@ const DENY: &[&str] = &[
     "app_state_save",
     "app_state_migrate_legacy",
     "app_state_release_lock",
+    // 人格、记忆与欢迎草稿可包含本机会话内容，共享数据桥仅桌面本地可用
+    "desktop_transfer_export",
+    "desktop_transfer_import",
+    "desktop_transfer_import_legacy",
     "app_control_settings_get",
     "app_control_settings_set",
     "app_control_ui_resolve",

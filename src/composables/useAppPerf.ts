@@ -43,6 +43,9 @@ const daemonUnits = ref<AppPerfDaemonUnit[]>([])
 const daemonAvailable = ref(false)
 let daemonInFlight = false
 let daemonPolledAt = 0
+/** 连续失败次数与退避截止时刻：探针冷启动超时期间不再每 30 秒 spawn 一次 bun */
+let daemonFailures = 0
+let daemonRetryAt = 0
 
 const snapshot = ref<AppPerfSnapshot | null>(null)
 /** 上一轮请求还没回来时为 true，防止 IPC 变慢时请求堆积 */
@@ -103,9 +106,15 @@ async function pollDaemonUnits(): Promise<void> {
     const next = await ompDaemonUnits()
     daemonUnits.value = next.available ? next.units : []
     daemonAvailable.value = next.available
+    daemonFailures = 0
+    daemonRetryAt = 0
   } catch (error) {
     daemonAvailable.value = false
-    console.warn('[app-perf] daemon 单元读取失败', error)
+    daemonFailures += 1
+    // 连续失败只记首次：内存紧张时探针冷启动会连续超时，每 30 秒一条纯刷屏
+    if (daemonFailures === 1) console.warn('[app-perf] daemon 单元读取失败', error)
+    // 失败退避（最长 4 分钟）：超时还继续 spawn bun 只会加重内存压力
+    daemonRetryAt = Date.now() + DAEMON_POLL_INTERVAL_MS * Math.min(daemonFailures, 4)
   } finally {
     daemonInFlight = false
     daemonPolledAt = Date.now()
@@ -156,7 +165,9 @@ export function useAppPerf() {
       void poll()
       timer = window.setInterval(() => {
         void poll()
-        if (Date.now() - daemonPolledAt >= DAEMON_POLL_INTERVAL_MS) void pollDaemonUnits()
+        if (Date.now() - daemonPolledAt >= DAEMON_POLL_INTERVAL_MS && Date.now() >= daemonRetryAt) {
+          void pollDaemonUnits()
+        }
       }, POLL_INTERVAL_MS)
       void pollDaemonUnits()
     }

@@ -178,6 +178,29 @@ boom: something broke
     const stderr = '[mem0-bridge] recall 注入 4 条\nsome unrelated failure'
     expect(errorLine(stderr)).toBe('some unrelated failure')
   })
+
+  it('MCP 启动失败块不冒充退出原因（非致命日志）', () => {
+    // 实测 omp 19.8.11 因 RPC 输出 spool 溢出 exit(1)，stderr 里只有 obsidian MCP
+    // 的 STARTUP_FAILED 诊断块；整块过滤后回落通用退出文案，而不是显示 MCP 报错
+    const block = [
+      'MCP tool load failed: MCP subprocess exited with code 1 before responding',
+      'obsidian-mcp: error [STARTUP_FAILED]',
+      '',
+      'Problem: Obsidian MCP could not start.',
+      '',
+      'Detected: Another process is modifying this vault. Try again shortly.',
+      '',
+      'Fix:',
+      '  Review the detected error and correct the configured vault or command.',
+      "  Run the same vault configuration with 'doctor' to validate it outside the MCP client.",
+      '',
+      'More help: https://github.com/StevenStavrakis/obsidian-mcp/blob/v2-next/MIGRATING.md#diagnostic-reference',
+    ].join('\n')
+    expect(errorLine(block)).toBe('')
+    expect(fallbackExitDetail(block)).toBe('')
+    // 块前还有真正的错误时保留它
+    expect(errorLine('error: RPC output spool limit exceeded\n' + block)).toBe('RPC output spool limit exceeded')
+  })
 })
 
 describe('restoreFailedModel', () => {

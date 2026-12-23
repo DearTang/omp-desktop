@@ -16,7 +16,7 @@ import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { isMainWindowForeground, useWindowVisible } from '@/composables/useWindowVisible'
 import { alertUnseenWindow } from './done-notice'
 import { desktopActivitySessionTitle } from './desktop-activity'
-import { isPlanAwaitingConfirm, taskIdOfTab, uiCarrierSession } from './session-registry'
+import { isPlanAwaitingConfirm, taskIdOfTab, viewedTaskId } from './session-registry'
 import {
   DONE_NOTICE_DURATION_MS,
   UI_REQUEST_NOTICE_DELAY_MS,
@@ -161,14 +161,27 @@ function reconcile(): void {
   try {
     const desktop = isTauriRuntime()
     const foreground = isMainWindowForeground()
-    const currentTabId = uiCarrierSession.value?.tabId ?? null
+    const visible = useWindowVisible().value
+    const currentTaskId = viewedTaskId.value
+    // 用户正在看的会话：提醒已由会话内 UI 接管，直接从队列移除（视为已处理）。
+    // 只关闭卡片不移除的话，切到别的会话后同一条会被重新弹出来。
+    if (visible && currentTaskId) {
+      const next = sessionNotices.value.filter((notice) => notice.taskId !== currentTaskId)
+      if (next.length !== sessionNotices.value.length) sessionNotices.value = next
+    }
     const keepNotify = new Set<string>()
+    let hasDesktop = false
     for (const notice of sessionNotices.value) {
       const target = noticeTarget({
         desktop,
+        visible,
         foreground,
-        isCurrentSession: currentTabId !== null && notice.tabId === currentTabId,
+        isCurrentSession: currentTaskId !== null && notice.taskId === currentTaskId,
       })
+      if (target === 'desktop') {
+        hasDesktop = true
+        continue
+      }
       if (target !== 'notify') continue
       keepNotify.add(notice.id)
       if (!notifyHandles.has(notice.id)) notifyHandles.set(notice.id, presentNotify(notice))
@@ -179,7 +192,7 @@ function reconcile(): void {
       suppressedCloseIds.add(id)
       handle.close()
     }
-    syncDesktopWindow(desktop && !foreground)
+    syncDesktopWindow(hasDesktop)
   } finally {
     reconciling = false
   }
@@ -194,7 +207,7 @@ export function installSessionNoticePresenter(): void {
   if (installed) return
   installed = true
   const windowVisible = useWindowVisible()
-  watch([sessionNotices, uiCarrierSession, windowVisible], () => reconcile())
+  watch([sessionNotices, viewedTaskId, windowVisible], () => reconcile())
   window.addEventListener('focus', reconcile)
   window.addEventListener('blur', reconcile)
   document.addEventListener('visibilitychange', reconcile)

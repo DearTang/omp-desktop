@@ -25,6 +25,7 @@ mod cross_session;
 mod desktop_activity;
 mod desktop_notice;
 mod desktop_sessions;
+mod desktop_transfer;
 mod engine_caps;
 mod evolution;
 mod file_search;
@@ -88,6 +89,8 @@ mod update_sign;
 mod usage;
 mod visibility;
 mod wallpaper;
+#[cfg(windows)]
+mod webview_health;
 mod window_guard;
 mod window_material;
 mod windows_terminal;
@@ -181,6 +184,9 @@ fn broadcast_quota(app: tauri::AppHandle, payload: serde_json::Value) -> Result<
 pub fn run() {
     // 最早装钩子：build 阶段的 panic 也要留痕
     logging::install_panic_hook();
+    // Chromium 日志：必须早于任何 WebView 创建（WebView2 只在创建环境时读环境变量）
+    #[cfg(windows)]
+    webview_health::enable_chromium_log();
     tauri::Builder::default()
         // 日志最先注册：后续插件/启动流程的日志都能被捕获
         .plugin(logging::build_plugin())
@@ -349,6 +355,12 @@ pub fn run() {
                     Err(error) => log::warn!("models.yml minimax 思考档位修复失败：{error}"),
                 },
             );
+            // WebView 失活自愈（Windows）：浏览器进程崩溃后宿主会变成僵死的空壳，
+            // 看门狗探测到即自动重启，见 webview_health
+            #[cfg(windows)]
+            if let Ok(log_dir) = app.path().app_log_dir() {
+                webview_health::start(app.handle().clone(), log_dir);
+            }
             Ok(())
         })
         .manage(agent::AgentRegistry::default())
@@ -382,6 +394,9 @@ pub fn run() {
                 app_state::app_state_save,
                 app_state::app_state_migrate_legacy,
                 app_state::app_state_release_lock,
+                desktop_transfer::desktop_transfer_export,
+                desktop_transfer::desktop_transfer_import,
+                desktop_transfer::desktop_transfer_import_legacy,
                 app_actions::app_control_settings_get,
                 app_actions::app_control_settings_set,
                 app_actions::app_control_ui_resolve,

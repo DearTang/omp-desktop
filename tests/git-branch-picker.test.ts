@@ -86,6 +86,7 @@ function mountPicker(
     name: string
     isNew: boolean
     isCurrent: boolean
+    worktreePath?: string
   } | null = null,
   promptText = '修侧栏红点',
 ) {
@@ -129,7 +130,7 @@ describe('GitBranchPicker 默认值', () => {
     })
   })
 
-  it('上次选择的分支已被其他 worktree 占用：回退到 main', async () => {
+  it('上次选择的分支已在其他 worktree 检出：仍默认选它并复用该工作树', async () => {
     const store = useOmpProjectsStore()
     store.setProjectBranch('F:/demo', 'master')
     mocks.gitWorktreeList.mockResolvedValue([
@@ -139,10 +140,37 @@ describe('GitBranchPicker 默认值', () => {
     const wrapper = mountPicker()
     await flushPromises()
     expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual({
-      name: 'main',
+      name: 'master',
       isNew: false,
       isCurrent: false,
+      worktreePath: 'C:/Users/x/.omp/wt/master-1',
     })
+  })
+
+  it('点击已在其他 worktree 检出的分支：可选，并带上该工作树路径', async () => {
+    mocks.gitWorktreeList.mockResolvedValue([
+      { path: 'F:/demo', branch: 'feature/current', isMain: true, managed: false, dirty: false, untracked: false },
+      { path: 'C:/Users/x/.omp/wt/master-1', branch: 'master', isMain: false, managed: true, dirty: false, untracked: false },
+    ])
+    const wrapper = mountPicker()
+    await flushPromises()
+    await wrapper.find('.branch-chip').trigger('click')
+    await flushPromises()
+
+    const item = [...document.querySelectorAll<HTMLButtonElement>('.branch-item')].find((button) =>
+      (button.textContent ?? '').includes('master'),
+    )!
+    expect(item.disabled).toBe(false)
+    item.click()
+    await flushPromises()
+
+    expect(wrapper.emitted('update:modelValue')?.at(-1)?.[0]).toEqual({
+      name: 'master',
+      isNew: false,
+      isCurrent: false,
+      worktreePath: 'C:/Users/x/.omp/wt/master-1',
+    })
+    expect(useOmpProjectsStore().projectBranchOf('F:/demo')).toBe('master')
   })
 
   it('非仓库不展示分支列表，选择置空', async () => {
@@ -153,7 +181,7 @@ describe('GitBranchPicker 默认值', () => {
     expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toBeNull()
   })
 
-  it('worktree 被移除后重算占用：释放的分支恢复为默认选择', async () => {
+  it('worktree 被移除后重算：同一分支不再复用（worktreePath 消失）', async () => {
     const store = useOmpProjectsStore()
     store.setProjectBranch('F:/demo', 'master')
     mocks.gitWorktreeList.mockResolvedValue([
@@ -163,9 +191,10 @@ describe('GitBranchPicker 默认值', () => {
     const wrapper = mountPicker()
     await flushPromises()
     expect(wrapper.emitted('update:modelValue')?.at(-1)?.[0]).toEqual({
-      name: 'main',
+      name: 'master',
       isNew: false,
       isCurrent: false,
+      worktreePath: 'C:/Users/x/.omp/wt/master-1',
     })
 
     mocks.gitWorktreeList.mockResolvedValue([
@@ -263,8 +292,30 @@ describe('resolveNewSessionBranch', () => {
         branches: [{ name: 'feature/x', isCurrent: true }],
         currentBranch: 'feature/x',
         stored: '',
-        occupied: ['feature/x'],
+        occupied: [{ name: 'feature/x', path: 'C:/Users/x/.omp/wt/feature-x' }],
       }),
     ).toEqual({ name: 'feature/x', isNew: false, isCurrent: true })
+  })
+
+  it('所有分支都被检出：复用第一个分支的工作树', () => {
+    expect(
+      resolveNewSessionBranch({
+        branches: [
+          { name: 'feature/a', isCurrent: false },
+          { name: 'feature/b', isCurrent: false },
+        ],
+        currentBranch: 'feature/a',
+        stored: '',
+        occupied: [
+          { name: 'feature/a', path: 'C:/Users/x/.omp/wt/a-1' },
+          { name: 'feature/b', path: 'C:/Users/x/.omp/wt/b-1' },
+        ],
+      }),
+    ).toEqual({
+      name: 'feature/a',
+      isNew: false,
+      isCurrent: false,
+      worktreePath: 'C:/Users/x/.omp/wt/a-1',
+    })
   })
 })
