@@ -538,6 +538,12 @@ export default {
     projectDirsRemove: 'Remove',
     projectDirsDuplicate: 'That folder is already in the list',
     projectDirsSaved: 'Saved',
+    projectDirsAddTitle: 'Add extra folder',
+    projectDirsAddConfirm: 'Add folder {path} to the extra folders. It takes effect for new sessions after saving; already open sessions are unaffected and need to be reopened.',
+    projectDirsAddAction: 'Add',
+    projectDirsRemoveTitle: 'Remove extra folder',
+    projectDirsRemoveConfirm: 'Remove folder {path} from the extra folders. Already open sessions are unaffected and need to be reopened.',
+    projectDirsRemoveAction: 'Remove',
     /* ---------- Startup "which session to open?" (abnormal continue + recent sessions, one dialog) ---------- */
     abnormalTitle: 'Open which session?',
     abnormalHint: 'Sessions that ended abnormally are listed first (all checked by default; each one gets a "continue" message when opened). The rest are your recent sessions — opening them sends nothing.',

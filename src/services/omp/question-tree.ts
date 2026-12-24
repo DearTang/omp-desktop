@@ -67,20 +67,34 @@ function matchActiveNodes(
     const targetExact = normalize(node.text)
     if (!targetExact) continue
     const targetSquashed = squash(node.text)
+    // 两侧都有有效时间戳时必须一致：重复提问的正文相同，只按顺序配对会把
+    // 页面里只剩后一次同名提问的情况错配给前一个节点。
+    const timestampCompatible = (index: number): boolean => {
+      if (node.timestamp === undefined || node.timestamp <= 0) return true
+      const messageTimestamp = userMessages[index].timestamp
+      return messageTimestamp === undefined || messageTimestamp <= 0 || messageTimestamp === node.timestamp
+    }
     const findFrom = (start: number, end: number, texts: string[]): number => {
       for (let index = start; index < end; index += 1) {
-        if (!used.has(index) && texts[index] === (texts === exactTexts ? targetExact : targetSquashed)) {
+        if (
+          !used.has(index) &&
+          timestampCompatible(index) &&
+          texts[index] === (texts === exactTexts ? targetExact : targetSquashed)
+        ) {
           return index
         }
       }
       return -1
     }
     const windowEnd = Math.min(userMessages.length, cursor + MATCH_WINDOW)
-    let hit = cursor < userMessages.length && !used.has(cursor) && exactTexts[cursor] === targetExact
+    let hit = cursor < userMessages.length &&
+      !used.has(cursor) &&
+      timestampCompatible(cursor) &&
+      exactTexts[cursor] === targetExact
       ? cursor
       : findFrom(cursor, windowEnd, exactTexts)
     if (hit < 0) hit = findFrom(cursor, windowEnd, squashedTexts)
-    if (hit < 0 && node.timestamp !== undefined) {
+    if (hit < 0 && node.timestamp !== undefined && node.timestamp > 0) {
       // 同会话内树节点与历史消息时间戳同源：只在文本前段仍能对上时按时刻兜底
       // （消息正文可能被字节上限截断）。文本完全不同的条目宁可不配，绝不误跳。
       const head = targetSquashed.slice(0, 12)

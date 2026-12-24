@@ -175,6 +175,38 @@ describe('worktree 源项目配置继承', () => {
   })
 })
 
+describe('resume 会话的项目附加目录', () => {
+  it('恢复历史会话也下发项目附加目录（旧会话 header 没有后来新增的目录）', async () => {
+    const source = 'F:/work/project'
+    const projects = useOmpProjectsStore()
+    projects.setProjectExtraDirs(source, ['G:/tmp'])
+    const start = vi.spyOn(OmpSession.prototype, 'start').mockImplementation(async function (this: OmpSession, options) {
+      this.cwd = options.cwd
+    })
+    vi.spyOn(OmpSession.prototype, 'refreshState').mockResolvedValue(undefined)
+    vi.spyOn(OmpSession.prototype, 'loadHistory').mockResolvedValue(undefined)
+    vi.spyOn(OmpSession.prototype, 'deferStartupRefresh').mockImplementation(() => undefined)
+    const { sessions, wrapper } = mountedSessions(vi.fn(), {
+      projectsStore: projects,
+      tasksStore: { loadTasks: vi.fn().mockResolvedValue(undefined), recordedModelOf: () => '' } as never,
+    })
+
+    await sessions.createSession({
+      taskId: 'resume-task',
+      title: '恢复会话',
+      workspace: source,
+      resumeId: '01a2a60f-0000-7000-8000-000000000000',
+    })
+
+    expect(start).toHaveBeenCalledWith(expect.objectContaining({
+      cwd: source,
+      resume: '01a2a60f-0000-7000-8000-000000000000',
+      extraDirs: ['G:/tmp'],
+    }))
+    wrapper.unmount()
+  })
+})
+
 describe('工作台后台轮询与关闭回收', () => {
   it('失活停表，激活按 pending 表恢复且不丢 pending', async () => {
     let sessions!: WorkbenchSessions

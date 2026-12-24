@@ -12,6 +12,7 @@ import { getRunRecord, isExpired, clearRunningRecord, clearAbnormalMark, isFailu
 import { appWorkingSetBytes } from './memory-pressure'
 import { findPendingPlanId } from './turn-stats'
 import { transcriptTextChars, type TodoPhaseView } from './transcript'
+import { clearMarkdownCaches } from './markdown'
 
 /**
  * 计划任务（todoPhases）按 omp sessionId 的暂存。
@@ -425,6 +426,7 @@ function moveToSnapshot(session: OmpSession): void {
 export function enforceLiveLimit(exclude?: OmpSession): void {
   // 内存闸门：未超阈值时超限也不回收（多开的空闲会话不贵，砍掉只会让用户等重建）
   if (!liveSessionLimitArmed()) return
+  clearMarkdownCaches()
   while (countedLiveSessions() > liveSessionLimit()) {
     let candidate: [string, OmpSession] | undefined
     for (const entry of liveSessions) {

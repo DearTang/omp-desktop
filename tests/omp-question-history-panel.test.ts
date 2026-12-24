@@ -133,11 +133,72 @@ describe('历史问题面板：清单渲染', () => {
     expect(wrapper.findAll('.qh-jump-btn').length).toBe(1)
   })
 
+  it('页面只有后一次同名提问时，前一个同文节点不会误跳到它', async () => {
+    vi.mocked(toast).mockClear()
+    const tree = viewOf(
+      userNode('root', '根提问', true, [
+        {
+          id: 'a1',
+          parentId: 'root',
+          role: 'user',
+          text: '同名问题',
+          timestamp: 1000,
+          children: [],
+          active: true,
+          branchCount: 0,
+        },
+        {
+          id: 'a2',
+          parentId: 'root',
+          role: 'user',
+          text: '同名问题',
+          timestamp: 2000,
+          children: [],
+          active: true,
+          branchCount: 0,
+        },
+      ]),
+    )
+    const loadHistoryAroundPrompt = vi.fn(async () => true)
+    const session = fakeSession(tree, [], {
+      state: {
+        status: { streaming: false, awaitingResponse: false, exited: false },
+        messages: [
+          {
+            id: 'h2',
+            role: 'user',
+            text: '同名问题',
+            timestamp: 2000,
+            thinking: '',
+            tools: [],
+            images: [],
+            streaming: false,
+          },
+        ],
+      },
+      loadHistoryAroundPrompt,
+    })
+    const wrapper = await mountPanel(session)
+    const rows = wrapper.findAll('.qh-row')
+    expect(rows.map((row) => row.find('.qh-text').text())).toEqual(['同名问题', '同名问题', '根提问'])
+    // 第二行是较早的同文节点（a1），它没有配对到 h2，点它不能跳到 a2 的消息上
+    await rows[1].find('.qh-jump-btn').trigger('click')
+    await nextTick()
+    await nextTick()
+
+    expect(loadHistoryAroundPrompt).toHaveBeenCalledWith('同名问题', 1000)
+    expect(wrapper.emitted('jump')).toBeUndefined()
+    expect(vi.mocked(toast)).toHaveBeenCalledWith(
+      i18n.global.t('omp.historyJumpNotFound'),
+      expect.objectContaining({ type: 'warning' }),
+    )
+  })
+
   it('加载并跳转失败：给出可见错误提示并复位的 loading 状态', async () => {
     vi.mocked(toast).mockClear()
     const session = fakeSession(viewOf(userNode('root', '早期提问', true)), [], {
       historyProgress: { value: { loading: false, loaded: 0, total: 0, retained: 0, truncated: true, error: '' } },
-      loadFullHistory: vi.fn(async () => {
+      loadHistoryAroundPrompt: vi.fn(async () => {
         throw new Error('session_busy')
       }),
     })
@@ -156,7 +217,7 @@ describe('历史问题面板：清单渲染', () => {
     vi.mocked(toast).mockClear()
     const session = fakeSession(viewOf(userNode('root', '早期提问', true)), [], {
       historyProgress: { value: { loading: false, loaded: 0, total: 0, retained: 0, truncated: true, error: '' } },
-      loadFullHistory: vi.fn(async () => undefined),
+      loadHistoryAroundPrompt: vi.fn(async () => true),
     })
     const wrapper = await mountPanel(session)
     await wrapper.find('.qh-jump-btn').trigger('click')
@@ -177,7 +238,7 @@ describe('历史问题面板：清单渲染', () => {
         historyTurns: [{ question: '早期提问', timestamp: 1, messageCount: 2, toolCount: 0 }],
       },
       historyProgress: { value: { loading: false, loaded: 0, total: 0, retained: 0, truncated: false, error: '' } },
-      loadFullHistory: vi.fn(async () => undefined),
+      loadHistoryAroundPrompt: vi.fn(async () => true),
     })
     const wrapper = await mountPanel(session)
     await wrapper.find('.qh-jump-btn').trigger('click')

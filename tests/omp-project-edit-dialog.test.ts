@@ -16,16 +16,18 @@ import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/t
 import ElementPlus from 'element-plus'
 import { createPinia, setActivePinia, type Pinia } from 'pinia'
 import { i18n } from '@/languages'
-import { setupMyUII18n } from 'myui'
+import { setupMyUII18n, type ConfirmDialogOptions } from 'myui'
 import WorkbenchSidebar from '@/layouts/WorkbenchSidebar.vue'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { useOmpTasksStore } from '@/stores/modules/omp-tasks'
 import { resetRunLogForTest } from '@/services/omp/session-run-log'
 
-const { openInAppMock, listProjectDirMock } = vi.hoisted(() => ({
+const { openInAppMock, listProjectDirMock, pickFolderMock, confirmDialogMock } = vi.hoisted(() => ({
   openInAppMock: vi.fn<(target: string, path: string) => Promise<void>>(),
   // null = 「这次没拿到」（目录不存在 / 无权限 / 命令被拒），与空数组语义不同
   listProjectDirMock: vi.fn<(cwd: string, dir: string) => Promise<unknown>>(),
+  pickFolderMock: vi.fn<() => Promise<string | null>>(),
+  confirmDialogMock: vi.fn<(options: ConfirmDialogOptions) => Promise<boolean>>(),
 }))
 
 // 只替换两个命令：其余（列表/归档等）继续走 mock 桥接层，避免真实 IPC
@@ -34,6 +36,16 @@ vi.mock('@/api/omp/commands', async (importOriginal) => {
   return {
     ...actual,
     openInApp: (target: string, path: string) => openInAppMock(target, path),
+    pickFolder: () => pickFolderMock(),
+  }
+})
+
+// 附加目录增删前的提示框走 confirmDialog，单独替换以断言提示文案与取消分支
+vi.mock('@/components/MyUI', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/MyUI')>()
+  return {
+    ...actual,
+    confirmDialog: (options: ConfirmDialogOptions) => confirmDialogMock(options),
   }
 })
 
@@ -134,6 +146,10 @@ beforeEach(() => {
   // 默认所有目录都可达
   listProjectDirMock.mockReset()
   listProjectDirMock.mockResolvedValue([])
+  pickFolderMock.mockReset()
+  pickFolderMock.mockResolvedValue(null)
+  confirmDialogMock.mockReset()
+  confirmDialogMock.mockResolvedValue(true)
 })
 
 describe('项目右键菜单：三个入口合成一个', () => {
@@ -371,11 +387,57 @@ describe('「修改项目」弹窗', () => {
     )
     remove!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await flushPromises()
+    expect(confirmDialogMock).toHaveBeenCalledTimes(1)
+    expect(confirmDialogMock.mock.calls[0]![0].message).toContain('F:\\proj1\\docs')
     expect(document.querySelector('.pd-dir-row')).toBeNull()
 
     saveButton()?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await flushPromises()
     expect(useOmpProjectsStore().projectExtraDirsOf(MAIN)).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('移除附加目录时弹窗提示需重开会话生效，取消则保留', async () => {
+    const store = useOmpProjectsStore()
+    store.setProjectExtraDirs(MAIN, ['F:\\proj1\\docs'])
+    seedTasks([{ id: 'a', title: '会话 A', cwd: MAIN, modified: 300 }])
+    confirmDialogMock.mockResolvedValueOnce(false)
+    const wrapper = await mountSidebar()
+
+    await openDialog(wrapper)
+    const remove = [...document.querySelectorAll('.pd-dir-row button')].find(
+      (node) => node.textContent?.trim() === '移除',
+    )
+    remove!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(confirmDialogMock).toHaveBeenCalledTimes(1)
+    expect(confirmDialogMock.mock.calls[0]![0].message).toContain('重开会话')
+    expect(document.querySelector('.pd-dir-row')).not.toBeNull()
+    wrapper.unmount()
+  })
+
+  it('添加附加目录前弹窗提示，确认后才加入草稿、取消则不加', async () => {
+    seedTasks([{ id: 'a', title: '会话 A', cwd: MAIN, modified: 300 }])
+    pickFolderMock.mockResolvedValue('F:\\proj1\\extra')
+    confirmDialogMock.mockResolvedValueOnce(false)
+    const wrapper = await mountSidebar()
+
+    await openDialog(wrapper)
+    const add = [...document.querySelectorAll('.pd-dirs button')].find(
+      (node) => node.textContent?.trim() === '添加目录',
+    )
+    add!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(confirmDialogMock).toHaveBeenCalledTimes(1)
+    expect(confirmDialogMock.mock.calls[0]![0].message).toContain('F:\\proj1\\extra')
+    expect(confirmDialogMock.mock.calls[0]![0].message).toContain('重开会话')
+    expect(document.querySelectorAll('.pd-dir-row')).toHaveLength(0)
+
+    confirmDialogMock.mockResolvedValueOnce(true)
+    add!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(document.querySelectorAll('.pd-dir-row')).toHaveLength(1)
+    expect(document.querySelector('.pd-dir-row')!.textContent).toContain('extra')
     wrapper.unmount()
   })
 })

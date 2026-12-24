@@ -41,13 +41,51 @@ export function isFileChangeTool(name: string): boolean {
   return FILE_CHANGE_TOOL.test(name)
 }
 
+const FILE_CHANGE_ARGS_MAX_CHARS = 8192
+const FILE_CHANGE_PATH_KEYS = ['path', 'file_path', 'filePath', 'filename', 'file'] as const
+
+/** 文件变更账本只保留路径定位所需的参数；整份文件正文/补丁不常驻。 */
+function compactFileChangeArgs(argsText: string): string {
+  if (argsText.length <= FILE_CHANGE_ARGS_MAX_CHARS) return argsText
+  try {
+    const value: unknown = JSON.parse(argsText)
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return ''
+    const args = value as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    for (const key of FILE_CHANGE_PATH_KEYS) {
+      const entry = args[key]
+      if (typeof entry === 'string') out[key] = entry
+    }
+    if (Array.isArray(args.edits)) {
+      out.edits = args.edits.slice(0, 64).map((item) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+        const source = item as Record<string, unknown>
+        const edit: Record<string, unknown> = {}
+        for (const key of ['path', 'file_path', 'filePath']) {
+          const entry = source[key]
+          if (typeof entry === 'string') edit[key] = entry
+        }
+        return edit
+      })
+    }
+    for (const key of ['patch', 'input']) {
+      const entry = args[key]
+      if (typeof entry === 'string') out[key] = entry.slice(0, 4096)
+    }
+    const compact = JSON.stringify(out)
+    return compact.length <= FILE_CHANGE_ARGS_MAX_CHARS ? compact : JSON.stringify({ path: out.path ?? out.file_path ?? out.filePath })
+  } catch {
+    return ''
+  }
+}
+
 function recordFileChange(state: TranscriptState, tool: ToolCallView): void {
   if (!isFileChangeTool(tool.name) || tool.status === 'running') return
   // 账本只留定位与状态，不把完整输出/图片继续钉在内存里。
   const snapshot: ToolCallView = {
     id: tool.id,
     name: tool.name,
-    argsText: tool.argsText,
+    argsText: compactFileChangeArgs(tool.argsText),
     output: '',
     status: tool.status,
     startedAt: tool.startedAt,
@@ -2430,11 +2468,113 @@ function messageTextChars(message: ChatMessage): number {
 
 /**
  * 会话当前占用的文本字符数（见 messageTextChars）。
+ * 文件变更账本与历史骨架同样常驻，必须一起计入预算。
  */
 export function transcriptTextChars(state: TranscriptState): number {
   let total = 0
   for (const message of toRaw(state.messages)) total += messageTextChars(message)
+  for (const change of toRaw(state.fileChanges)) total += change.argsText.length
+  for (const turn of toRaw(state.historyTurns)) total += turn.question.length
   return total
+}
+
+const IMAGE_TOTAL_BUDGET_CHARS = 32 * 1024 * 1024
+
+/** 全会话图片载荷累计上限：从最旧消息开始移出，保留最近可见的图片。 */
+function trimImagesToBudget(state: TranscriptState): void {
+  let total = 0
+  const messages = state.messages
+  for (const message of messages) {
+    for (const image of message.images ?? []) total += image.data.length
+    for (const tool of message.tools) for (const image of tool.images ?? []) total += image.data.length
+  }
+  if (total <= IMAGE_TOTAL_BUDGET_CHARS) return
+  for (const message of messages) {
+    if (total <= IMAGE_TOTAL_BUDGET_CHARS) break
+    for (const image of message.images ?? []) {
+      total -= image.data.length
+      image.data = ''
+    }
+    for (const tool of message.tools) {
+      for (const image of tool.images ?? []) {
+        total -= image.data.length
+        image.data = ''
+      }
+    }
+  }
+}
+
+const OVERSIZED_TEXT_CAP = 256 * 1024
+const OVERSIZED_EARLIER_TEXT_CAP = 4096
+const OVERSIZED_TRUNCATED_MARKER = '\n… [已截断：超出单轮内存预算] …'
+
+function truncateOversizedText(text: string, cap: number): string {
+  if (text.length <= cap) return text
+  const keep = Math.max(0, cap - OVERSIZED_TRUNCATED_MARKER.length)
+  return `${text.slice(0, keep)}${OVERSIZED_TRUNCATED_MARKER}`
+}
+
+/** 单轮自身超预算时的最后防线：保留用户提问与最后助手结论，先丢工具输出/图片/思考。 */
+function shrinkOversizedTurn(state: TranscriptState): void {
+  const messages = state.messages
+  let lastAssistant = -1
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === 'assistant') {
+      lastAssistant = index
+      break
+    }
+  }
+  let total = transcriptTextChars(state)
+  const drop = (chars: number): void => {
+    total -= chars
+  }
+  for (let index = 0; index < messages.length && total > TRANSCRIPT_TEXT_BUDGET; index += 1) {
+    const message = messages[index]
+    if (message.thinking.length > 0) {
+      drop(message.thinking.length)
+      message.thinking = ''
+    }
+    for (const image of message.images ?? []) {
+      drop(image.data.length)
+      image.data = ''
+    }
+    message.images = []
+    for (const tool of message.tools) {
+      if (tool.output.length > 0) {
+        drop(tool.output.length)
+        tool.output = ''
+      }
+      for (const image of tool.images ?? []) {
+        drop(image.data.length)
+        image.data = ''
+      }
+      tool.images = []
+    }
+    if (message.role !== 'user' && index !== lastAssistant && message.text.length > OVERSIZED_EARLIER_TEXT_CAP) {
+      const next = truncateOversizedText(message.text, OVERSIZED_EARLIER_TEXT_CAP)
+      drop(message.text.length - next.length)
+      message.text = next
+    }
+  }
+  for (let index = 0; index < messages.length && total > TRANSCRIPT_TEXT_BUDGET; index += 1) {
+    const message = messages[index]
+    const cap =
+      index === lastAssistant || message.role === 'user'
+        ? OVERSIZED_TEXT_CAP
+        : OVERSIZED_EARLIER_TEXT_CAP
+    if (message.text.length > cap) {
+      const next = truncateOversizedText(message.text, cap)
+      drop(message.text.length - next.length)
+      message.text = next
+    }
+    for (const tool of message.tools) {
+      if (tool.argsText.length > OVERSIZED_EARLIER_TEXT_CAP) {
+        const next = truncateOversizedText(tool.argsText, OVERSIZED_EARLIER_TEXT_CAP)
+        drop(tool.argsText.length - next.length)
+        tool.argsText = next
+      }
+    }
+  }
 }
 
 /**
@@ -2458,6 +2598,7 @@ export function transcriptTextChars(state: TranscriptState): number {
  * 返回被裁掉的消息条数（0 = 没裁）。
  */
 export function enforceTextBudget(state: TranscriptState): number {
+  trimImagesToBudget(state)
   if (transcriptTextChars(state) <= TRANSCRIPT_TEXT_BUDGET) return 0
   // 裁到预算的 80%：留出余量，免得下一帧又触发一次裁剪（裁剪本身也要重建数组）。
   const target = Math.floor(TRANSCRIPT_TEXT_BUDGET * 0.8)
@@ -2481,10 +2622,15 @@ export function enforceTextBudget(state: TranscriptState): number {
     kept += chars
     cut = start
   }
-  // cut = 0 表示「第一轮也得裁」——那等于把会话清空，不做。
-  if (cut <= 0 || cut >= messages.length) return 0
+  // cut = 0 表示「第一轮也得裁」——那等于把会话清空；先对单轮做就地瘦身。
+  if (cut <= 0 || cut >= messages.length) {
+    shrinkOversizedTurn(state)
+    return 0
+  }
   appendHistoryTurns(state, messages.slice(0, cut))
   state.messages = messages.slice(cut)
+  // 最后一轮本身就可能超预算：裁掉旧轮后仍需就地瘦身，否则每帧都会重新触发裁剪。
+  if (transcriptTextChars(state) > TRANSCRIPT_TEXT_BUDGET) shrinkOversizedTurn(state)
   // 留日志：会话被裁是「用户看不到更早的正文了」的可见变化，得有据可查。
   logWarn('transcript', '会话文本超预算，已裁掉最旧的轮次', { removed: cut, chars: transcriptTextChars(state) })
   return cut

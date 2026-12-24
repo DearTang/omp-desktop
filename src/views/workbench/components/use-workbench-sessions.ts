@@ -925,11 +925,12 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
       cliFlags: leanArgs?.cliFlags,
       allowedTools: leanArgs?.allowedTools,
       excludedTools: options.remoteHostId ? undefined : settings.disabledTools,
-      // 项目的附加工作区目录 → omp --add-dir（多根）。只对**新**会话下发：
-      // resume 的历史会话根集由 omp 会话文件自己还原，重复下发会让同名目录
-      // 在 /dirs 里出现两次。worktree 会话的 cwd 本身也在附加目录里（自动登记），
-      // 过滤掉与 cwd 同路径的一项，避免 --cwd 与 --add-dir 重复。
-      extraDirs: options.resumeId || options.remoteHostId
+      // 项目的附加工作区目录 → omp --add-dir（多根）。resume 也要下发：omp 恢复会话时
+      // 从会话文件 header 还原的是**创建时**的根集，后来在项目里新增的目录进不去
+      // （旧会话仍把该目录当项目外）；omp 把 CLI --add-dir 与 header 根集做并集去重，
+      // 重复下发不会在 /dirs 出现两份。worktree 会话的 cwd 本身也在附加目录里（自动
+      // 登记），过滤掉与 cwd 同路径的一项，避免 --cwd 与 --add-dir 重复。
+      extraDirs: options.remoteHostId
         ? undefined
         : projectsStore.projectExtraDirsOf(projectPath).filter((dir) => !sameWorkspacePath(dir, options.workspace)),
       // 项目绑定的专家团（白名单 → Rust 反算 `task.disabledAgents`）。
@@ -964,8 +965,10 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
     // 欢迎态首条消息会在 omp ready 后立刻下发，而此刻 loadHistory 可能还在翻页
     // （长会话数十页、秒级），首条 prompt 的 message_* 帧与历史页交错归并，
     // 用户看到的就是「新会话顶部冒出别的内容」。
-    const initialLoad = Promise.allSettled([
-      session.refreshState().then(async () => {
+    const initialLoad = (async () => {
+      const results: PromiseSettledResult<void>[] = []
+      try {
+        await session.refreshState()
         // 恢复的会话用 omp 里的名称覆盖侧栏标题（新会话保持默认名等首条消息）
         const name = session.state.status.sessionName
         if (name && options.resumeId) {
@@ -978,9 +981,18 @@ async function createSession(options: CreateSessionOptions): Promise<CreatedSess
         // 第一条消息时由 autoNameSession 补命名（pendingUnnamedTitle）
         // 新建会话：把 new-<ts> 临时 taskId 统一成 omp 会话文件 id（见 adoptSessionFileId）
         await adoptSessionFileId(session, openTask, options.taskId)
-      }),
-      session.loadHistory(),
-    ]).then((results) => {
+        results.push({ status: 'fulfilled', value: undefined })
+      } catch (reason) {
+        results.push({ status: 'rejected', reason })
+      }
+      try {
+        await session.loadHistory()
+        results.push({ status: 'fulfilled', value: undefined })
+      } catch (reason) {
+        results.push({ status: 'rejected', reason })
+      }
+      return results
+    })().then((results) => {
       // settle 即表示加载阶段结束；失败不会把会话锁死，进程退出时仍由 exited 负责拦截。
       // 但**不能不看结果**：历史加载失败曾被整段吞掉，用户只看到「刚发的对话不见了」
       // 且没有任何提示。失败要落到会话状态上，由消息流顶部那条提示条展示 + 给重试。

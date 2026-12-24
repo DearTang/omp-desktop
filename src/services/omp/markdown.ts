@@ -6,6 +6,11 @@ import type MarkdownIt from 'markdown-it'
 import type { Token } from 'markdown-it'
 import { escapeHtml } from '@/utils/html'
 
+/** JS 字符串按 UTF-16 码元估算常驻内存（V8 的 one-byte/two-byte 取上界）。 */
+function stringMemoryBytes(text: string): number {
+  return text.length * 2
+}
+
 /**
  * 正文里的「明确路径」识别（点击后在系统文件管理器中打开/定位，双击在
  * 「项目文件」里预览并定位行）。
@@ -210,13 +215,16 @@ async function loadRenderer(): Promise<(text: string) => string> {
       } else {
         html = md.utils.escapeHtml(code)
       }
-      if (highlightCache.size >= HIGHLIGHT_CACHE_LIMIT) evictOldestHighlight()
-      // 字节预算：条目数达标但体积超限时继续淘汰最旧的，直到放得下。
-      while (highlightCacheBytes + key.length + html.length > HIGHLIGHT_CACHE_BYTE_BUDGET) {
-        if (!evictOldestHighlight()) break
+      // 字节预算：按实际常驻内存估算，高亮后的 HTML 膨胀也计入。
+      const incoming = stringMemoryBytes(key) + stringMemoryBytes(html)
+      if (incoming <= HIGHLIGHT_CACHE_BYTE_BUDGET) {
+        if (highlightCache.size >= HIGHLIGHT_CACHE_LIMIT) evictOldestHighlight()
+        while (highlightCacheBytes + incoming > HIGHLIGHT_CACHE_BYTE_BUDGET) {
+          if (!evictOldestHighlight()) break
+        }
+        highlightCache.set(key, html)
+        highlightCacheBytes += incoming
       }
-      highlightCache.set(key, html)
-      highlightCacheBytes += key.length + html.length
       return html
     },
   })
@@ -392,7 +400,7 @@ let highlightCacheBytes = 0
 function evictOldestHighlight(): boolean {
   const oldest = highlightCache.keys().next().value
   if (oldest === undefined) return false
-  highlightCacheBytes -= oldest.length + (highlightCache.get(oldest)?.length ?? 0)
+  highlightCacheBytes -= stringMemoryBytes(oldest) + stringMemoryBytes(highlightCache.get(oldest) ?? '')
   highlightCache.delete(oldest)
   return true
 }
@@ -407,21 +415,42 @@ function evictOldestHighlight(): boolean {
  * 120 条上限下驻留的可能是 120 段接近完整长度的消息（几十 MB），
  * 而且会把真正该复用的历史条目挤掉。按总字符封顶才能真正兜住峰值内存。
  */
-const CACHE_CHAR_BUDGET = 2_000_000
+const CACHE_MEMORY_BUDGET = 8 * 1024 * 1024
 const cache = new Map<string, MarkdownSegment[]>()
-/** 当前已缓存的总字符数（增量维护，淘汰时减去） */
-let cacheChars = 0
+/** 当前已缓存的总内存估算（键 + 切段 HTML/代码，增量维护） */
+let cacheBytes = 0
 
-/** 淘汰最旧的条目直到腾出 `incoming` 字符的空间；整条超预算的直接不入缓存 */
+function segmentsMemoryBytes(segments: readonly MarkdownSegment[]): number {
+  let total = 0
+  for (const segment of segments) {
+    if (segment.kind === 'code') {
+      total += stringMemoryBytes(segment.language) + stringMemoryBytes(segment.label) + stringMemoryBytes(segment.dot)
+      total += stringMemoryBytes(segment.code) + stringMemoryBytes(segment.highlighted)
+    } else {
+      total += stringMemoryBytes(segment.html)
+    }
+  }
+  return total
+}
+
+/** 淘汰最旧的条目直到腾出 `incoming` 字节空间；整条超预算的直接不入缓存 */
 function evictFor(incoming: number): void {
-  if (incoming > CACHE_CHAR_BUDGET) return
-  while (cacheChars + incoming > CACHE_CHAR_BUDGET && cache.size > 0) {
+  if (incoming > CACHE_MEMORY_BUDGET) return
+  while (cacheBytes + incoming > CACHE_MEMORY_BUDGET && cache.size > 0) {
     // Map 保持插入序：先删最早的一条（够用即可，无需精确 LRU）
     const oldest = cache.keys().next().value
     if (oldest === undefined) break
-    cacheChars -= oldest.length
+    cacheBytes -= stringMemoryBytes(oldest) + segmentsMemoryBytes(cache.get(oldest) ?? [])
     cache.delete(oldest)
   }
+}
+
+/** 会话关闭 / 内存压力时释放全局渲染缓存。 */
+export function clearMarkdownCaches(): void {
+  cache.clear()
+  cacheBytes = 0
+  highlightCache.clear()
+  highlightCacheBytes = 0
 }
 
 /** 每 tick 都要用，提到模块级免得反复分配 */
@@ -632,11 +661,12 @@ export async function renderMarkdown(text: string): Promise<MarkdownSegment[]> {
   }
   // 切段结果进缓存：流式期间每 120ms 重渲染一次，重复解析整段 DOM 太贵。
   const segments = splitMarkdown(renderer(text))
-  evictFor(text.length)
+  const incoming = stringMemoryBytes(text) + segmentsMemoryBytes(segments)
+  evictFor(incoming)
   // 整条正文本身就超过预算（大到不值得缓存），直接返回不入缓存
-  if (text.length <= CACHE_CHAR_BUDGET) {
+  if (incoming <= CACHE_MEMORY_BUDGET) {
     cache.set(text, segments)
-    cacheChars += text.length
+    cacheBytes += incoming
   }
   return segments
 }

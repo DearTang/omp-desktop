@@ -124,7 +124,11 @@ export async function mirrorRemoteSession(request: MirrorRequest): Promise<OmpSe
 
   // 初始加载：让桌面视图有内容可看（消息流 + 状态条）。失败不阻断同步——
   // 进程活着，帧仍会实时进来，用户看到的是「历史空 + 实时更新」。
-  const initialLoad = Promise.allSettled([session.refreshState(), session.loadHistory()]).then(() => undefined)
+  const initialLoad = session
+    .refreshState()
+    .catch(() => undefined)
+    .then(() => session.loadHistory().catch(() => undefined))
+    .then(() => undefined)
   session.setInitialLoadPromise(initialLoad)
   void initialLoad.then(() => finishSessionStart(tabId, session))
   // 会话 id 迁移：新会话的 taskId 先按 tabId 登记，omp 铸出文件 id 后换成正式 id

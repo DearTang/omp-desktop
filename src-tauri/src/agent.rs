@@ -3,12 +3,13 @@
 //!
 //! workflow actor 也复用这里的进程生命周期；普通标签仍只通过 `omp-frame` /
 //! `omp-log` / `omp-exit` 与前端通信，带保留前缀的 actor 则额外交给 Rust observer。
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::approval_overlay::OverlayLockExt;
+use crate::frame_store::LargeFrameMeta;
 use crate::lock_util::lock;
 use crate::remote_host::{self, RemoteHost};
 use crate::session_process::{
@@ -215,6 +217,7 @@ pub struct LogEvent {
     pub line: String,
 }
 
+
 #[derive(Serialize, Clone)]
 pub struct ExitEvent {
     #[serde(rename = "tabId")]
@@ -330,7 +333,7 @@ pub fn is_workflow_actor_tab_id(tab_id: &str) -> bool {
     tab_id.starts_with(WORKFLOW_ACTOR_PREFIX)
 }
 
-fn emit_frame(app: &AppHandle, tab_id: &str, line: &str) {
+fn emit_frame(app: &AppHandle, tab_id: &str, line: String) {
     // 只投递给主窗口：omp-frame 是每个流式分片一条的高频事件，
     // 用 emit 广播会让悬浮球/面板/桌宠三个小窗也各自反序列化一遍（它们并不监听）。
     let _ = app.emit_to(
@@ -338,7 +341,7 @@ fn emit_frame(app: &AppHandle, tab_id: &str, line: &str) {
         "omp-frame",
         FrameEvent {
             tab_id: tab_id.to_string(),
-            frame: line.to_string(),
+            frame: line,
         },
     );
 }
@@ -351,14 +354,18 @@ const RPC_CHUNK_PREFIX: &str = "{\"type\":\"rpc_chunk\"";
 const RPC_CHUNK_BYTES: usize = 256 * 1024;
 const RPC_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+const RPC_HALF_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 协议 v2 的大帧在 Rust 合流前重组；否则分片绕过合流，GUI 卡顿时读线程被逐片堵住。
+/// 按声明长度一次分配、分片直接写入目标缓冲区，避免 Vec<Vec<u8>> 再拼一份的 2× 峰值。
 struct RpcChunkReassembler {
     chunk_id: String,
     count: usize,
     byte_length: usize,
     next_index: usize,
-    chunks: Vec<Vec<u8>>,
+    bytes: Vec<u8>,
     received: usize,
+    started_at: Option<Instant>,
 }
 
 impl Default for RpcChunkReassembler {
@@ -368,8 +375,9 @@ impl Default for RpcChunkReassembler {
             count: 0,
             byte_length: 0,
             next_index: 0,
-            chunks: Vec::new(),
+            bytes: Vec::new(),
             received: 0,
+            started_at: None,
         }
     }
 }
@@ -380,18 +388,42 @@ impl RpcChunkReassembler {
         self.count = 0;
         self.byte_length = 0;
         self.next_index = 0;
-        self.chunks.clear();
+        self.bytes.clear();
+        self.bytes.shrink_to_fit();
         self.received = 0;
+        self.started_at = None;
+    }
+
+    fn expire_if_stale(&mut self, now: Instant) -> bool {
+        let stale = self
+            .started_at
+            .is_some_and(|at| now.saturating_duration_since(at) > RPC_HALF_FRAME_TIMEOUT);
+        if stale {
+            log::warn!(
+                "omp rpc_chunk 半帧超时，丢弃残片 chunk={} received={}/{}",
+                self.chunk_id,
+                self.received,
+                self.byte_length
+            );
+            self.clear();
+        }
+        stale
     }
 
     fn push(&mut self, line: &str) -> Option<String> {
+        let now = Instant::now();
+        self.expire_if_stale(now);
         if !line.starts_with(RPC_CHUNK_PREFIX) {
             self.clear();
             return Some(line.to_string());
         }
         let Ok(value) = serde_json::from_str::<Value>(line) else {
+            log::warn!(
+                "omp rpc_chunk 非法 JSON，丢弃残片 len={} pending={}",
+                line.len(),
+                !self.chunk_id.is_empty()
+            );
             self.clear();
-            log::warn!("omp rpc_chunk 非法 JSON，丢弃残片");
             return None;
         };
         let number = |key: &str| value.get(key).and_then(Value::as_u64).map(|n| n as usize);
@@ -402,6 +434,7 @@ impl RpcChunkReassembler {
             number("byteLength"),
             value.get("data").and_then(Value::as_str),
         ) else {
+            log::warn!("omp rpc_chunk 缺字段，丢弃残片 len={}", line.len());
             self.clear();
             return None;
         };
@@ -410,15 +443,22 @@ impl RpcChunkReassembler {
             || count < 2
             || count > RPC_MAX_FRAME_BYTES.div_ceil(RPC_CHUNK_BYTES)
             || index >= count
-            || byte_length < RPC_CHUNK_BYTES
             || byte_length < 1024 * 1024
             || byte_length > RPC_MAX_FRAME_BYTES
         {
+            log::warn!(
+                "omp rpc_chunk 声明非法，丢弃残片 chunk={} index={} count={} byteLength={}",
+                chunk_id,
+                index,
+                count,
+                byte_length
+            );
             self.clear();
             return None;
         }
         use base64::Engine as _;
         let Ok(chunk) = base64::engine::general_purpose::STANDARD.decode(data) else {
+            log::warn!("omp rpc_chunk base64 非法，丢弃残片 chunk={chunk_id}");
             self.clear();
             return None;
         };
@@ -427,40 +467,40 @@ impl RpcChunkReassembler {
             return None;
         }
         if index == 0 {
-            if self.next_index == index && self.chunk_id == chunk_id {
+            if self.next_index == 0 && self.chunk_id == chunk_id && self.started_at.is_some() {
                 return None;
             }
             self.clear();
             self.chunk_id = chunk_id.to_string();
             self.count = count;
             self.byte_length = byte_length;
+            self.bytes = Vec::with_capacity(byte_length);
+            self.started_at = Some(now);
         } else if self.next_index == 0
             || self.chunk_id != chunk_id
             || self.count != count
             || self.byte_length != byte_length
             || self.next_index != index
         {
+            log::warn!("omp rpc_chunk 序列不连续，丢弃残片 chunk={chunk_id} index={index}");
             self.clear();
-            log::warn!("omp rpc_chunk 序列不连续，丢弃残片");
             return None;
         }
         if chunk.len() > byte_length.saturating_sub(self.received) {
             self.clear();
             return None;
         }
+        self.bytes.extend_from_slice(&chunk);
         self.received += chunk.len();
         self.next_index += 1;
-        self.chunks.push(chunk);
         if self.next_index < self.count {
             return None;
         }
-        let mut bytes = Vec::with_capacity(self.received);
-        for chunk in self.chunks.drain(..) {
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = std::mem::take(&mut self.bytes);
         let received = self.received;
+        let expected = self.byte_length;
         self.clear();
-        if received != byte_length {
+        if received != expected {
             log::warn!("omp rpc_chunk 重组长度不符，丢弃残片");
             return None;
         }
@@ -630,72 +670,471 @@ impl MessageUpdateCoalescer {
 enum Outgoing {
     Frame(String),
     Log(String),
+    LargeFrame(LargeFrameMeta),
+    Resync(String),
 }
 
-/// 投递队列容量。合流后 message_update 约 8 帧/秒，512 帧可扛约一分钟的 GUI 卡顿；
-/// 按 39KB 中位帧计，队列内存上限约 20MB。
+impl Outgoing {
+    fn bytes(&self) -> usize {
+        match self {
+            Outgoing::Frame(line) | Outgoing::Log(line) | Outgoing::Resync(line) => line.len(),
+            Outgoing::LargeFrame(meta) => meta.token.len() + meta.frame_type.len() + 64,
+        }
+    }
+}
+
+/// 投递队列的帧数与字节双上限。合流后正常流式帧约 8 帧/秒；512 帧约一分钟卡顿。
+/// 字节上限防止少量超大的终态/工具帧把内存抬高到数百 MB。
 const OUTGOING_QUEUE_CAPACITY: usize = 512;
+const OUTGOING_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+const LARGE_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const SPOOL_SESSION_BYTES: usize = 64 * 1024 * 1024;
+const SPOOL_GLOBAL_BYTES: usize = 256 * 1024 * 1024;
+
+static SPOOL_TOTAL: LazyLock<Mutex<usize>> = LazyLock::new(|| Mutex::new(0));
+
+struct SpoolFile {
+    file: File,
+    path: PathBuf,
+}
+
+struct OutgoingQueueState {
+    items: VecDeque<Outgoing>,
+    bytes: usize,
+    closed: bool,
+    spool: Option<SpoolFile>,
+    spool_written: u64,
+    spool_read: u64,
+    spool_reserved: usize,
+    pending_resync: bool,
+}
+
+struct OutgoingQueue {
+    tab_id: String,
+    state: Mutex<OutgoingQueueState>,
+    ready: Condvar,
+}
+
+impl OutgoingQueue {
+    fn new(tab_id: &str) -> Self {
+        Self {
+            tab_id: tab_id.to_string(),
+            state: Mutex::new(OutgoingQueueState {
+                items: VecDeque::new(),
+                bytes: 0,
+                closed: false,
+                spool: None,
+                spool_written: 0,
+                spool_read: 0,
+                spool_reserved: 0,
+                pending_resync: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn close(&self) {
+        lock(&self.state).closed = true;
+        self.ready.notify_all();
+    }
+}
+
+impl Drop for OutgoingQueue {
+    fn drop(&mut self) {
+        let state = lock(&self.state);
+        if state.spool_reserved > 0 {
+            *lock(&SPOOL_TOTAL) -= state.spool_reserved;
+        }
+        if let Some(spool) = &state.spool {
+            let _ = std::fs::remove_file(&spool.path);
+        }
+    }
+}
+
+struct OutgoingSender {
+    queue: Arc<OutgoingQueue>,
+    producers: Arc<AtomicUsize>,
+}
+
+impl OutgoingSender {
+    fn new(queue: Arc<OutgoingQueue>) -> Self {
+        Self {
+            queue,
+            producers: Arc::new(AtomicUsize::new(1)),
+        }
+    }
+}
+
+impl Clone for OutgoingSender {
+    fn clone(&self) -> Self {
+        self.producers.fetch_add(1, Ordering::Relaxed);
+        Self {
+            queue: Arc::clone(&self.queue),
+            producers: Arc::clone(&self.producers),
+        }
+    }
+}
+
+impl Drop for OutgoingSender {
+    fn drop(&mut self) {
+        if self.producers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.queue.close();
+        }
+    }
+}
+
+fn spool_path_for(tab_id: &str) -> PathBuf {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tab_id.hash(&mut hasher);
+    std::env::temp_dir()
+        .join("ompdesktop-rpc-spool")
+        .join(format!("{:016x}.bin", hasher.finish()))
+}
+
+fn ensure_spool_file(state: &mut OutgoingQueueState, tab_id: &str) -> bool {
+    if state.spool.is_some() {
+        return true;
+    }
+    let path = spool_path_for(tab_id);
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(file) => {
+            state.spool = Some(SpoolFile { file, path });
+            state.spool_written = 0;
+            state.spool_read = 0;
+            true
+        }
+        Err(error) => {
+            log::warn!("创建 RPC 投递暂存文件失败：{error}");
+            false
+        }
+    }
+}
+
+fn reserve_spool(state: &mut OutgoingQueueState, bytes: usize) -> bool {
+    if state.spool_reserved.saturating_add(bytes) > SPOOL_SESSION_BYTES {
+        return false;
+    }
+    let mut total = lock(&SPOOL_TOTAL);
+    if total.saturating_add(bytes) > SPOOL_GLOBAL_BYTES {
+        return false;
+    }
+    *total += bytes;
+    state.spool_reserved += bytes;
+    true
+}
+
+fn release_spool(state: &mut OutgoingQueueState) {
+    if state.spool_reserved > 0 {
+        let mut total = lock(&SPOOL_TOTAL);
+        *total = total.saturating_sub(state.spool_reserved);
+        state.spool_reserved = 0;
+    }
+}
+
+fn reset_spool(state: &mut OutgoingQueueState) {
+    if let Some(spool) = state.spool.as_mut() {
+        let _ = spool.file.set_len(0);
+        let _ = spool.file.seek(SeekFrom::Start(0));
+    }
+    state.spool_written = 0;
+    state.spool_read = 0;
+    release_spool(state);
+}
+
+fn append_spool(state: &mut OutgoingQueueState, tab_id: &str, line: &str) -> bool {
+    if !ensure_spool_file(state, tab_id) || !reserve_spool(state, line.len() + 4) {
+        return false;
+    }
+    let Some(spool) = state.spool.as_mut() else {
+        return false;
+    };
+    let write_result = (|| -> std::io::Result<()> {
+        spool.file.seek(SeekFrom::End(0))?;
+        spool
+            .file
+            .write_all(&(line.len() as u32).to_le_bytes())?;
+        spool.file.write_all(line.as_bytes())?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        if let Some(spool) = state.spool.take() {
+            let _ = std::fs::remove_file(&spool.path);
+        }
+        reset_spool(state);
+        return false;
+    }
+    state.spool_written += line.len() as u64 + 4;
+    true
+}
+
+fn read_spool_frame(state: &mut OutgoingQueueState) -> Option<String> {
+    if state.spool_read + 4 > state.spool_written {
+        return None;
+    }
+    let spool = state.spool.as_mut()?;
+    let mut len_buf = [0u8; 4];
+    spool
+        .file
+        .seek(SeekFrom::Start(state.spool_read))
+        .ok()?;
+    spool.file.read_exact(&mut len_buf).ok()?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > RPC_MAX_FRAME_BYTES || state.spool_read + 4 + len as u64 > state.spool_written {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    spool.file.read_exact(&mut buf).ok()?;
+    state.spool_read += 4 + len as u64;
+    String::from_utf8(buf).ok()
+}
+
+fn large_frame_envelope(meta: &LargeFrameMeta) -> String {
+    serde_json::json!({
+        "type": "__omp_large_frame",
+        "token": meta.token,
+        "frameType": meta.frame_type,
+        "byteLength": meta.byte_length,
+    })
+    .to_string()
+}
+
+fn emit_large_frame(app: &AppHandle, tab_id: &str, meta: &LargeFrameMeta) {
+    // 走 omp-frame 控制信封，远程转发只认既有通道，无需新增协议。
+    emit_frame(app, tab_id, large_frame_envelope(meta));
+}
+
+fn emit_resync(app: &AppHandle, tab_id: &str, reason: &str) {
+    log::warn!("RPC 投递暂存配额耗尽，标记需重同步 tab={tab_id} reason={reason}");
+    let line = serde_json::json!({
+        "type": "__omp_resync",
+        "reason": reason,
+    })
+    .to_string();
+    emit_frame(app, tab_id, line);
+}
 
 /// 起一个 GUI 投递线程并返回入队端。
 ///
-/// 为什么必须解耦：`app.emit_to` 要拿 Tauri 的 webview 读锁与 JS 监听表锁，主线程
-/// 卡住（大会话重建、WebView2 脚本积压）时，读线程会跟着停在 emit 上，不再消费
-/// omp 的 stdout。omp 的 RPC 输出在写流 backpressure 时转存磁盘，未投递字节超过
-/// 128MiB 就 `process.exit(1)`——界面表现为「会话进程已退出（code 1）」，且 stderr
-/// 里没有任何错误可展示（2026-12-09 实测：同一会话恢复后 46–58 秒内必退）。
-fn spawn_frame_dispatcher(app: AppHandle, tab_id: String) -> SyncSender<Outgoing> {
-    let (tx, rx) = sync_channel::<Outgoing>(OUTGOING_QUEUE_CAPACITY);
+/// 读线程只做内存/磁盘入队，永不等待 WebView。界面卡顿时：
+/// - 可重建的 update/日志按预算丢弃；
+/// - 关键帧超过内存预算写暂存文件（单会话 64MiB、全局 256MiB）；
+/// - 单帧超过 8MiB 写大帧文件，只投小信封；
+/// - 配额耗尽继续排空 stdout，并通知前端从会话文件重新同步。
+fn spawn_frame_dispatcher(app: AppHandle, tab_id: String) -> OutgoingSender {
+    let queue = Arc::new(OutgoingQueue::new(&tab_id));
+    let sender = OutgoingSender::new(Arc::clone(&queue));
     thread::spawn(move || {
-        for item in rx {
+        loop {
+            let item = {
+                let mut state = lock(&queue.state);
+                loop {
+                    if let Some(item) = state.items.pop_front() {
+                        state.bytes = state.bytes.saturating_sub(item.bytes());
+                        break Some(item);
+                    }
+                    if state.pending_resync && state.spool_read >= state.spool_written {
+                        state.pending_resync = false;
+                        break Some(Outgoing::Resync("spool_quota_exhausted".into()));
+                    }
+                    if state.spool_read < state.spool_written {
+                        match read_spool_frame(&mut state) {
+                            Some(line) => break Some(Outgoing::Frame(line)),
+                            None => {
+                                reset_spool(&mut state);
+                                state.pending_resync = true;
+                            }
+                        }
+                    }
+                    if state.spool_read >= state.spool_written && state.spool_reserved > 0 {
+                        reset_spool(&mut state);
+                    }
+                    if state.closed {
+                        break None;
+                    }
+                    state = queue.ready.wait(state).unwrap();
+                }
+            };
             match item {
-                Outgoing::Frame(line) => emit_frame(&app, &tab_id, &line),
-                Outgoing::Log(line) => emit_log(&app, &tab_id, &line),
+                Some(Outgoing::Frame(line)) => emit_frame(&app, &tab_id, line),
+                Some(Outgoing::Log(line)) => emit_log(&app, &tab_id, &line),
+                Some(Outgoing::LargeFrame(meta)) => emit_large_frame(&app, &tab_id, &meta),
+                Some(Outgoing::Resync(reason)) => emit_resync(&app, &tab_id, &reason),
+                None => break,
             }
         }
+        queue.close();
     });
-    tx
+    sender
 }
 
-/// 入队一条投递项。队列满 = GUI 已经卡住：message_update、tool_execution_update
-/// 与 stderr 日志直接丢弃（前两者由合流器保证只保留最新全量帧，最终内容由
-/// message_end / tool_execution_end 兜底；后者只是诊断文本），其余帧阻塞等待——
-/// 工具卡终态、审批请求这类帧丢了会让界面与引擎分叉。
-fn enqueue_outgoing(tx: &SyncSender<Outgoing>, item: Outgoing) {
-    match tx.try_send(item) {
-        Ok(()) => {}
-        Err(TrySendError::Full(item)) => match item {
-            Outgoing::Log(_) => {
-                crate::telemetry_v2::record_transport(
-                    "queue_drop",
-                    "capacity",
-                    0,
-                    OUTGOING_QUEUE_CAPACITY + 1,
-                    true,
-                    None,
-                    Some(1),
-                    None,
-                );
+fn spool_pending(state: &OutgoingQueueState) -> bool {
+    state.spool_read < state.spool_written
+}
+
+fn push_control(state: &mut OutgoingQueueState, item: Outgoing) {
+    state.bytes += item.bytes();
+    state.items.push_back(item);
+}
+
+fn drop_telemetry(kind: &str, reason: &str, bytes: usize) {
+    crate::telemetry_v2::record_transport(
+        kind,
+        reason,
+        bytes,
+        OUTGOING_QUEUE_CAPACITY,
+        true,
+        None,
+        Some(1),
+        Some(bytes as u64),
+    );
+}
+
+/// 入队一条投递项；此函数不阻塞读线程。
+fn enqueue_outgoing(sender: &OutgoingSender, item: Outgoing) {
+    let queue = &sender.queue;
+    match item {
+        Outgoing::Log(line) => {
+            let mut state = lock(&queue.state);
+            if state.closed {
+                return;
             }
-            Outgoing::Frame(line)
-                if line.starts_with(MESSAGE_UPDATE_PREFIX)
-                    || line.starts_with(TOOL_UPDATE_PREFIX) =>
+            if spool_pending(&state)
+                || state.items.len() >= OUTGOING_QUEUE_CAPACITY
+                || state.bytes.saturating_add(line.len()) > OUTGOING_QUEUE_BYTES
             {
-                crate::telemetry_v2::record_transport(
-                    "frame_drop",
-                    "backpressure",
-                    line.len(),
-                    OUTGOING_QUEUE_CAPACITY + 1,
-                    true,
-                    None,
-                    Some(1),
-                    Some(line.len() as u64),
-                );
+                drop_telemetry("queue_drop", "capacity", line.len());
+                return;
             }
-            other => {
-                let _ = tx.send(other);
+            state.bytes += line.len();
+            state.items.push_back(Outgoing::Log(line));
+            queue.ready.notify_one();
+        }
+        Outgoing::Frame(line) => {
+            let is_update = line.starts_with(MESSAGE_UPDATE_PREFIX)
+                || line.starts_with(TOOL_UPDATE_PREFIX);
+            if is_update {
+                let mut state = lock(&queue.state);
+                if state.closed {
+                    return;
+                }
+                if spool_pending(&state)
+                    || state.items.len() >= OUTGOING_QUEUE_CAPACITY
+                    || state.bytes.saturating_add(line.len()) > OUTGOING_QUEUE_BYTES
+                    || line.len() > LARGE_FRAME_BYTES
+                {
+                    drop_telemetry("frame_drop", "backpressure", line.len());
+                    return;
+                }
+                state.bytes += line.len();
+                state.items.push_back(Outgoing::Frame(line));
+                queue.ready.notify_one();
+                return;
             }
-        },
-        Err(TrySendError::Disconnected(_)) => {}
+            if line.len() > LARGE_FRAME_BYTES {
+                match crate::frame_store::spill(&line) {
+                    Ok(meta) => {
+                        let mut state = lock(&queue.state);
+                        if state.closed {
+                            crate::frame_store::discard(&meta.token);
+                            return;
+                        }
+                        if spool_pending(&state) {
+                            let envelope = large_frame_envelope(&meta);
+                            if append_spool(&mut state, &queue.tab_id, &envelope) {
+                                queue.ready.notify_one();
+                                return;
+                            }
+                            crate::frame_store::discard(&meta.token);
+                            drop_telemetry("frame_drop", "spool_quota", line.len());
+                            state.pending_resync = true;
+                            queue.ready.notify_one();
+                            return;
+                        }
+                        push_control(&mut state, Outgoing::LargeFrame(meta));
+                        queue.ready.notify_one();
+                    }
+                    Err(error) => {
+                        log::warn!("大帧落盘失败，改为标记重同步：{error}");
+                        let mut state = lock(&queue.state);
+                        state.pending_resync = true;
+                        queue.ready.notify_one();
+                    }
+                }
+                return;
+            }
+            let mut state = lock(&queue.state);
+            if state.closed {
+                return;
+            }
+            if spool_pending(&state) {
+                if append_spool(&mut state, &queue.tab_id, &line) {
+                    queue.ready.notify_one();
+                    return;
+                }
+                drop_telemetry("frame_drop", "spool_quota", line.len());
+                state.pending_resync = true;
+                queue.ready.notify_one();
+                return;
+            }
+            if state.items.len() < OUTGOING_QUEUE_CAPACITY
+                && state.bytes.saturating_add(line.len()) <= OUTGOING_QUEUE_BYTES
+            {
+                state.bytes += line.len();
+                state.items.push_back(Outgoing::Frame(line));
+                queue.ready.notify_one();
+                return;
+            }
+            if append_spool(&mut state, &queue.tab_id, &line) {
+                queue.ready.notify_one();
+                return;
+            }
+            drop_telemetry("frame_drop", "spool_quota", line.len());
+            state.pending_resync = true;
+            queue.ready.notify_one();
+        }
+        Outgoing::LargeFrame(meta) => {
+            let mut state = lock(&queue.state);
+            if state.closed {
+                crate::frame_store::discard(&meta.token);
+                return;
+            }
+            if spool_pending(&state) {
+                let envelope = large_frame_envelope(&meta);
+                if append_spool(&mut state, &queue.tab_id, &envelope) {
+                    queue.ready.notify_one();
+                    return;
+                }
+                crate::frame_store::discard(&meta.token);
+                drop_telemetry("frame_drop", "spool_quota", meta.byte_length);
+                state.pending_resync = true;
+                queue.ready.notify_one();
+                return;
+            }
+            push_control(&mut state, Outgoing::LargeFrame(meta));
+            queue.ready.notify_one();
+        }
+        Outgoing::Resync(reason) => {
+            let mut state = lock(&queue.state);
+            if state.closed {
+                return;
+            }
+            state.pending_resync = true;
+            let _ = reason;
+            queue.ready.notify_one();
+        }
     }
 }
 
@@ -2238,10 +2677,18 @@ mod tests {
         );
     }
 
+    fn test_sender() -> OutgoingSender {
+        static TEST_QUEUE_SEQ: AtomicUsize = AtomicUsize::new(1);
+        let seq = TEST_QUEUE_SEQ.fetch_add(1, Ordering::Relaxed);
+        OutgoingSender::new(Arc::new(OutgoingQueue::new(&format!("test-queue-{seq}"))))
+    }
+
     #[test]
     fn full_queue_drops_reassembled_message_update_without_blocking() {
-        let (tx, rx) = sync_channel::<Outgoing>(1);
-        enqueue_outgoing(&tx, Outgoing::Frame("{\"type\":\"message_end\"}".into()));
+        let sender = test_sender();
+        for _ in 0..OUTGOING_QUEUE_CAPACITY {
+            enqueue_outgoing(&sender, Outgoing::Frame("{\"type\":\"noop\"}".into()));
+        }
         let logical = mu_line(1024 * 1024);
         let bytes = logical.as_bytes();
         let count = bytes.len().div_ceil(RPC_CHUNK_BYTES);
@@ -2255,16 +2702,15 @@ mod tests {
                 &bytes[index * RPC_CHUNK_BYTES..((index + 1) * RPC_CHUNK_BYTES).min(bytes.len())],
             );
             if let Some(line) = reassembler.push(&chunk) {
-                enqueue_outgoing(&tx, Outgoing::Frame(line));
+                enqueue_outgoing(&sender, Outgoing::Frame(line));
             }
         }
-        assert!(
-            matches!(rx.try_recv(), Ok(Outgoing::Frame(line)) if line == "{\"type\":\"message_end\"}")
-        );
-        assert!(
-            rx.try_recv().is_err(),
-            "重组后的大帧也必须遵守 message_update 丢弃策略"
-        );
+        let state = lock(&sender.queue.state);
+        assert_eq!(state.items.len(), OUTGOING_QUEUE_CAPACITY);
+        assert!(state
+            .items
+            .iter()
+            .all(|item| !matches!(item, Outgoing::Frame(line) if line.starts_with(MESSAGE_UPDATE_PREFIX))));
     }
 
     #[test]
@@ -2509,71 +2955,200 @@ mod tests {
     /// 读线程一停，omp 的 RPC 输出 spool 就会涨到 128MiB 上限并杀掉会话。
     #[test]
     fn full_outgoing_queue_drops_message_update() {
-        let (tx, rx) = sync_channel::<Outgoing>(1);
-        enqueue_outgoing(&tx, Outgoing::Frame("{\"type\":\"message_end\"}".into()));
+        let sender = test_sender();
+        for _ in 0..OUTGOING_QUEUE_CAPACITY {
+            enqueue_outgoing(&sender, Outgoing::Frame("{\"type\":\"noop\"}".into()));
+        }
         enqueue_outgoing(
-            &tx,
+            &sender,
             Outgoing::Frame(String::from(MESSAGE_UPDATE_PREFIX) + "}"),
         );
-        match rx.recv() {
-            Ok(Outgoing::Frame(line)) => {
-                assert!(line.starts_with("{\"type\":\"message_end\""))
-            }
-            _ => panic!("应先取到 message_end"),
-        }
-        assert!(rx.try_recv().is_err(), "message_update 不得留在队列里");
+        let state = lock(&sender.queue.state);
+        assert_eq!(state.items.len(), OUTGOING_QUEUE_CAPACITY);
+        assert!(state
+            .items
+            .iter()
+            .all(|item| !matches!(item, Outgoing::Frame(line) if line.starts_with(MESSAGE_UPDATE_PREFIX))));
     }
 
     /// GUI 卡住时 tool_execution_update 同样必须丢弃：它是高频全量大帧，
     /// 逐帧阻塞读线程会让 omp 的 stdout spool 涨到 128MiB 上限并退出。
     #[test]
     fn full_outgoing_queue_drops_tool_update() {
-        let (tx, rx) = sync_channel::<Outgoing>(1);
-        enqueue_outgoing(&tx, Outgoing::Frame("{\"type\":\"message_end\"}".into()));
+        let sender = test_sender();
+        for _ in 0..OUTGOING_QUEUE_CAPACITY {
+            enqueue_outgoing(&sender, Outgoing::Frame("{\"type\":\"noop\"}".into()));
+        }
         enqueue_outgoing(
-            &tx,
+            &sender,
             Outgoing::Frame(String::from(TOOL_UPDATE_PREFIX) + "}"),
         );
-        match rx.recv() {
-            Ok(Outgoing::Frame(line)) => {
-                assert!(line.starts_with("{\"type\":\"message_end\""))
-            }
-            _ => panic!("应先取到 message_end"),
-        }
-        assert!(rx.try_recv().is_err(), "tool_execution_update 不得留在队列里");
+        let state = lock(&sender.queue.state);
+        assert_eq!(state.items.len(), OUTGOING_QUEUE_CAPACITY);
+        assert!(state
+            .items
+            .iter()
+            .all(|item| !matches!(item, Outgoing::Frame(line) if line.starts_with(TOOL_UPDATE_PREFIX))));
     }
 
-    /// 队列满时非 message_update 帧阻塞等待消费者腾位，顺序不变：
-    /// 工具终态 / 审批请求这类帧丢了会让界面与引擎分叉。
+    /// 队列满时关键帧不阻塞读线程，而是落到会话暂存文件，消费后再读出。
     #[test]
-    fn full_outgoing_queue_blocks_other_frames_until_consumed() {
-        let (tx, rx) = sync_channel::<Outgoing>(1);
-        enqueue_outgoing(&tx, Outgoing::Frame("first".into()));
-        let writer = {
-            let tx = tx.clone();
-            thread::spawn(move || enqueue_outgoing(&tx, Outgoing::Frame("second".into())))
-        };
-        match rx.recv() {
-            Ok(Outgoing::Frame(line)) => assert_eq!(line, "first"),
-            _ => panic!("应先取到 first"),
+    fn full_outgoing_queue_spools_critical_frames_without_blocking() {
+        let sender = test_sender();
+        for _ in 0..OUTGOING_QUEUE_CAPACITY {
+            enqueue_outgoing(&sender, Outgoing::Frame("{\"type\":\"noop\"}".into()));
         }
-        writer.join().unwrap();
-        match rx.recv() {
-            Ok(Outgoing::Frame(line)) => assert_eq!(line, "second"),
-            _ => panic!("second 应在队列中"),
+        enqueue_outgoing(&sender, Outgoing::Frame("{\"type\":\"message_end\"}".into()));
+        let mut state = lock(&sender.queue.state);
+        assert_eq!(state.items.len(), OUTGOING_QUEUE_CAPACITY);
+        assert!(state.spool_written > 0, "关键帧应写入暂存文件");
+        state.items.clear();
+        state.bytes = 0;
+        let line = read_spool_frame(&mut state).expect("spool frame");
+        assert_eq!(line, "{\"type\":\"message_end\"}");
+        reset_spool(&mut state);
+    }
+
+    /// 暂存文件里有未读帧时，新关键帧必须继续追加到暂存尾部，
+    /// 不能因为内存队列刚腾出位置就插队到旧帧前面。
+    #[test]
+    fn spooled_frames_stay_ordered_when_queue_has_room() {
+        let sender = test_sender();
+        for _ in 0..OUTGOING_QUEUE_CAPACITY {
+            enqueue_outgoing(&sender, Outgoing::Frame("{\"type\":\"noop\"}".into()));
         }
+        enqueue_outgoing(
+            &sender,
+            Outgoing::Frame("{\"type\":\"message_end\",\"n\":1}".into()),
+        );
+        {
+            let mut state = lock(&sender.queue.state);
+            state.items.clear();
+            state.bytes = 0;
+        }
+        enqueue_outgoing(
+            &sender,
+            Outgoing::Frame("{\"type\":\"message_end\",\"n\":2}".into()),
+        );
+        let mut state = lock(&sender.queue.state);
+        assert!(
+            state.items.is_empty(),
+            "spool 未读完时新关键帧不能越过旧帧进内存队列"
+        );
+        assert_eq!(
+            read_spool_frame(&mut state).as_deref(),
+            Some("{\"type\":\"message_end\",\"n\":1}")
+        );
+        assert_eq!(
+            read_spool_frame(&mut state).as_deref(),
+            Some("{\"type\":\"message_end\",\"n\":2}")
+        );
+        reset_spool(&mut state);
+    }
+
+    #[test]
+    fn closed_queue_discards_spilled_large_frame() {
+        let _guard = lock(&crate::frame_store::TEST_LOCK);
+        let line = "{\"type\":\"message_end\",\"payload\":\"".to_string()
+            + &"x".repeat(LARGE_FRAME_BYTES)
+            + "\"}";
+        let meta = crate::frame_store::spill(&line).expect("spill");
+        let sender = test_sender();
+        sender.queue.close();
+        enqueue_outgoing(&sender, Outgoing::LargeFrame(meta.clone()));
+        assert!(
+            crate::frame_store::read_chunk(&meta.token, 0, None).is_err(),
+            "队列关闭后大帧应被丢弃并归还配额"
+        );
     }
 
     /// stderr 日志在队列满时直接丢弃：诊断文本不能反过来堵住读线程。
     #[test]
     fn full_outgoing_queue_drops_logs() {
-        let (tx, rx) = sync_channel::<Outgoing>(1);
-        enqueue_outgoing(&tx, Outgoing::Log("keep".into()));
-        enqueue_outgoing(&tx, Outgoing::Log("drop".into()));
-        match rx.recv() {
-            Ok(Outgoing::Log(line)) => assert_eq!(line, "keep"),
-            _ => panic!("应先取到 keep"),
+        let sender = test_sender();
+        for _ in 0..OUTGOING_QUEUE_CAPACITY {
+            enqueue_outgoing(&sender, Outgoing::Frame("{\"type\":\"noop\"}".into()));
         }
-        assert!(rx.try_recv().is_err());
+        enqueue_outgoing(&sender, Outgoing::Log("drop".into()));
+        let state = lock(&sender.queue.state);
+        assert_eq!(state.items.len(), OUTGOING_QUEUE_CAPACITY);
+        assert!(state
+            .items
+            .iter()
+            .all(|item| !matches!(item, Outgoing::Log(line) if line == "drop")));
+    }
+
+    /// 暂存配额耗尽时标记重同步，而不是阻塞读线程或让 omp 退出。
+    #[test]
+    fn spool_quota_exhaustion_marks_resync() {
+        let sender = test_sender();
+        for _ in 0..OUTGOING_QUEUE_CAPACITY {
+            enqueue_outgoing(&sender, Outgoing::Frame("{\"type\":\"noop\"}".into()));
+        }
+        {
+            let mut state = lock(&sender.queue.state);
+            state.spool_reserved = SPOOL_SESSION_BYTES;
+            *lock(&SPOOL_TOTAL) += SPOOL_SESSION_BYTES;
+        }
+        enqueue_outgoing(&sender, Outgoing::Frame("{\"type\":\"message_end\"}".into()));
+        let state = lock(&sender.queue.state);
+        assert!(state.pending_resync, "配额耗尽应标记重同步");
+        assert_eq!(state.spool_written, 0);
+    }
+
+    /// 暂存写失败后必须清掉旧的读写偏移：否则下一次暂存从旧偏移读，
+    /// 新写入的帧会被当成损坏数据丢弃。
+    #[test]
+    fn append_spool_write_failure_resets_offsets() {
+        let _guard = lock(&crate::frame_store::TEST_LOCK);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "ompdesktop-spool-failure-{}-{nanos}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"seed").unwrap();
+        let file = OpenOptions::new().read(true).open(&path).unwrap();
+        let queue = OutgoingQueue::new("append-spool-failure");
+        let mut state = lock(&queue.state);
+        state.spool = Some(SpoolFile {
+            file,
+            path: path.clone(),
+        });
+        state.spool_written = 100;
+        state.spool_read = 100;
+
+        assert!(!append_spool(
+            &mut state,
+            "append-spool-failure",
+            "{\"type\":\"message_end\"}"
+        ));
+        assert!(state.spool.is_none());
+        assert_eq!(state.spool_written, 0);
+        assert_eq!(state.spool_read, 0);
+        assert_eq!(state.spool_reserved, 0);
+
+        drop(state);
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 半帧超过时限后在下一次输入时回收，避免残缺大帧长期占内存。
+    #[test]
+    fn stale_half_frame_is_reclaimed() {
+        let mut reassembler = RpcChunkReassembler::default();
+        reassembler.bytes = Vec::with_capacity(1024 * 1024);
+        reassembler.bytes.extend_from_slice(b"partial");
+        reassembler.chunk_id = "stale".into();
+        reassembler.count = 2;
+        reassembler.byte_length = 1024 * 1024;
+        reassembler.next_index = 1;
+        reassembler.received = 7;
+        reassembler.started_at = Some(Instant::now() - RPC_HALF_FRAME_TIMEOUT - Duration::from_secs(1));
+        assert!(reassembler.expire_if_stale(Instant::now()));
+        assert!(reassembler.bytes.is_empty());
+        assert_eq!(reassembler.next_index, 0);
     }
 }

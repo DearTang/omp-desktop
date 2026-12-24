@@ -115,7 +115,7 @@ struct ManagedCrossSession {
     session_file: Mutex<String>,
     exited: AtomicBool,
     /// 同一协作会话串行跑回合；Some 时表示正在执行回合或初始化握手。
-    active_waiter: Mutex<Option<mpsc::Sender<CrossFrameEvent>>>,
+    active_waiter: Mutex<Option<mpsc::SyncSender<CrossFrameEvent>>>,
 }
 
 impl ManagedCrossSession {
@@ -582,7 +582,7 @@ async fn handle_start_session(
                 }
                 let tx = lock(&managed_for_obs.active_waiter).clone();
                 if let Some(tx) = tx {
-                    let _ = tx.send(CrossFrameEvent::Frame(line));
+                    forward_waiter_frame(&tx, CrossFrameEvent::Frame(line));
                 }
             })),
             on_exit: Some(Arc::new(move |code: Option<i32>| {
@@ -590,7 +590,7 @@ async fn handle_start_session(
                 managed_for_exit.exited.store(true, Ordering::SeqCst);
                 let tx = lock(&managed_for_exit.active_waiter).take();
                 if let Some(tx) = tx {
-                    let _ = tx.send(CrossFrameEvent::Exit(code));
+                    forward_waiter_frame(&tx, CrossFrameEvent::Exit(code));
                 }
             })),
         };
@@ -833,9 +833,18 @@ fn acquire_waiter<'a>(
             session.tab_id
         ));
     }
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(512);
     *slot = Some(tx);
     Ok((WaiterGuard { session }, rx))
+}
+
+/// 跨会话帧有界入队：进度帧队列满时丢弃，退出事件必须送达，否则等待方会挂到超时。
+fn forward_waiter_frame(tx: &mpsc::SyncSender<CrossFrameEvent>, event: CrossFrameEvent) {
+    if matches!(&event, CrossFrameEvent::Frame(_)) {
+        let _ = tx.try_send(event);
+    } else {
+        let _ = tx.send(event);
+    }
 }
 
 /// 真正需要用户在目标会话里应答的 UI 请求方法。
@@ -1195,6 +1204,16 @@ fn collect_changed_files(frame: &Value, list: &mut Vec<String>, seen: &mut HashS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 跨会话帧队列满时丢进度帧但退出事件仍送达() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        forward_waiter_frame(&tx, CrossFrameEvent::Frame("first".into()));
+        forward_waiter_frame(&tx, CrossFrameEvent::Frame("second".into()));
+        assert!(matches!(rx.try_recv(), Ok(CrossFrameEvent::Frame(line)) if line == "first"));
+        forward_waiter_frame(&tx, CrossFrameEvent::Exit(Some(1)));
+        assert!(matches!(rx.try_recv(), Ok(CrossFrameEvent::Exit(Some(1)))));
+    }
 
     #[test]
     fn 内嵌跨项目扩展脚本合法且不含crlf() {

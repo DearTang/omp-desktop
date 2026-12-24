@@ -76,12 +76,67 @@ describe('会话文本预算闸门', () => {
     expect(state.messages.map((item) => item.id)).toEqual(['u2', 'a2'])
   })
 
-  it('单轮就超预算时原样保留（不砍当前轮）', () => {
+  it('单轮就超预算时就地瘦身，保留提问与最后结论', () => {
     const state = createTranscriptState()
     state.messages = [message('u1', 'user', 9 * MB), message('a1', 'assistant', 9 * MB)]
 
     expect(enforceTextBudget(state)).toBe(0)
     expect(state.messages).toHaveLength(2)
+    expect(transcriptTextChars(state)).toBeLessThanOrEqual(8 * MB)
+    expect(state.messages[0].text.length).toBeGreaterThan(0)
+    expect(state.messages[1].text.length).toBeGreaterThan(0)
+    expect(state.messages[1].text).toContain('已截断')
+  })
+
+  it('单轮超预算时最后一条助手消息的思考与工具输出也会清理', () => {
+    const state = createTranscriptState()
+    const assistant = message('a1', 'assistant', 1024)
+    assistant.text = '最终结论'
+    assistant.thinking = 't'.repeat(9 * MB)
+    assistant.tools.push({
+      id: 't1',
+      name: 'bash',
+      argsText: '',
+      output: 'o'.repeat(9 * MB),
+      status: 'success',
+      images: [],
+    })
+    state.messages = [message('u1', 'user', 1024), assistant]
+
+    expect(enforceTextBudget(state)).toBe(0)
+    expect(state.messages[1].thinking).toBe('')
+    expect(state.messages[1].tools[0].output).toBe('')
+    expect(state.messages[1].text).toBe('最终结论')
+    expect(transcriptTextChars(state)).toBeLessThanOrEqual(8 * MB)
+  })
+
+  it('单轮超预算时用户图片被清理但提问正文保留', () => {
+    const state = createTranscriptState()
+    const user = message('u1', 'user', 1024)
+    user.text = '用户提问'
+    user.images = [{ mimeType: 'image/png', data: 'i'.repeat(9 * MB) }]
+    state.messages = [user, message('a1', 'assistant', 1024)]
+
+    expect(transcriptTextChars(state)).toBeGreaterThan(8 * MB)
+    expect(enforceTextBudget(state)).toBe(0)
+    expect(state.messages[0].text).toBe('用户提问')
+    expect(state.messages[0].images).toEqual([])
+    expect(transcriptTextChars(state)).toBeLessThanOrEqual(8 * MB)
+  })
+
+  it('裁掉旧轮后最后一轮仍超预算时也会就地瘦身', () => {
+    const state = createTranscriptState()
+    state.messages = [
+      message('u1', 'user', 5 * MB),
+      message('a1', 'assistant', 5 * MB),
+      message('u2', 'user', 1024),
+      message('a2', 'assistant', 9 * MB),
+    ]
+
+    expect(enforceTextBudget(state)).toBe(2)
+    expect(state.messages.map((item) => item.id)).toEqual(['u2', 'a2'])
+    expect(state.messages[0].text).toHaveLength(1024)
+    expect(transcriptTextChars(state)).toBeLessThanOrEqual(8 * MB)
   })
 
   it('实时帧路径也会触发裁剪', () => {

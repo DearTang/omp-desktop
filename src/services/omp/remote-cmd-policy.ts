@@ -54,6 +54,10 @@ const DENY: Record<string, true> = {
   // 会话文件尾部探测：路径由调用方给，返回「文件是否存在 + 最后一条消息形态」，
   // 是任意路径只读侧信道；远程端的未完成会话状态由桌面端下发，无需本地探测。
   'get_session_tail_state': true,
+  // 会话历史分页/搜索与大帧分块：参数含本地会话文件路径或临时令牌，只服务本机桌面端
+  'get_session_history_page': true,
+  'search_session_history': true,
+  'get_large_frame_chunk': true,
   // 会话级精简标记：桌面侧会话元数据（session-lean.json），只服务本机欢迎页/重开；
   // 远程端没有精简模式开关，也不该改本机会话的启动参数。
   'session_lean_list': true,

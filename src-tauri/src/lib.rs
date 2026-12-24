@@ -31,6 +31,7 @@ mod evolution;
 mod file_search;
 mod file_storage;
 mod float;
+mod frame_store;
 mod git;
 mod git_install;
 mod hermes;
@@ -69,6 +70,7 @@ mod remote;
 mod remote_fs;
 mod remote_host;
 mod secret_store;
+mod session_history;
 mod session_inject;
 mod session_plan;
 mod session_process;
@@ -434,6 +436,9 @@ pub fn run() {
                 sessions::session_lean_set,
                 sessions::session_usage,
                 sessions::get_session_tail_state,
+                session_history::get_session_history_page,
+                session_history::search_session_history,
+                frame_store::get_large_frame_chunk,
                 prompt_index::list_session_prompts,
                 transcript_output::save_transcript_output,
                 info::get_omp_info,

@@ -143,6 +143,17 @@ describe('buildQuestionRows', () => {
     expect(rows.find((row) => row.key === 'a2')?.messageId).toBe('h2')
   })
 
+  it('页面只有后一次同名提问时，前一个同文节点不能错配到它', () => {
+    const tree = treeOf([
+      node('a1', '重名问题', { timestamp: 1000 }),
+      node('a2', '重名问题', { timestamp: 2000 }),
+    ])
+    const rows = buildQuestionRows([userMessage('h2', '重名问题', 2000)], tree)
+
+    expect(rows.find((row) => row.key === 'a1')?.messageId).toBeNull()
+    expect(rows.find((row) => row.key === 'a2')?.messageId).toBe('h2')
+  })
+
   it('空白问题不进清单（树与消息流两侧都过滤）', () => {
     const tree = treeOf([node('a1', '有内容', { timestamp: 1000 }), node('a2', '   ', { timestamp: 2000 })])
     const rows = buildQuestionRows([userMessage('h1', '有内容', 1000), userMessage('h2', '  ', 2000)], tree)

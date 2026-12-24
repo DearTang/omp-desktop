@@ -10,7 +10,16 @@ import { i18n } from '@/languages'
 import { notify, toast } from '@/components/MyUI'
 import { logError, logInfo, logWarn } from '@/services/logger'
 import { listenChannel, parseFrame } from '@/api/omp/bridge'
-import { sendAgentInput, setApprovalOverlay, setSessionAgentModelOverrides, startAgent, stopAgent } from '@/api/omp/commands'
+import {
+  getLargeFrameChunk,
+  getSessionHistoryPage,
+  searchSessionHistory,
+  sendAgentInput,
+  setApprovalOverlay,
+  setSessionAgentModelOverrides,
+  startAgent,
+  stopAgent,
+} from '@/api/omp/commands'
 import type { OmpGoalState, OmpImageContent, OmpLoginProvider, OmpLogoutAccount, RawFrame } from '@/api/omp/types'
 import { isDictationFrame } from './dictation'
 import {
@@ -821,9 +830,13 @@ export class OmpSession {
           if (payload.tabId !== this.tabId) return
           const frame = parseFrame(String(payload.frame ?? ''))
           if (!frame) return
-          // 协议 v2：超 1MiB 的逻辑帧被切成 rpc_chunk 物理帧序列，先重组再归并
-          const logical = this.chunkReassembler.push(frame)
-          if (logical) this.onFrame(logical)
+          // 大帧取回是异步的：串行化帧处理，避免后续帧抢在它前面改写会话状态。
+          this.frameChain = this.frameChain.then(() => this.handleFrame(frame)).catch((error: unknown) => {
+            logWarn('session', '处理 omp 帧失败', {
+              tabId: this.tabId,
+              message: error instanceof Error ? error.message : String(error),
+            })
+          })
         }),
       )
       offs.push(
@@ -1905,6 +1918,10 @@ export class OmpSession {
    */
   protected historyGen = 0
 
+  private resyncing = false
+  private frameChain: Promise<void> = Promise.resolve()
+  private readonly largeFramesInFlight = new Set<string>()
+
   /**
    * 历史加载状态，供提示条展示。
    * - loaded/total：已翻到的条数 / 引擎通告的总量（**引擎口径**：含 toolResult 等
@@ -1918,6 +1935,74 @@ export class OmpSession {
    * retained 与 loaded 口径不同，**不可直接比大小**（见 loadHistory 里 truncated 的判据）。
    */
   readonly historyProgress = ref({ loading: false, loaded: 0, total: 0, retained: 0, truncated: false, error: '' })
+
+  private async handleFrame(frame: RawFrame): Promise<void> {
+    if (frame.type === '__omp_large_frame') {
+      await this.receiveLargeFrame(frame)
+      return
+    }
+    if (frame.type === '__omp_resync') {
+      void this.resyncAfterOverflow(str(frame, 'reason') || 'unknown')
+      return
+    }
+    // 协议 v2：超 1MiB 的逻辑帧被切成 rpc_chunk 物理帧序列，先重组再归并
+    const logical = this.chunkReassembler.push(frame)
+    if (logical) this.onFrame(logical)
+  }
+
+  /** 大帧信封：Rust 已把 >8MiB 的关键帧落盘，这里分块取回并重组后走正常帧处理。 */
+  private async receiveLargeFrame(frame: RawFrame): Promise<void> {
+    const token = str(frame, 'token')
+    const byteLength = Number(frame['byteLength'])
+    if (!token || !Number.isSafeInteger(byteLength) || byteLength <= 0 || byteLength > 64 * 1024 * 1024) return
+    if (this.largeFramesInFlight.has(token)) return
+    this.largeFramesInFlight.add(token)
+    try {
+      const decoder = new TextDecoder()
+      let offset = 0
+      let text = ''
+      while (offset < byteLength) {
+        const chunk = await getLargeFrameChunk(token, offset)
+        if (typeof chunk !== 'string' || chunk.length === 0) throw new Error('empty large frame chunk')
+        const binary = atob(chunk)
+        const bytes = new Uint8Array(binary.length)
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+        if (bytes.length === 0) throw new Error('empty large frame chunk')
+        offset += bytes.length
+        if (offset > byteLength) throw new Error('large frame exceeded declared length')
+        text += decoder.decode(bytes, { stream: offset < byteLength })
+      }
+      if (this.disposed) return
+      const logical = parseFrame(text)
+      if (logical) this.onFrame(logical)
+    } catch (error) {
+      logWarn('session', '大帧取回失败，触发会话重同步', {
+        tabId: this.tabId,
+        message: error instanceof Error ? error.message : String(error),
+      })
+      void this.resyncAfterOverflow('large_frame_unavailable')
+    } finally {
+      this.largeFramesInFlight.delete(token)
+    }
+  }
+
+  /** 暂存配额耗尽：实时帧可能已丢，等界面恢复后从会话文件重读状态与尾页。 */
+  private async resyncAfterOverflow(reason: string): Promise<void> {
+    if (this.disposed || this.resyncing) return
+    this.resyncing = true
+    logWarn('session', 'RPC 投递溢出后重同步', { tabId: this.tabId, reason })
+    try {
+      await this.refreshState()
+      await this.loadHistory()
+    } catch (error) {
+      logWarn('session', 'RPC 溢出重同步失败', {
+        tabId: this.tabId,
+        message: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      this.resyncing = false
+    }
+  }
 
   /**
    * 拉取历史。
@@ -1959,6 +2044,33 @@ export class OmpSession {
     const scratch = createTranscriptState()
     scratch.status = this.state.status
     try {
+      // 默认只读会话文件尾页：避免从最老页翻到末尾把全量历史搬过 RPC 与渲染进程。
+      // 老桌面 / 无会话文件 / 显式查看完整历史时回退原有 omp 分页。
+      const sessionFile = String(this.state.status.sessionFile ?? '')
+      if (!retainAll && sessionFile) {
+        try {
+          const page = await getSessionHistoryPage(sessionFile)
+          if (this.disposed || this.historyGen !== gen) return
+          mergeHistoryPage(scratch, page.messages)
+          this.state.messages = scratch.messages
+          this.state.historyTurns = scratch.historyTurns
+          this.state.fileChanges = scratch.fileChanges
+          progress.value = {
+            loading: true,
+            loaded: page.messages.length,
+            total: page.totalMessages,
+            retained: scratch.messages.length,
+            truncated: page.hasMore,
+            error: '',
+          }
+          return
+        } catch (error) {
+          logWarn('session', 'Rust 尾页历史不可用，回退 omp 分页', {
+            tabId: this.tabId,
+            message: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }
       let reachedEnd = false
       for (let page = 0; page < HISTORY_MAX_PAGES && !reachedEnd; page += 1) {
         if (this.disposed || this.historyGen !== gen) return
@@ -2060,6 +2172,54 @@ export class OmpSession {
     } finally {
       if (this.historyGen === gen) progress.value = { ...progress.value, loading: false }
     }
+  }
+
+  /**
+   * 只加载包含指定提问的历史页（早期提问跳转用）。
+   * 先流式搜索活动分支定位命中页，再只取该页替换当前窗口，避免全量历史进内存。
+   */
+  async loadHistoryAroundPrompt(query: string, timestamp?: number): Promise<boolean> {
+    const file = String(this.state.status.sessionFile ?? '')
+    const needle = query.trim()
+    if (!file || !needle) return false
+    const searchNeedle = needle.slice(0, 120)
+    const needleLower = searchNeedle.toLowerCase()
+    const gen = this.historyGen
+    const search = await searchSessionHistory(file, searchNeedle, 20)
+    const userHits = search.hits.filter((item) => item.role === 'user')
+    const hit =
+      (timestamp !== undefined && timestamp > 0
+        ? userHits.find((item) => item.timestamp === timestamp)
+        : undefined) ??
+      userHits[0] ??
+      search.hits[0]
+    if (!hit) return false
+    const page = await getSessionHistoryPage(file, hit.cursor, 200)
+    if (this.disposed || this.historyGen !== gen) return false
+    const scratch = createTranscriptState()
+    scratch.status = this.state.status
+    mergeHistoryPage(scratch, page.messages)
+    const matchedTimestamp = timestamp !== undefined && timestamp > 0 && hit.timestamp === timestamp
+    const found = scratch.messages.some((message) => {
+      if (message.role !== 'user' || message.text.length === 0) return false
+      if (!message.text.toLowerCase().includes(needleLower)) return false
+      if (matchedTimestamp && message.timestamp !== undefined && message.timestamp > 0) {
+        return message.timestamp === timestamp
+      }
+      return true
+    })
+    this.state.messages = scratch.messages
+    this.state.historyTurns = scratch.historyTurns
+    this.state.fileChanges = scratch.fileChanges
+    this.historyProgress.value = {
+      loading: false,
+      loaded: page.messages.length,
+      total: page.totalMessages,
+      retained: scratch.messages.length,
+      truncated: true,
+      error: '',
+    }
+    return found
   }
 
   /**

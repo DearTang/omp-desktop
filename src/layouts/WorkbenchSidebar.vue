@@ -1283,7 +1283,15 @@ function projectDirName(path: string): string {
   return parts.length ? parts[parts.length - 1] : path
 }
 
-function removeProjectDir(path: string): void {
+async function removeProjectDir(path: string): Promise<void> {
+  const confirmed = await confirmDialog({
+    title: t('omp.projectDirsRemoveTitle'),
+    message: t('omp.projectDirsRemoveConfirm', { path }),
+    type: 'warning',
+    confirmButtonText: t('omp.projectDirsRemoveAction'),
+    cancelButtonText: t('common.cancel'),
+  })
+  if (!confirmed) return
   projectDirsDraft.value = projectDirsDraft.value.filter((item) => item !== path)
 }
 
@@ -1313,6 +1321,14 @@ async function addProjectDir(): Promise<void> {
       toast(t('omp.projectDirsDuplicate'), { type: 'warning' })
       return
     }
+    const confirmed = await confirmDialog({
+      title: t('omp.projectDirsAddTitle'),
+      message: t('omp.projectDirsAddConfirm', { path: picked }),
+      type: 'info',
+      confirmButtonText: t('omp.projectDirsAddAction'),
+      cancelButtonText: t('common.cancel'),
+    })
+    if (!confirmed) return
     projectDirsDraft.value = [...projectDirsDraft.value, picked]
   } finally {
     addingProjectDir.value = false

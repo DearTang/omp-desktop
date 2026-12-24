@@ -44,6 +44,7 @@ function makeSession(tree: SessionTreeView | null = null, pairs = PAIRS) {
     state,
     historyProgress: ref({ loading: false, loaded: 0, total: 0, retained: 0, truncated: false, error: '' }),
     loadFullHistory: async () => undefined,
+    loadHistoryAroundPrompt: async () => false,
     getSessionTree: async () => tree,
     refreshState: async () => undefined,
     refreshSessionStats: async () => undefined,
@@ -189,9 +190,9 @@ describe('历史问题跳转', () => {
 
   /**
    * 保留窗口外的早期提问：正文不在内存（messageId 配不上），此前整行不可跳转。
-   * 现在点跳转 = 先全量加载（顶部提示条给进度）→ rows 按全量消息重新配对 → 跳回该问。
+   * 现在点跳转 = 先搜索并加载目标页 → rows 按目标页重新配对 → 跳回该问。
    */
-  it('未加载的早期提问：点跳转先全量加载，配对成功后跳回该问题', async () => {
+  it('未加载的早期提问：点跳转加载目标页，配对成功后跳回该问题', async () => {
     const RETAINED = 5
     const ALL = 24
     // 会话树：完整 ALL 问全在当前路径；内存只留最近 RETAINED 问（保留窗口）
@@ -226,14 +227,15 @@ describe('历史问题跳转', () => {
       toolCount: i % 3,
       durationMs: 60_000 + i,
     }))
-    const fullLoad = vi.fn(async () => {
+    const pageLoad = vi.fn(async () => {
       for (let i = ALL - RETAINED - 1; i >= 0; i -= 1) {
         session.state.messages.unshift(assistantMessage(`a${i}`))
         session.state.messages.unshift(userMessage(`u${i}`, `第 ${i} 个问题`))
       }
-      session.historyProgress.value = { ...session.historyProgress.value, truncated: false }
+      session.historyProgress.value = { ...session.historyProgress.value, truncated: true }
+      return true
     })
-    ;(session as { loadFullHistory: unknown }).loadFullHistory = fullLoad
+    session.loadHistoryAroundPrompt = pageLoad
 
     const wrapper = mount(TranscriptPane, {
       props: { session: session as never },
@@ -252,8 +254,8 @@ describe('历史问题跳转', () => {
     await oldest!.find('.qh-jump-btn').trigger('click')
     for (let i = 0; i < 8; i += 1) await nextTick()
 
-    // 全量加载被触发，成功后面板关闭，最早一问进入渲染窗口
-    expect(fullLoad).toHaveBeenCalledTimes(1)
+    // 目标页加载被触发，成功后面板关闭，最早一问进入渲染窗口
+    expect(pageLoad).toHaveBeenCalledTimes(1)
     expect(wrapper.find('.qh-panel').exists()).toBe(false)
     const renderedQuestions = wrapper.findAll('.user-block').map((item) => item.text())
     expect(renderedQuestions.some((text) => text.includes('第 0 个问题'))).toBe(true)

@@ -133,11 +133,11 @@ function jump(row: QuestionRow): void {
   emit('jump', row.messageId)
 }
 
-/* ---------- 未加载的早期提问：加载完整会话后跳转 ----------
+/* ---------- 未加载的早期提问：搜索目标历史页后跳转 ----------
  * 长会话只把最近若干条留在内存（保留窗口），更早的当前路径提问 messageId
  * 配不上（正文不在内存）——此前这些行连跳转按钮都没有，早期对话等于不可达。
- * 现在这些行给「加载并跳转」：点选后全量加载（顶部提示条给进度），加载完成
- * rows 自动按全量消息重新配对，再跳到这一问。骨架元信息（条数/工具/耗时）
+ * 现在这些行给「加载并跳转」：点选后流式搜索活动分支并只加载命中页，rows
+ * 自动按目标页消息重新配对，再跳到这一问。骨架元信息（条数/工具/耗时）
  * 来自 trimOldestTurns 折叠登记的 historyTurns，按 timestamp 对到行上。 */
 const historyTruncated = computed(() => {
   const progress = props.session?.historyProgress?.value
@@ -187,10 +187,20 @@ async function jumpToUnloaded(row: QuestionRow): Promise<void> {
   const seq = ++jumpSeq
   jumpingId.value = row.key
   try {
-    await session.loadFullHistory()
+    const located = await session.loadHistoryAroundPrompt(row.text, row.timestamp)
     if (seq !== jumpSeq || props.session !== session || !open.value) return
-    // 全量加载后 rows 按全量消息自动重新配对；按 key 找回这一行的新 messageId
-    const paired = rows.value.find((item) => item.key === row.key)
+    if (!located) {
+      toast(t('omp.historyJumpNotFound'), { type: 'warning' })
+      return
+    }
+    // 目标页合并后 rows 自动重新配对；优先按 key，正文兜底时时间戳不能冲突
+    const sameTextFallback = (item: QuestionRow): boolean =>
+      item.messageId !== null &&
+      item.text === row.text &&
+      (row.timestamp === undefined || item.timestamp === undefined || item.timestamp === row.timestamp)
+    const paired =
+      rows.value.find((item) => item.key === row.key && item.messageId) ??
+      rows.value.find(sameTextFallback)
     if (paired?.messageId) {
       emit('update:modelValue', false)
       emit('jump', paired.messageId)

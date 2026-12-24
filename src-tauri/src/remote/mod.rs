@@ -195,6 +195,73 @@ pub struct RemoteSnapshot {
 /// 好过反向背压把正在跑的 agent 卡死。手机端断流后会自动重连补齐。
 const OUTBOUND_CAPACITY: usize = 4096;
 
+/// 出站队列总字节上限。仅按帧数限制挡不住单帧 8 MiB 的加密数据，
+/// 4096 帧满载可达 32 GiB；超过预算的可重建进度帧直接丢弃。
+const OUTBOUND_BYTES: usize = 32 * 1024 * 1024;
+
+/// 单个会话包上传/下载的密文总字节上限，超限立即失败并释放已累积分片。
+const SESSION_PACK_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn reserve_outbound_bytes(counter: &AtomicUsize, len: usize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = current.checked_add(len) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// 写侧任务的队列守卫：任务退出或 abort 时排空未发送帧并归还字节预算。
+struct OutboundQueueGuard {
+    rx: mpsc::Receiver<String>,
+    outbound_bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for OutboundQueueGuard {
+    fn drop(&mut self) {
+        self.rx.close();
+        while let Ok(text) = self.rx.try_recv() {
+            self.outbound_bytes.fetch_sub(text.len(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// 单帧出站预算的 Drop 守卫：发送 future 被超时取消或发送失败时归还预留字节。
+struct OutboundReservation {
+    counter: Arc<AtomicUsize>,
+    len: usize,
+    armed: bool,
+}
+
+impl OutboundReservation {
+    fn new(counter: Arc<AtomicUsize>, len: usize) -> Self {
+        Self {
+            counter,
+            len,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OutboundReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.counter.fetch_sub(self.len, Ordering::Relaxed);
+        }
+    }
+}
+
 /// 心跳间隔与超时。手机/relay 任一侧静默失效都要能被发现，
 /// 否则界面停在「手机已连接」而实际早已不通。
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
@@ -357,6 +424,8 @@ pub struct RemoteHub {
     loop_token: AtomicU64,
     /// 掉帧计数，只进日志。持续增长说明手机端网络跟不上。
     dropped: AtomicU64,
+    /// 出站队列中尚未被写侧取走的字节数，与 OUTBOUND_BYTES 配合。
+    outbound_bytes: Arc<AtomicUsize>,
     /// 是否还打算保持连接。stop 时置 false，让重连循环自行退出。
     running: AtomicBool,
     /// 是否已连上 relay。omp 每一帧都会走 send()，这个原子量让
@@ -386,6 +455,8 @@ struct SessionFetchState {
     session_id: String,
     /// 收到的分片，下标 → 密文片段。用 BTreeMap 保证按序拼接。
     chunks: std::collections::BTreeMap<usize, String>,
+    /// 已累积分片的密文字节数，受 SESSION_PACK_MAX_BYTES 约束。
+    bytes: usize,
     total: usize,
     tx: oneshot::Sender<Result<SessionBlob, String>>,
 }
@@ -458,6 +529,7 @@ impl RemoteHub {
             generation: AtomicU64::new(0),
             loop_token: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            outbound_bytes: Arc::new(AtomicUsize::new(0)),
             running: AtomicBool::new(false),
             active: AtomicBool::new(false),
             models_pull_pending: Mutex::new(None),
@@ -518,9 +590,13 @@ impl RemoteHub {
     /// `let _ = tx.send(text)` 只会丢掉 future，帧一字节都进不了队列，
     /// 结果是 relay 收到的第一帧是 data，被以 `hello_required` 拒绝。
     /// 抽成函数是为了让这条约束能被测试钉住。
-    fn enqueue_handshake(sender: &mpsc::Sender<String>, text: String) {
-        if let Err(error) = sender.try_send(text) {
-            log::warn!("远程握手帧入队失败：{error}");
+    fn enqueue_handshake(sender: &mpsc::Sender<String>, text: String) -> bool {
+        match sender.try_send(text) {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("远程握手帧入队失败：{error}");
+                false
+            }
         }
     }
 
@@ -570,9 +646,18 @@ impl RemoteHub {
         let Some(sender) = sender else {
             return; // 刚断开还没清 active：连接任务会兜住
         };
+        let len = text.len();
+        if !reserve_outbound_bytes(&self.outbound_bytes, len, OUTBOUND_BYTES) {
+            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped % 100 == 1 {
+                log::warn!("远程出站字节超限，累计丢弃 {dropped} 帧（手机端网络跟不上）");
+            }
+            return;
+        }
         match sender.try_send(text) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
+                self.outbound_bytes.fetch_sub(len, Ordering::Relaxed);
                 let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 if dropped % 100 == 1 {
                     log::warn!("远程出站队列已满，累计丢弃 {dropped} 帧（手机端网络跟不上）");
@@ -580,6 +665,7 @@ impl RemoteHub {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 // 写侧已关闭：连接正在收尾，交给连接任务统一处理
+                self.outbound_bytes.fetch_sub(len, Ordering::Relaxed);
             }
         }
     }
@@ -947,16 +1033,51 @@ impl RemoteHub {
         }
     }
 
+    /// 推送一个会话分片：先等出站字节预算，不因瞬时满载静默丢片。
+    async fn send_session_chunk(&self, frame: &DesktopToRelay) -> Result<(), String> {
+        let text = serde_json::to_string(frame)
+            .map_err(|error| format!("会话分片序列化失败：{error}"))?;
+        let len = text.len();
+        loop {
+            if !self.active.load(Ordering::Relaxed) {
+                return Err("与中转服务的连接已断开".into());
+            }
+            let sender = lock(&self.sink).clone();
+            let Some(sender) = sender else {
+                return Err("与中转服务的连接已断开".into());
+            };
+            if reserve_outbound_bytes(&self.outbound_bytes, len, OUTBOUND_BYTES) {
+                let mut reservation =
+                    OutboundReservation::new(Arc::clone(&self.outbound_bytes), len);
+                return match sender.send(text).await {
+                    Ok(()) => {
+                        reservation.disarm();
+                        Ok(())
+                    }
+                    Err(_) => Err("与中转服务的连接已断开".into()),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// 分片推送一个会话包。最后一片到达时 relay 组装并落盘并回 `session_pushed`。
     ///
-    /// 分片按顺序逐片 `send`（同一条出站队列 = 同一条有序 WS 连接），不做并发：
-    /// 乱序到达会让 relay 组装出错。
+    /// 分片按顺序逐片发送（同一条出站队列 = 同一条有序 WS 连接），不做并发：
+    /// 乱序到达会让 relay 组装出错。发送阶段和等待确认共用同一个超时预算。
     pub async fn push_session(
         &self,
         meta: SessionPackMeta,
         payload: String,
     ) -> Result<i64, String> {
         self.session_sync_prerequisite()?;
+        if payload.len() > SESSION_PACK_MAX_BYTES {
+            return Err(format!(
+                "会话包过大：{} 字节，超过上限 {} 字节",
+                payload.len(),
+                SESSION_PACK_MAX_BYTES
+            ));
+        }
         let (tx, rx) = oneshot::channel();
         {
             let mut slot = lock(&self.session_push_pending);
@@ -966,28 +1087,37 @@ impl RemoteHub {
             *slot = Some((meta.session_id.clone(), tx));
         }
         let total = payload.len().div_ceil(protocol::SESSION_CHUNK_BYTES).max(1);
-        for index in 0..total {
-            let start = index * protocol::SESSION_CHUNK_BYTES;
-            let end = (start + protocol::SESSION_CHUNK_BYTES).min(payload.len());
-            let chunk = payload.get(start..end).unwrap_or("").to_string();
-            self.send(&DesktopToRelay::SessionPush {
-                session_id: meta.session_id.clone(),
-                project_key: meta.project_key.clone(),
-                project_name: meta.project_name.clone(),
-                cwd: meta.cwd.clone(),
-                title: meta.title.clone(),
-                bytes: meta.bytes,
-                sha256: meta.sha256.clone(),
-                payload_bytes: payload.len(),
-                index,
-                total,
-                chunk,
-            });
-        }
+        let outcome = tokio::time::timeout(SESSION_PUSH_TIMEOUT, async {
+            for index in 0..total {
+                let start = index * protocol::SESSION_CHUNK_BYTES;
+                let end = (start + protocol::SESSION_CHUNK_BYTES).min(payload.len());
+                let chunk = payload.get(start..end).unwrap_or("").to_string();
+                self.send_session_chunk(&DesktopToRelay::SessionPush {
+                    session_id: meta.session_id.clone(),
+                    project_key: meta.project_key.clone(),
+                    project_name: meta.project_name.clone(),
+                    cwd: meta.cwd.clone(),
+                    title: meta.title.clone(),
+                    bytes: meta.bytes,
+                    sha256: meta.sha256.clone(),
+                    payload_bytes: payload.len(),
+                    index,
+                    total,
+                    chunk,
+                })
+                .await?;
+            }
+            rx.await
+                .map_err(|_| "推送被中断（连接可能已断开）".to_string())?
+        })
+        .await;
 
-        match tokio::time::timeout(SESSION_PUSH_TIMEOUT, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("推送被中断（连接可能已断开）".into()),
+        match outcome {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => {
+                lock(&self.session_push_pending).take();
+                Err(error)
+            }
             Err(_) => {
                 lock(&self.session_push_pending).take();
                 Err("推送超时：中转服务未响应".into())
@@ -1020,6 +1150,7 @@ impl RemoteHub {
             *slot = Some(SessionFetchState {
                 session_id: session_id.to_string(),
                 chunks: std::collections::BTreeMap::new(),
+                bytes: 0,
                 total: 0,
                 tx,
             });
@@ -1056,6 +1187,15 @@ impl RemoteHub {
             return;
         }
         state.total = total;
+        state.bytes += chunk.len();
+        if state.bytes > SESSION_PACK_MAX_BYTES {
+            let Some(state) = slot.take() else { return };
+            let _ = state.tx.send(Err(format!(
+                "会话包超过上限 {} 字节",
+                SESSION_PACK_MAX_BYTES
+            )));
+            return;
+        }
         state.chunks.insert(index, chunk);
         // 收齐也不在这里 complete：`session_done` 紧跟着会带来 sha256 与明文
         // 字节数，缺了它们无法校验落地。早一步放走等待者等于丢校验。
@@ -1535,7 +1675,7 @@ impl RemoteHub {
         .map_err(|_| "连接远程服务超时（15 秒）".to_string())?
         .map_err(|error| format!("连接远程服务失败：{error}"))?;
         let (mut sink, mut source) = stream.split();
-        let (tx, mut rx) = mpsc::channel::<String>(OUTBOUND_CAPACITY);
+        let (tx, rx) = mpsc::channel::<String>(OUTBOUND_CAPACITY);
 
         // 握手帧也走队列：sink 归写侧任务独占，旁路直接 send 会与它并发写同一个
         // WebSocket（tungstenite 的 sink 不允许），帧序也会乱。
@@ -1574,13 +1714,22 @@ impl RemoteHub {
             meta: format!("{} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS),
         };
         if let Ok(text) = serde_json::to_string(&hello) {
-            Self::enqueue_handshake(&tx, text);
+            let len = text.len();
+            if reserve_outbound_bytes(&self.outbound_bytes, len, OUTBOUND_BYTES)
+                && !Self::enqueue_handshake(&tx, text)
+            {
+                self.outbound_bytes.fetch_sub(len, Ordering::Relaxed);
+            }
         }
         self.set_sink(Some(tx));
 
         // 写侧任务：从队列取帧发出去，与读侧互不阻塞
+        let outbound_bytes = Arc::clone(&self.outbound_bytes);
         let writer = tokio::spawn(async move {
-            while let Some(text) = rx.recv().await {
+            let mut guard = OutboundQueueGuard { rx, outbound_bytes };
+            while let Some(text) = guard.rx.recv().await {
+                let len = text.len();
+                guard.outbound_bytes.fetch_sub(len, Ordering::Relaxed);
                 if sink
                     .send(tokio_tungstenite::tungstenite::Message::Text(text))
                     .await
@@ -2342,8 +2491,64 @@ mod tests {
     #[test]
     fn handshake_frame_really_enters_queue() {
         let (tx, mut rx) = mpsc::channel::<String>(OUTBOUND_CAPACITY);
-        RemoteHub::enqueue_handshake(&tx, r#"{"t":"hello"}"#.to_string());
+        assert!(RemoteHub::enqueue_handshake(&tx, r#"{"t":"hello"}"#.to_string()));
         assert_eq!(rx.try_recv().unwrap(), r#"{"t":"hello"}"#);
+    }
+
+    #[test]
+    fn outbound_queue_guard_releases_undelivered_bytes_on_drop() {
+        let (tx, rx) = mpsc::channel::<String>(8);
+        let counter = Arc::new(AtomicUsize::new(0));
+        for text in ["abc", "defg"] {
+            assert!(reserve_outbound_bytes(&counter, text.len(), OUTBOUND_BYTES));
+            tx.try_send(text.to_string()).unwrap();
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 7);
+        drop(OutboundQueueGuard {
+            rx,
+            outbound_bytes: Arc::clone(&counter),
+        });
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn failed_handshake_enqueue_reports_false() {
+        let (tx, _rx) = mpsc::channel::<String>(1);
+        tx.try_send("occupied".to_string()).unwrap();
+        assert!(!RemoteHub::enqueue_handshake(&tx, "hello".to_string()));
+    }
+
+    #[test]
+    fn outbound_reservation_guard_releases_cancelled_send_budget() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        assert!(reserve_outbound_bytes(&counter, 10, 100));
+        {
+            let _guard = OutboundReservation::new(Arc::clone(&counter), 10);
+        }
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            0,
+            "发送 future 被取消时预留字节必须归还"
+        );
+        assert!(reserve_outbound_bytes(&counter, 10, 100));
+        let mut guard = OutboundReservation::new(Arc::clone(&counter), 10);
+        guard.disarm();
+        drop(guard);
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            10,
+            "发送成功后已入队的字节由 writer 归还，守卫不能重复扣减"
+        );
+    }
+
+    #[test]
+    fn outbound_byte_budget_rejects_oversized_and_recovers_after_drain() {
+        let counter = AtomicUsize::new(0);
+        assert!(reserve_outbound_bytes(&counter, 60, 100));
+        assert!(!reserve_outbound_bytes(&counter, 50, 100));
+        assert_eq!(counter.load(Ordering::Relaxed), 60);
+        counter.fetch_sub(60, Ordering::Relaxed);
+        assert!(reserve_outbound_bytes(&counter, 100, 100));
     }
 
     /// 协议版本不匹配重试无意义：第一次就必须停用。

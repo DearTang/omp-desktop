@@ -1647,9 +1647,13 @@ async function locatePendingPrompt(): Promise<void> {
     // 已被 trimOldestTurns 折叠：全量加载后再找一次（失败静默，会话已打开）
     if (historyTruncated.value) {
       jumpingFor = jump.timestamp
-      await loadFullHistory()
+      const located = await props.session
+        .loadHistoryAroundPrompt(jump.text, jump.timestamp)
+        .catch(() => false)
+      // 无论是否命中，加载都可能已替换当前消息页，偏移表必须按新页重建。
+      rowOffsets.value = buildRowOffsets(heightsForRows(), VIRTUAL_FALLBACK_HEIGHT).offsets
       jumpingFor = null
-      const retry = findPromptMessage(jump)
+      const retry = located ? findPromptMessage(jump) : undefined
       if (retry) {
         if (jumpToMessage(retry.id)) takePendingJump(props.session.tabId)
       } else if (messages.value.length > 0) {

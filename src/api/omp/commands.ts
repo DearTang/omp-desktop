@@ -490,6 +490,64 @@ export function getSessionTailState(file: string): Promise<boolean | null> {
   return invokeCommand<boolean | null>('get_session_tail_state', { file })
 }
 
+export interface SessionHistoryPage {
+  messages: unknown[]
+  nextCursor?: string | null
+  hasMore: boolean
+  totalMessages: number
+  leafId?: string | null
+  warnings: string[]
+}
+
+export interface SessionHistorySearchHit {
+  historyIndex: number
+  role: string
+  snippet: string
+  cursor: string
+  timestamp?: number | null
+}
+
+export interface SessionHistorySearch {
+  hits: SessionHistorySearchHit[]
+  totalMatches: number
+  truncated: boolean
+  leafId?: string | null
+}
+
+export function getSessionHistoryPage(
+  file: string,
+  cursor?: string,
+  limit?: number,
+  maxBytes?: number,
+): Promise<SessionHistoryPage> {
+  return invokeCommand<SessionHistoryPage>('get_session_history_page', {
+    file,
+    ...(cursor ? { cursor } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
+  })
+}
+
+export function searchSessionHistory(
+  file: string,
+  query: string,
+  limit?: number,
+): Promise<SessionHistorySearch> {
+  return invokeCommand<SessionHistorySearch>('search_session_history', {
+    file,
+    query,
+    ...(limit !== undefined ? { limit } : {}),
+  })
+}
+
+export function getLargeFrameChunk(token: string, offset: number, maxBytes?: number): Promise<string> {
+  return invokeCommand<string>('get_large_frame_chunk', {
+    token,
+    offset,
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
+  })
+}
+
 export function getOmpInfo(): Promise<OmpInfo> {
   return invokeCommand<OmpInfo>('get_omp_info')
 }

@@ -544,6 +544,12 @@ export default {
     projectDirsRemove: '移除',
     projectDirsDuplicate: '该目录已在列表中',
     projectDirsSaved: '已保存',
+    projectDirsAddTitle: '添加附加目录',
+    projectDirsAddConfirm: '将目录 {path} 加入附加目录。保存后对新会话生效；对已经开着的会话不生效，需重开会话后生效。',
+    projectDirsAddAction: '添加',
+    projectDirsRemoveTitle: '移除附加目录',
+    projectDirsRemoveConfirm: '将目录 {path} 从附加目录中移除。对已经开着的会话不生效，需重开会话后生效。',
+    projectDirsRemoveAction: '移除',
     /* ---------- 启动时的「打开哪个会话？」（异常会话继续 + 最近会话，同一弹窗） ---------- */
     abnormalTitle: '打开哪个会话？',
     abnormalHint: '上次未正常结束的会话置顶（默认全选，打开后会各发一条「继续」接着跑）；其余是最近的会话，打开即可、不会发送消息。',
