@@ -12,6 +12,7 @@ import { notify } from '@/components/MyUI'
 import { invokeCommand, isTauriRuntime } from '@/api/omp/bridge'
 import type { OmpUiRequest, RawFrame } from '@/api/omp/types'
 import type { OmpSession } from './rpc-client'
+import type { WorkflowRunProgress } from './workflow-progress'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import { isMainWindowForeground, useWindowVisible } from '@/composables/useWindowVisible'
 import { alertUnseenWindow } from './done-notice'
@@ -280,6 +281,42 @@ export function reportUiRequestFrame(session: OmpSession, frame: RawFrame): void
     })
     alertUnseen()
   }, UI_REQUEST_NOTICE_DELAY_MS)
+}
+
+/**
+ * 会话内后台工作流的 run 进入终态时提醒一次（rpc-client 在观察到
+ * running → 终态时调用；历史重放不会走到这里）。
+ *
+ * 后台工作流不占主回合，主回合的完成提醒早就响过，所以需要独立一条；
+ * 同 run 用稳定 id（`workflow:<taskId>:<runId>`）合并，重复调用只保留一条。
+ * 与回合完成提醒同受「完成提醒」开关约束。
+ */
+export function reportWorkflowTerminal(session: OmpSession, run: WorkflowRunProgress): void {
+  const taskId = taskIdOfTab(session.tabId)
+  if (!taskId) return
+  let enabled = false
+  try {
+    enabled = useOmpSettingsStore().doneNoticeEnabled
+  } catch {
+    enabled = false
+  }
+  if (!enabled) return
+  const name = run.name || run.runId
+  const failed = run.status === 'failed'
+  let outcomeKey = 'omp.workflowNoticeCompleted'
+  if (run.status === 'failed') outcomeKey = 'omp.workflowNoticeFailed'
+  else if (run.status === 'aborted') outcomeKey = 'omp.workflowNoticeAborted'
+  const outcome = i18n.global.t(outcomeKey, { name })
+  const reason = truncate(run.error || run.resultPreview || '', 100)
+  pushSessionNotice({
+    id: `workflow:${taskId}:${run.runId}`,
+    taskId,
+    tabId: session.tabId,
+    title: sessionTitle(session, taskId),
+    kind: failed ? 'failed' : 'done',
+    detail: reason ? `${outcome} · ${reason}` : outcome,
+    createdAt: Date.now(),
+  })
 }
 
 /**

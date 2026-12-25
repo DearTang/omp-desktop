@@ -28,6 +28,7 @@ import {
   summarizeTools,
   translateTaskText,
   AGENT_STATE_LABEL_KEYS,
+  type AgentRun,
   type AgentRunState,
 } from './task-hud'
 import { formatDurationLong } from '@/services/omp/turn-stats'
@@ -45,6 +46,8 @@ const props = defineProps<{
    * 还在跑的子智能体显示成「耗时 <1s」（用户实测 01a14259）。
    */
   subagents?: SubagentView[]
+  /** 会话内后台工作流的智能体投影（pi-dynamic-workflows）；只读，无停止按钮 */
+  workflowAgents?: AgentRun[]
   /** 右侧详情窗口当前展开的终端条目（用于高亮选中项） */
   activeRunId?: string | null
   /** 会话空闲（回合已结束/进程已退出）：仍处 running 的调用降级为「已中断」 */
@@ -259,7 +262,7 @@ const summary = computed(() =>
   summarizeTools(props.tools, { idle: props.idle === true, subagents: props.subagents ?? [] }),
 )
 const terminal = computed(() => summary.value.terminal)
-const agents = computed(() => summary.value.agents)
+const agents = computed(() => [...summary.value.agents, ...(props.workflowAgents ?? [])])
 /** 智能体：已完成（非运行中）/ 正在运行，芯片「x/y」与闪烁都取这两值 */
 const agentsRunning = computed(() => agents.value.filter((agent) => agent.state === 'running').length)
 const agentsDone = computed(() => agents.value.length - agentsRunning.value)
@@ -457,7 +460,7 @@ const visible = computed(() => {
         </div>
       </div>
 
-      <!-- 智能体：task 工具调起的子智能体 -->
+      <!-- 智能体：task 工具调起的子智能体 + 后台工作流（pi-dynamic-workflows）智能体 -->
       <div v-if="working && agents.length > 0" class="hud-section">
         <button type="button" class="hud-section-head" :aria-expanded="agentsOpen" @click="agentsOpen = !agentsOpen">
           <MyIcon :name="agentsOpen ? 'ChevronDown' : 'ChevronRight'" class="hud-chevron" />

@@ -47,6 +47,10 @@ export interface SessionUiState {
   hudMyTerminalOpen: boolean
   /** 详情副窗口展开的子智能体详情 */
   focusedAgentId: string
+  /** 消息流进度卡展开的工作流智能体 id（空串 = 无） */
+  focusedWorkflowAgentId: string
+  /** 每次点击递增：重复点击同一智能体也要重新展开/滚动 */
+  focusedWorkflowAgentTick: number
   /** 详情副窗口已打开的面板（顶栏按这个顺序出标签；空 = 副窗口收起） */
   sideTabs: SidePanelKey[]
   /** 详情副窗口当前激活的面板；空串 = 没选中（副窗口仍可能开着） */
@@ -141,6 +145,8 @@ function defaults(): SessionUiState {
     // 「我的终端」默认收起：它只回答「我自己开了几个终端」，展开才有动作入口
     hudMyTerminalOpen: false,
     focusedAgentId: '',
+    focusedWorkflowAgentId: '',
+    focusedWorkflowAgentTick: 0,
     sideTabs: [],
     sideTab: '',
     previewUrl: '',

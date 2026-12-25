@@ -31,6 +31,7 @@ import { stripModeDirective, stripSkillExpansion } from '@/config/ompPrompts'
 import { i18n } from '@/languages'
 import { logWarn } from '../logger'
 import { explainError } from './error-explain'
+import type { WorkflowRunProgress } from './workflow-progress'
 
 /** 会话文件变更账本不随消息保留窗口裁剪；只收文件修改工具的轻量终态记录。 */
 const FILE_CHANGE_TOOL = /^(?:write|write_file|edit|edit_file|apply_patch|str_replace|str_replace_editor|replace)$/i
@@ -893,6 +894,27 @@ export interface TranscriptState {
   goal: OmpGoalState | null
   /** 循环模式（get_state.loop / loop_updated，19.8.7+）：null = 未开启 */
   loop: OmpLoopState | null
+  /**
+   * 会话内后台工作流（pi-dynamic-workflows 插件）的运行进度。
+   * 由 get_entries 的 custom entry 归并而来（见 workflow-progress.ts），
+   * 不进 messages；界面用它渲染进度卡、任务面板与运行状态。
+   */
+  workflowRuns: WorkflowRunProgress[]
+}
+
+/**
+ * 会话里是否出现过工作流调用迹象：首次全量拉 get_entries 的门槛。
+ * 普通会话没有工作流却每次全量拉条目开销大（长会话可达数 MB），
+ * 只在工具卡里看到 workflow / eval 调 workflow 时才拉。
+ */
+export function hasWorkflowTrace(messages: readonly ChatMessage[]): boolean {
+  return messages.some((message) =>
+    (message.tools ?? []).some((tool) => {
+      const name = (tool.name ?? '').toLowerCase()
+      if (name.includes('workflow')) return true
+      return name === 'eval' && /workflow/i.test(tool.argsText ?? '')
+    }),
+  )
 }
 
 export function createTranscriptState(): TranscriptState {
@@ -978,6 +1000,7 @@ export function createTranscriptState(): TranscriptState {
     btw: [],
     goal: null,
     loop: null,
+    workflowRuns: [],
   }
 }
 

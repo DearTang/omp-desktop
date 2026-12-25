@@ -30,6 +30,7 @@ import {
   applySnapshot,
   applySubagents,
   createTranscriptState,
+  hasWorkflowTrace,
   list,
   mergeHistoryPage,
   bool,
@@ -48,7 +49,13 @@ import type { BtwRecordView, ChatMessage, SessionTreeView, TodoPhaseView, Transc
 import { notifyPetTool } from './pet-bridge'
 import { reportDesktopToolStart } from './desktop-activity'
 import { reportEmptyToolArgs } from './empty-tool-args'
-import { reportUiRequestFrame } from './session-notice'
+import { reportUiRequestFrame, reportWorkflowTerminal } from './session-notice'
+import {
+  isWorkflowRunFresh,
+  isWorkflowRunPolling,
+  isWorkflowTerminalStatus,
+  mergeWorkflowProgress,
+} from './workflow-progress'
 import { MESSAGE_UPDATES_MODE, SESSION_EVENT_ALLOWLIST } from './session-events'
 import { stashSessionTodos } from './session-registry'
 import { markOwnedSession } from './desktop-sessions'
@@ -130,6 +137,19 @@ interface PendingRequest {
 }
 
 const DEFAULT_TIMEOUT_MS = 180_000
+/** 工作流进度：帧触发后的合并延时（节流，连续帧只拉一次） */
+const WORKFLOW_REFRESH_DELAY_MS = 1_000
+/** 有活跃（running/paused）工作流时的增量轮询间隔 */
+const WORKFLOW_POLL_INTERVAL_MS = 2_000
+
+/** get_entries 返回的最后一条 entry id（下一轮增量拉取的游标） */
+function lastWorkflowEntryId(entries: readonly unknown[]): string | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index] as { id?: unknown } | null
+    if (entry && typeof entry === 'object' && typeof entry.id === 'string' && entry.id) return entry.id
+  }
+  return null
+}
 /** 慢 RPC 阈值：超过它记一条 info，用于发现引擎侧慢性卡顿（UI 卡死另有窗口错误日志） */
 const SLOW_RPC_MS = 5_000
 /**
@@ -473,6 +493,8 @@ function decodeBase64Bytes(data: string): Uint8Array {
 export class OmpSession {
   readonly tabId: string
   readonly state: TranscriptState = reactive(createTranscriptState())
+  /** 会话对象创建时刻：早于它写入工作流的 running 条目属于历史残留，不算本次运行 */
+  readonly processStartedAt = Date.now()
   /** 本会话启动时确定的文件修改根目录；用于把工具路径归一为可预览位置。 */
   fileChangeRoots: Array<{ path: string }> = []
 
@@ -643,6 +665,13 @@ export class OmpSession {
   /** 启动期刷新的兜底定时器与待发标记（见 deferStartupRefresh） */
   private startupRefreshTimer: ReturnType<typeof setTimeout> | null = null
   private startupRefreshPending = false
+  /** 工作流进度：get_entries 游标（最后一条 entry id；null = 尚未全量拉过） */
+  private workflowCursor: string | null = null
+  private workflowPollTimer: ReturnType<typeof setInterval> | null = null
+  private workflowFetchTimer: ReturnType<typeof setTimeout> | null = null
+  private workflowFetchInFlight = false
+  /** 历史重载/分支切换递增：旧 epoch 的在途 get_entries 响应必须丢弃 */
+  private workflowEpoch = 0
 
   /**
    * runtime 释放通知（自然退出或主动 dispose 共用）。
@@ -809,6 +838,9 @@ export class OmpSession {
     void this.send('set_subagent_subscription', { level: 'progress' })
       .then(() => this.refreshSubagents())
       .catch(() => undefined)
+    // 会话内后台工作流（pi-dynamic-workflows）进度：历史可能已带 running 的进度条目，
+    // 启动后补拉一次，别让上一轮遗留的 running 在界面上接着显示（新鲜度按进程启动时刻过滤）
+    this.scheduleWorkflowRefresh(0)
     // 开启 ask 批量问答：开启后 omp 把一次 ask 工具调用的全部问题打包成一个
     // extension_ui_request（method:'ask'）下发，宿主一次答完，替代逐条串行弹窗。
     // 旧版 omp 无此命令 → 失败静默，继续走原有的逐条 select/input 路径（功能自然降级）。
@@ -1052,6 +1084,11 @@ export class OmpSession {
       this.startupRefreshTimer = null
     }
     this.startupRefreshPending = false
+    if (this.workflowPollTimer !== null) clearInterval(this.workflowPollTimer)
+    this.workflowPollTimer = null
+    if (this.workflowFetchTimer !== null) clearTimeout(this.workflowFetchTimer)
+    this.workflowFetchTimer = null
+    this.workflowFetchInFlight = false
     for (const off of this.unlisteners) off()
     this.unlisteners = []
     this.chunkReassembler.reset()
@@ -1218,6 +1255,18 @@ export class OmpSession {
     }
     if (!mirrored) this.safeVoid('flushSilentRequests', () => this.flushSilentRequests())
     if (frame.type === 'message_end' || frame.type === 'agent_end') this.scheduleStatsRefresh()
+    // 工作流进度写入的是会话 custom entry，没有专属事件帧：工具开始/结束、
+    // 回合结束与命令终态后增量拉一次 get_entries（1s 节流；无工作流迹象时不发）。
+    // 必须包含 tool_execution_start：前台工作流（background:false）会阻塞到跑完，
+    // 只在结束帧触发的话整个运行期间都看不到进度。
+    if (
+      frame.type === 'tool_execution_start' ||
+      frame.type === 'tool_execution_end' ||
+      frame.type === 'agent_end' ||
+      frame.type === 'prompt_result'
+    ) {
+      this.scheduleWorkflowRefresh()
+    }
     // 回合收尾：把「本轮是否失败」交给自动重试引擎（用户主动打断不算失败）
     if (frame.type === 'agent_end') {
       const failed = this.state.status.lastRunFailed && !this.userAborted
@@ -1274,6 +1323,104 @@ export class OmpSession {
       this.stateTimer = null
       void this.refreshState().catch(() => undefined)
     }, STATS_REFRESH_DELAY_MS)
+  }
+
+  /** 节流触发一次工作流进度增量拉取（帧驱动；无活跃运行时不轮询） */
+  private scheduleWorkflowRefresh(delay = WORKFLOW_REFRESH_DELAY_MS): void {
+    if (this.disposed || this.mirrored) return
+    if (this.workflowFetchTimer !== null) clearTimeout(this.workflowFetchTimer)
+    this.workflowFetchTimer = setTimeout(() => {
+      this.workflowFetchTimer = null
+      void this.refreshWorkflowProgress()
+    }, delay)
+  }
+
+  /**
+   * 拉取会话内工作流进度（get_entries）。
+   *
+   * - 首次全量：仅当消息里出现工作流/ eval 调 workflow 迹象（hasWorkflowTrace）才发，
+   *   普通会话不承受数 MB 的条目扫描；
+   * - 之后按游标增量（since = 上一条 entry id）；
+   * - `unknown_since`（分支/rewind 后原游标不在当前路径）→ 清游标与旧运行，全量重拉一次；
+   * - 旧版 omp 无 get_entries、或失败 → 静默（工作流进度只是增强展示）。
+   */
+  private async refreshWorkflowProgress(): Promise<void> {
+    if (this.disposed || this.mirrored || this.workflowFetchInFlight) return
+    if (this.workflowCursor === null && !hasWorkflowTrace(this.state.messages)) return
+    const epoch = this.workflowEpoch
+    this.workflowFetchInFlight = true
+    try {
+      await this.fetchWorkflowEntries(false, epoch)
+    } finally {
+      this.workflowFetchInFlight = false
+      // 拉取期间历史被重载（reset 已递增 epoch）：旧响应丢弃，按新游标补拉一次；
+      // reset 自己排的 0ms 刷新若在在途期间空跑也会丢，必须在这里重排。
+      if (epoch !== this.workflowEpoch && !this.disposed && !this.mirrored) this.scheduleWorkflowRefresh(0)
+    }
+  }
+
+  private async fetchWorkflowEntries(retried: boolean, epoch: number): Promise<void> {
+    const payload: Record<string, unknown> = this.workflowCursor ? { since: this.workflowCursor } : {}
+    let data: Record<string, unknown>
+    try {
+      data = await this.send('get_entries', payload)
+    } catch (error) {
+      if (this.disposed || this.mirrored || epoch !== this.workflowEpoch) return
+      const code = (error as { code?: unknown } | null)?.code
+      if (!retried && code === 'unknown_since' && this.workflowCursor !== null) {
+        // 游标失效说明当前路径变了：旧分支的运行一并作废，全量重拉一次
+        this.workflowCursor = null
+        this.state.workflowRuns = []
+        this.syncWorkflowPolling()
+        await this.fetchWorkflowEntries(true, epoch)
+      }
+      return
+    }
+    if (this.disposed || this.mirrored || epoch !== this.workflowEpoch) return
+    const entries = Array.isArray(data.entries) ? data.entries : []
+    const cursor = lastWorkflowEntryId(entries)
+    if (cursor !== null) this.workflowCursor = cursor
+    const before = this.state.workflowRuns
+    const merged = mergeWorkflowProgress(before, entries)
+    if (merged !== before) {
+      for (const run of merged) {
+        if (!isWorkflowTerminalStatus(run.status)) continue
+        const previous = before.find((item) => item.runId === run.runId)
+        if (!previous || previous.status !== 'running') continue
+        // 只有本次进程启动后观察到仍在运行的，才把 running→终态当成一次结束事件通知
+        if (!isWorkflowRunFresh(previous, this.processStartedAt)) continue
+        this.safeVoid('workflowNotice', () => reportWorkflowTerminal(this, run))
+      }
+      this.state.workflowRuns = merged
+    }
+    this.syncWorkflowPolling()
+  }
+
+  /** 有 running/paused 且新鲜的运行时开 2s 增量轮询；全部终态或释放后停 */
+  private syncWorkflowPolling(): void {
+    const active =
+      !this.disposed && !this.mirrored && this.state.workflowRuns.some((run) => isWorkflowRunPolling(run, this.processStartedAt))
+    if (active) {
+      if (this.workflowPollTimer === null) {
+        this.workflowPollTimer = setInterval(() => {
+          void this.refreshWorkflowProgress()
+        }, WORKFLOW_POLL_INTERVAL_MS)
+      }
+      return
+    }
+    if (this.workflowPollTimer !== null) {
+      clearInterval(this.workflowPollTimer)
+      this.workflowPollTimer = null
+    }
+  }
+
+  /** 历史重载/分支切换后清掉工作流游标与旧运行，并按需重新全量拉取 */
+  private resetWorkflowProgress(): void {
+    this.workflowEpoch += 1
+    this.workflowCursor = null
+    if (this.state.workflowRuns.length > 0) this.state.workflowRuns = []
+    this.syncWorkflowPolling()
+    this.scheduleWorkflowRefresh(0)
   }
   /** method 型 UI 请求（setWidget 等）不入对话框，直接回空确认 */
   private flushSilentRequests(): void {
@@ -2063,6 +2210,7 @@ export class OmpSession {
             truncated: page.hasMore,
             error: '',
           }
+          this.resetWorkflowProgress()
           return
         } catch (error) {
           logWarn('session', 'Rust 尾页历史不可用，回退 omp 分页', {
@@ -2149,6 +2297,7 @@ export class OmpSession {
         truncated: scratch.historyTurns.length > 0,
         error: '',
       }
+      this.resetWorkflowProgress()
     } catch (error) {
       // 失败文案写进会话状态：忙态给可行动的人话（等本轮结束再重试），其余原样透出；
       // 此前点击「查看完整会话」的失败只落进组件局部 ref，初始加载失败更是只进日志，

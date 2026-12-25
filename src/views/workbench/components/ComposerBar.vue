@@ -53,7 +53,7 @@ import { useDictation } from './use-dictation'
 import { OneshotError } from '@/services/omp/oneshot'
 import { fallbackSlashCommands } from '@/services/omp/skill-commands'
 import { useNow } from '@/composables/useNow'
-import { currentTurnTools, summarizeTools } from './task-hud'
+import { currentTurnTools, summarizeTools, workflowAgentRuns } from './task-hud'
 import { useSticky } from '@/composables/useSticky'
 import { useViewActive } from '@/composables/useViewActive'
 import { formatDurationLong } from '@/services/omp/turn-stats'
@@ -816,8 +816,17 @@ const liveRunCounts = computed(() => {
       !seenSnapshotIds.has(item.id) &&
       (item.parentToolCallId === undefined || turnToolIds.has(item.parentToolCallId)),
   ).length
+  // 会话内后台工作流（pi-dynamic-workflows 插件）的智能体不是 task 工具调用，也不在
+  // subagents 快照里：单独投影后并入计数，否则工作流在跑时输入栏会显示 0 个智能体。
+  const workflowExited = session.isDisposed || session.state.status.exited === true
+  const workflowExtra = workflowAgentRuns(
+    session.state.workflowRuns ?? [],
+    session.processStartedAt,
+    Date.now(),
+    workflowExited,
+  ).filter((agent) => agent.state === 'running').length
   return {
-    agents: summary.agents.filter((agent) => agent.state === 'running').length + detachedExtra,
+    agents: summary.agents.filter((agent) => agent.state === 'running').length + detachedExtra + workflowExtra,
     terminal: summary.terminal.running,
   }
 })

@@ -11,6 +11,7 @@ function state(): SessionUiState {
     focusedFileEndLine: 0, changePreselect: null, changeRequest: 0,
     fileDraftDirty: false, selectedSubagentId: '', forceExpanded: null,
     infoBarExpanded: null, infoOpen: false, proseOnly: false, planNotes: {},
+    focusedWorkflowAgentId: '', focusedWorkflowAgentTick: 0,
   }
 }
 

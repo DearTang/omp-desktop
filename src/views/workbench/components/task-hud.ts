@@ -9,6 +9,12 @@
  */
 import { formatIntlDate } from '@/utils/intl'
 import type { ChatMessage, SubagentLiveProgress, SubagentView, ToolCallView } from '@/services/omp/transcript'
+import {
+  pickWorkflowRun,
+  workflowRunDisplayState,
+  type WorkflowRunDisplayState,
+  type WorkflowRunProgress,
+} from '@/services/omp/workflow-progress'
 
 export interface TerminalRun {
   id: string
@@ -69,6 +75,10 @@ export interface AgentRun {
    * 对齐，光靠工具 id 对不上——把快照 id 带出来，调用方才有可比的键。
    */
   subagentId?: string
+  /** 来源：workflow = 会话内后台工作流（pi-dynamic-workflows）投影，不是 task 工具调用 */
+  source?: 'workflow'
+  /** 工作流智能体 id（与条目 id 不同域，聚焦消息流进度卡时用） */
+  workflowAgentId?: string
 }
 
 /** 展示状态六态（对齐 ZCode 子代理投影；error 按输出文本细分 failed/cancelled） */
@@ -578,6 +588,85 @@ export function summarizeTools(tools: ToolCallView[], context: SummarizeContext 
     },
     agents,
   }
+}
+
+/** 工作流 run 展示态 → 六态展示状态（进度卡与任务面板共用同一词汇表） */
+export function workflowRunStateOf(state: WorkflowRunDisplayState): AgentRunState {
+  switch (state) {
+    case 'running':
+      return 'running'
+    case 'paused':
+      return 'interrupted'
+    case 'completed':
+      return 'success'
+    case 'failed':
+      return 'failed'
+    case 'aborted':
+      return 'cancelled'
+    case 'interrupted':
+      return 'interrupted'
+    default:
+      return 'unknown'
+  }
+}
+
+/** 工作流智能体状态 → 六态：run 已中断/终态时残留的 running 一并降级成中断 */
+export function workflowAgentStateOf(status: string, runState: AgentRunState): AgentRunState {
+  switch (status) {
+    case 'running':
+      return runState === 'running' || runState === 'interrupted' ? runState : 'interrupted'
+    case 'done':
+      return 'success'
+    case 'error':
+      return 'failed'
+    case 'skipped':
+      return 'cancelled'
+    default:
+      return 'unknown'
+  }
+}
+
+function workflowAgentRunStatus(status: string): ToolCallView['status'] {
+  switch (status) {
+    case 'running':
+      return 'running'
+    case 'done':
+      return 'success'
+    case 'error':
+      return 'error'
+    default:
+      return 'unknown'
+  }
+}
+
+/**
+ * 把会话内后台工作流（pi-dynamic-workflows 插件）的进度投影成任务面板的智能体条目。
+ *
+ * 只取当前展示的那一次 run（运行中的优先，否则最近一次）：插件保留多轮历史 run，
+ * 全部摊进面板会被已结束的旧工作流淹没。这些条目是只读投影（无 subagentId），
+ * 不参与后台子智能体完成通知（终态由 workflow-progress 的 running→终态单点补报）。
+ */
+export function workflowAgentRuns(
+  runs: readonly WorkflowRunProgress[] | undefined,
+  processStartedAt: number,
+  now = Date.now(),
+  processExited = false,
+): AgentRun[] {
+  const run = pickWorkflowRun(runs, processStartedAt, now, processExited)
+  if (!run) return []
+  const runState = workflowRunStateOf(workflowRunDisplayState(run, processStartedAt, now, processExited))
+  return run.agents.map((agent) => ({
+    id: `wf:${run.runId}:${agent.id}`,
+    label: agent.label || `#${agent.id}`,
+    status: workflowAgentRunStatus(agent.status),
+    state: workflowAgentStateOf(agent.status, runState),
+    type: agent.phase || agent.model,
+    prompt: agent.promptPreview ?? '',
+    output: agent.resultPreview ?? agent.error ?? '',
+    background: true,
+    source: 'workflow',
+    workflowAgentId: agent.id,
+  }))
 }
 
 /** i18n 文案函数的最小形态（vue-i18n 的 t 兼容此签名） */

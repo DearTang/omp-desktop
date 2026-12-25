@@ -38,6 +38,7 @@ import CapabilityPanel from './CapabilityPanel.vue'
 import { useOmpSettingsStore } from '@/stores/modules/omp-settings'
 import MessageRow from './MessageRow.vue'
 import QuestionHistoryPanel from './QuestionHistoryPanel.vue'
+import WorkflowProgressCard from './WorkflowProgressCard.vue'
 
 const VIRTUALIZE_AFTER = 120
 const VIRTUAL_OVERSCAN_PX = 480
@@ -2209,6 +2210,17 @@ watch(
           <span class="thinking-label">{{ t(pendingLabel.key, pendingLabel.params) }}</span>
         </span>
       </div>
+
+      <!-- 会话内后台工作流（pi-dynamic-workflows 插件）：插件进度只进 custom entry，
+           不进消息流，这里补一张只读进度卡，避免长时间看起来「卡死无输出」。 -->
+      <WorkflowProgressCard
+        v-if="props.session.state.workflowRuns.length > 0"
+        :runs="props.session.state.workflowRuns"
+        :process-started-at="props.session.processStartedAt"
+        :process-exited="props.session.isDisposed || props.session.state.status.exited"
+        :focus-agent-id="sessionUi.focusedWorkflowAgentId"
+        :focus-tick="sessionUi.focusedWorkflowAgentTick"
+      />
       </div>
     </div>
 

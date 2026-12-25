@@ -408,6 +408,146 @@ const MOCK_REMOTE_STATE: EventPayload = {
 
 /** 按会话保存开关覆盖，避免远端操作改写本地或其他会话的预览状态。 */
 const mockSessionStates = new Map<string, Partial<EventPayload>>()
+/** 预览用工作流剧本：每个会话最近一次启动的 runId 与开始时刻，get_entries 按经过时间推进阶段 */
+const mockWorkflowRuns = new Map<string, { runId: string; startedAt: number }>()
+
+/** 预览用工作流进度条目：形状与插件 appendEntry 写入 jsonl 的 custom 条目一致 */
+function mockWorkflowEntries(tabId: string): EventPayload[] {
+  const state = mockWorkflowRuns.get(tabId)
+  if (!state) return []
+  const elapsed = Date.now() - state.startedAt
+  const iso = (offset: number) => new Date(state.startedAt + offset).toISOString()
+  const base = { version: 1, runId: state.runId, name: 'dev-squad 预览', cwd: 'G:/demo' }
+  const entry = (id: string, offset: number, data: EventPayload): EventPayload => ({
+    type: 'custom',
+    id,
+    parentId: null,
+    timestamp: iso(offset),
+    customType: 'pi-dynamic-workflows:progress',
+    data,
+  })
+  const entries: EventPayload[] = [
+    entry('wf-1', 0, {
+      ...base,
+      status: 'running',
+      currentPhase: 'Implement',
+      agentCount: 3,
+      runningCount: 2,
+      doneCount: 1,
+      errorCount: 0,
+      tokens: 18400,
+      estimatedTokens: true,
+      cost: 0.0123,
+      agentIds: [1, 2, 3],
+      agents: [
+        {
+          id: 1,
+          label: 'Intake',
+          status: 'done',
+          phase: 'Intake',
+          model: 'glm-5.3-flash',
+          tokens: 5200,
+          estimatedTokens: true,
+          promptPreview: '整理需求并拆分为可并行子任务…',
+          resultPreview: '拆出 3 个独立子任务：数据层 / 进度卡 / 验证。',
+        },
+        {
+          id: 2,
+          label: '数据层实现',
+          status: 'running',
+          phase: 'Implement',
+          model: 'glm-5.3-flash',
+          tokens: 7100,
+          estimatedTokens: true,
+          promptPreview: '实现 workflow-progress 合并与轮询…',
+        },
+        {
+          id: 3,
+          label: '进度卡界面',
+          status: 'running',
+          phase: 'Implement',
+          model: 'glm-5.3-flash',
+          tokens: 6100,
+          estimatedTokens: true,
+          promptPreview: '在消息流末尾渲染只读进度卡…',
+        },
+      ],
+    }),
+  ]
+  if (elapsed >= 6000) {
+    entries.push(
+      entry('wf-2', 6000, {
+        ...base,
+        status: 'running',
+        currentPhase: 'Review',
+        agentCount: 3,
+        runningCount: 1,
+        doneCount: 2,
+        errorCount: 0,
+        tokens: 26800,
+        estimatedTokens: true,
+        cost: 0.0198,
+        agentIds: [1, 2, 3],
+        agents: [
+          {
+            id: 2,
+            label: '数据层实现',
+            status: 'done',
+            phase: 'Implement',
+            model: 'glm-5.3-flash',
+            tokens: 9600,
+            estimatedTokens: true,
+            promptPreview: '实现 workflow-progress 合并与轮询…',
+            resultPreview: '已完成 merge / polling / 通知接线，单测通过。',
+          },
+          {
+            id: 3,
+            label: '进度卡界面',
+            status: 'running',
+            phase: 'Review',
+            model: 'glm-5.3-flash',
+            tokens: 6800,
+            estimatedTokens: true,
+            promptPreview: '在消息流末尾渲染只读进度卡…',
+          },
+        ],
+      }),
+    )
+  }
+  if (elapsed >= 12000) {
+    entries.push(
+      entry('wf-3', 12000, {
+        ...base,
+        status: 'completed',
+        currentPhase: 'Review',
+        agentCount: 3,
+        runningCount: 0,
+        doneCount: 3,
+        errorCount: 0,
+        tokens: 31200,
+        estimatedTokens: true,
+        cost: 0.0231,
+        durationMs: 12000,
+        agentIds: [1, 2, 3],
+        resultPreview: '工作流完成：数据层、进度卡、验证全部通过。',
+        agents: [
+          {
+            id: 3,
+            label: '进度卡界面',
+            status: 'done',
+            phase: 'Review',
+            model: 'glm-5.3-flash',
+            tokens: 7400,
+            estimatedTokens: true,
+            promptPreview: '在消息流末尾渲染只读进度卡…',
+            resultPreview: '进度卡渲染完成并通过浏览器预览检查。',
+          },
+        ],
+      }),
+    )
+  }
+  return entries
+}
 
 /** 预览用会话统计：get_session_stats 同构 */
 const MOCK_SESSION_STATS: EventPayload = {
@@ -457,6 +597,43 @@ function scriptedAnswer(tabId: string, promptId: unknown, message: string, noSes
     promptId,
     message: { id: 'm-user', role: 'user', content: [{ type: 'text', text: message }] },
   })
+  // 工作流剧本：消息点名「工作流」→ 发一条 eval 工具调用并登记 mock run。
+  // get_entries 按时序返回插件格式的 custom 进度条目，进度卡 / 任务面板 /
+  // 输入栏角标 / 侧栏运行态 / 终态通知都靠这条链路在浏览器预览里肉眼验收。
+  if (message.includes('工作流')) {
+    const startedAt = Date.now()
+    const runId = `preview-workflow-${startedAt.toString(36)}`
+    mockWorkflowRuns.set(tabId, { runId, startedAt })
+    frame(tabId, { type: 'agent_start' })
+    const messageId = `m-workflow-${startedAt}`
+    frame(tabId, { type: 'message_start', message: { id: messageId, role: 'assistant' } })
+    frame(tabId, {
+      type: 'message_update',
+      message: { id: messageId, role: 'assistant' },
+      data: { type: 'text_delta', delta: '已启动后台工作流，进度见消息流末尾的进度卡。' },
+    })
+    const toolId = `call-workflow-${startedAt}`
+    frame(tabId, {
+      type: 'tool_execution_start',
+      toolCallId: toolId,
+      toolName: 'eval',
+      messageId,
+      args: { code: 'await tool.workflow({ script: "dev-squad.js", args: { task: "预览" } })' },
+    })
+    later(200, () => {
+      frame(tabId, {
+        type: 'tool_execution_end',
+        toolCallId: toolId,
+        toolName: 'eval',
+        isError: false,
+        messageId,
+        result: { content: [{ type: 'text', text: `workflow started: ${runId}` }] },
+      })
+      frame(tabId, { type: 'message_end', message: { id: messageId, role: 'assistant', stopReason: 'stop' } })
+      frame(tabId, { type: 'agent_end', isTerminal: true })
+    })
+    return
+  }
   // 计划剧本：消息**明确要计划**才走这条 → 回一条「## 实施计划」停下。
   // 预览必备——智能计划卡片、待确认徽标、模式联动（自动进 plan / 批准恢复）全靠这条链路。
   //
@@ -1684,6 +1861,15 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         case 'get_messages_page':
           later(30, () => response(tabId, id, true, { messages: [], totalMessages: 0 }))
           break
+        case 'get_entries': {
+          const all = mockWorkflowEntries(tabId)
+          const since = typeof parsed.since === 'string' ? parsed.since : ''
+          const index = since ? all.findIndex((item) => item.id === since) : -1
+          let entries = all
+          if (since) entries = index >= 0 ? all.slice(index + 1) : []
+          later(30, () => response(tabId, id, true, { entries, leafId: all.at(-1)?.id ?? null }))
+          break
+        }
         case 'prompt': {
           const message = String(parsed.message ?? '')
           const name = /^\/(\S+)/.exec(message.trim())?.[1] ?? ''

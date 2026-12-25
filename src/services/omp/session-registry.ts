@@ -12,6 +12,7 @@ import { getRunRecord, isExpired, clearRunningRecord, clearAbnormalMark, isFailu
 import { appWorkingSetBytes } from './memory-pressure'
 import { findPendingPlanId } from './turn-stats'
 import { transcriptTextChars, type TodoPhaseView } from './transcript'
+import { hasRunningWorkflow as hasRunningWorkflowRun } from './workflow-progress'
 import { clearMarkdownCaches } from './markdown'
 
 /**
@@ -932,6 +933,7 @@ export function isSessionBusy(session: OmpSession | null | undefined): boolean {
   if (hasPendingUiRequest(session)) return true
   if (hasRunningTool(session)) return true
   if (hasRunningSubagent(session)) return true
+  if (hasRunningWorkflow(session)) return true
   // 后台在途与 taskRunState 同口径：同一份判据两处各写一遍必然走偏，
   // 复用它避免再出现「小点说在跑、归档却放行」的裂缝。
   if (status.hasPendingAsyncWork && !isStaleBusy(session.state.lastFrameAt, Date.now())) return true
@@ -1054,6 +1056,7 @@ export function hasLiveWork(session: OmpSession | null | undefined): boolean {
   // 不能假设调用方构造的是完整的 createTranscriptState（缺字段时判成不在跑，
   // 表现为指示器整枚消失——宁可少判也不能抛错崩掉整条 computed 链）。
   if ((session.state.subagents ?? []).some((agent) => agent.status === 'running')) return true
+  if (hasRunningWorkflow(session)) return true
   // 工具条目套 STALE_TOOL_MS 上界（与 isSessionBusy 的会话级一小时上界不同档）：
   // 丢了终态帧的 running 条目不能把界面永久钉成「运行中」——任务面板转圈永不熄灭、
   // 输入栏计时永远走。锚点优先条目自己的 startedAt，其次其最近活动帧，最后会话帧流。
@@ -1071,6 +1074,22 @@ export function hasLiveWork(session: OmpSession | null | undefined): boolean {
     }
   }
   return status.hasPendingAsyncWork === true && !isStaleBusy(session.state.lastFrameAt, now)
+}
+
+/**
+ * 会话内后台工作流（pi-dynamic-workflows 插件）是否仍在运行。
+ *
+ * 工作流在会话主回合结束后仍可能在后台跑（插件独立推进度条目），
+ * 与子智能体同属「当前没有流式输出但仍在干活」。新鲜度判据在
+ * workflow-progress：只认本次进程启动之后写入、且 1 小时内有更新的 running，
+ * 恢复历史里残留的 running 不会把会话永远钉成忙。
+ */
+export function hasRunningWorkflow(session: OmpSession | null | undefined): boolean {
+  if (!session || session.isDisposed) return false
+  const status = session.state?.status
+  if (!status) return false
+  if (status.exitCode !== null && status.exitCode !== undefined) return false
+  return hasRunningWorkflowRun(session.state.workflowRuns, session.processStartedAt)
 }
 
 /**

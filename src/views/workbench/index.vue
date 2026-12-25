@@ -317,6 +317,7 @@ const {
   hudIdle,
   hudSummary,
   hudAgents,
+  hudWorkflowAgents,
   hudRuns,
   infoBarExpanded,
   toggleInfoBar,
@@ -890,6 +891,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
                 :phases="hudPhases"
                 :tools="hudTools"
                 :subagents="activeSession.state.subagents"
+                :workflow-agents="hudWorkflowAgents"
                 :history-busy="activeSession.historyProgress?.value.loading === true"
                 :idle="hudIdle"
                 :active-agent-id="sessionUi.focusedAgentId"

@@ -21,6 +21,23 @@ function fakeSession(mutate: (state: ReturnType<typeof createTranscriptState>) =
   } as unknown as OmpSession
 }
 
+function workflowSession(updatedAt: number, status = 'running'): OmpSession {
+  const session = fakeSession((state) => {
+    state.workflowRuns.push({
+      runId: 'wf-1',
+      name: 'dev-squad',
+      status,
+      agentCount: 1,
+      runningCount: status === 'running' ? 1 : 0,
+      doneCount: 0,
+      errorCount: 0,
+      agents: [],
+      updatedAt,
+    })
+  })
+  return Object.assign(session, { processStartedAt: Date.now() - 5000 })
+}
+
 describe('isSessionBusy', () => {
   it('空会话不算忙（空闲自动退出得以正常工作）', () => {
     expect(isSessionBusy(fakeSession())).toBe(false)
@@ -112,6 +129,13 @@ describe('isSessionBusy', () => {
       }
     })
     expect(isSessionBusy(session)).toBe(false)
+  })
+
+  it('会话内后台工作流仍在推进时算忙；进程启动前的历史残留不算', () => {
+    const now = Date.now()
+    expect(isSessionBusy(workflowSession(now - 1000))).toBe(true)
+    expect(isSessionBusy(workflowSession(now - 60_000))).toBe(false)
+    expect(isSessionBusy(workflowSession(now - 1000, 'completed'))).toBe(false)
   })
 
   it('omp 侧有排队消息时算忙（steer/followUp 未消化完）', () => {
@@ -298,6 +322,13 @@ describe('hasLiveWork（界面运行中判据）', () => {
       })
     })
     expect(hasLiveWork(blind)).toBe(true)
+  })
+
+  it('会话内后台工作流仍在推进时算在跑；历史残留不算', () => {
+    const now = Date.now()
+    expect(hasLiveWork(workflowSession(now - 1000))).toBe(true)
+    expect(hasLiveWork(workflowSession(now - 60_000))).toBe(false)
+    expect(hasLiveWork(workflowSession(now - 1000, 'paused'))).toBe(false)
   })
 
   it('卡住不动的后台标志位仍受静默上界约束（不会让表盘永久空转）', () => {

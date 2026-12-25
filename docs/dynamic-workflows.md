@@ -32,6 +32,21 @@ WorkflowPanel 点「运行」
 - `report` / `join` 在脚本内同步聚合；`artifact` 只把内容放进返回值，落盘由宿主补。
 - `/workflows exec` **只接受** `.pi/workflows/pending/` 下的脚本（插件侧防任意路径执行）。
 
+## 会话内进度可视化
+
+模型经 `workflow` 工具在**当前会话**里跑工作流时（不是工作流中心那条磁盘摘要链路），
+插件会把 `pi-dynamic-workflows:progress` 自定义条目增量写进会话记录；桌面端通过
+RPC `get_entries(since)` 拉取并归并（`src/services/omp/workflow-progress.ts`）：
+
+- 只在当前会话已出现工作流调用痕迹（工具名含 workflow，或 `eval` 参数含 workflow）后
+  才首次全量拉取，之后每 2 秒增量轮询；游标失效（分支/回退 `unknown_since`）自动全量重拉一次。
+- `updatedAt` 取条目时间戳：早于当前 omp 进程启动或超过 1 小时视为陈旧，展示「已中断」
+  且不计忙碌；`paused` 不算忙碌。
+- 展示面：消息流末尾只读进度卡（`WorkflowProgressCard.vue`）、任务面板智能体列表、
+  输入栏运行角标、侧栏会话运行态；run 从 running 变终态时只发一次完成/失败通知。
+- 只读镜像：不提供停止按钮，工作流有独立生命周期；`get_subagent_messages` 不认工作流
+  agent，点击任务面板条目只聚焦消息流卡片对应项，不开右侧详情。
+
 ## 目录布局
 
 ```

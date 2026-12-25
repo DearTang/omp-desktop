@@ -11,7 +11,7 @@ import {
 import type { SessionUiState, SideTab } from './session-ui-state'
 import { openSidePanel } from './session-ui-state'
 import type { OpenTask } from './workbench-types'
-import { AGENT_STATE_LABEL_KEYS, currentTurnHasTodo, currentTurnTools, summarizeTools } from './task-hud'
+import { AGENT_STATE_LABEL_KEYS, currentTurnHasTodo, currentTurnTools, summarizeTools, workflowAgentRuns } from './task-hud'
 
 /** 欢迎态能渲染的面板：都不需要会话进程（预览可手输本机 URL 打开） */
 const WELCOME_SIDE_PANELS: Partial<Record<SideTab, true>> = { files: true, git: true, preview: true }
@@ -39,7 +39,17 @@ export function useWorkbenchPanels(options: PanelOptions) {
   const hudSummary = computed(() =>
     summarizeTools(hudTools.value, { idle: hudIdle.value, subagents: activeSession.value?.state.subagents ?? [] }),
   )
-  const hudAgents = computed(() => hudSummary.value.agents)
+  const hudWorkflowAgents = computed(() => {
+    const session = activeSession.value
+    if (!session) return []
+    return workflowAgentRuns(
+      session.state.workflowRuns ?? [],
+      session.processStartedAt,
+      Date.now(),
+      session.isDisposed || session.state.status.exited === true,
+    )
+  })
+  const hudAgents = computed(() => [...hudSummary.value.agents, ...hudWorkflowAgents.value])
   const hudRuns = computed(() => hudSummary.value.terminal.runs)
 
   const infoBarExpanded = computed(() => sessionUi.value.infoBarExpanded ?? settings.sessionInfoBarExpanded)
@@ -52,6 +62,15 @@ export function useWorkbenchPanels(options: PanelOptions) {
   const sessionNameText = computed(() => activeSession.value?.state.status.sessionName || t('omp.unnamed'))
 
   function openAgentTab(id: string): void {
+    const agent = hudAgents.value.find((item) => item.id === id)
+    // 工作流智能体没有子会话转录可看：聚焦消息流末尾的进度卡并展开该条，不开右侧详情
+    if (agent?.source === 'workflow') {
+      sessionUi.value.focusedWorkflowAgentId = agent.workflowAgentId ?? ''
+      sessionUi.value.focusedWorkflowAgentTick += 1
+      sessionUi.value.focusedAgentId = ''
+      sessionUi.value.focusedRunId = ''
+      return
+    }
     sessionUi.value.focusedAgentId = id
     sessionUi.value.focusedRunId = ''
     openSidePanel(sessionUi.value, 'agents')
@@ -249,6 +268,7 @@ export function useWorkbenchPanels(options: PanelOptions) {
     hudIdle,
     hudSummary,
     hudAgents,
+    hudWorkflowAgents,
     hudRuns,
     infoBarExpanded,
     toggleInfoBar,
