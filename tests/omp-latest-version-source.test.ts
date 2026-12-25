@@ -149,6 +149,8 @@ const CTX = { registry: 'https://registry.npmjs.org', platform: 'windows', arch:
 function stubNpmSources(options: {
   registry?: string
   main?: string | null
+  middleLatest?: string | null
+  middleVersions?: string[] | null
   nativesLatest?: string | null
   nativesVersions?: string[] | null
   github?: string | null
@@ -163,6 +165,19 @@ function stubNpmSources(options: {
     if (target === `${registry}/@oh-my-pi/pi-coding-agent/latest`) {
       if (options.main == null) throw new Error('registry unreachable')
       return { version: options.main }
+    }
+    // 中间包未单独指定时跟平台包同一状态（历史用例只给了平台包数据）
+    if (target === `${registry}/-/package/@oh-my-pi/pi-natives/dist-tags`) {
+      const latest = options.middleLatest === undefined ? options.nativesLatest : options.middleLatest
+      if (latest == null) throw new Error('dist-tags unreachable')
+      return { latest }
+    }
+    if (target === `${registry}/@oh-my-pi/pi-natives`) {
+      const versions = options.middleVersions === undefined ? options.nativesVersions : options.middleVersions
+      if (versions == null) throw new Error('versions unreachable')
+      const map: Record<string, unknown> = {}
+      for (const version of versions) map[version] = {}
+      return { versions: map }
     }
     if (target === `${registry}/-/package/@oh-my-pi/pi-natives-win32-x64/dist-tags`) {
       if (options.nativesLatest == null) throw new Error('dist-tags unreachable')
@@ -221,6 +236,26 @@ describe('npm 天花板与原生二进制对齐', () => {
       if (url.startsWith('https://api.github.com')) continue
       expect(url).toContain('registry.npmmirror.com')
     }
+  })
+
+  it('平台包已同步、中间包滞后时回落到中间包最高版本（2026-12-24 镜像同步事故形态）', async () => {
+    stubNpmSources({
+      registry: 'https://registry.npmmirror.com',
+      main: '19.8.14',
+      middleLatest: '19.8.12',
+      middleVersions: ['19.8.12', '19.8.13'],
+      nativesLatest: '19.8.14',
+      nativesVersions: ['19.8.13', '19.8.14'],
+      github: '19.8.14',
+    })
+
+    const result = await fetchLatestOmpVersion('npm', {
+      ...CTX,
+      registry: 'https://registry.npmmirror.com',
+    })
+
+    expect(result.latest).toBe('19.8.13')
+    expect(result.source).toBe('npm')
   })
 
   it('平台或架构未知时无从对齐，天花板照旧取主包版本（健康检查兜底）', async () => {

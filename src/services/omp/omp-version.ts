@@ -147,8 +147,29 @@ export function pickAlignedLatest(mainLatest: string, nativesVersions: string[])
   return candidates.reduce((best, current) => (compareVersions(best, current) >= 0 ? best : current))
 }
 
+/** 单个包与 mainLatest 对齐的上限；探测不到更低版本时返回 null（不降级） */
+async function alignedCapForPackage(
+  registry: string,
+  pkg: string,
+  mainLatest: string,
+): Promise<string | null> {
+  const latest = await readNativesDistLatest(registry, pkg)
+  if (latest && latest === mainLatest) return mainLatest
+  const versions = await readNativesVersions(registry, pkg)
+  if (versions.length) {
+    return pickAlignedLatest(mainLatest, versions) ?? mainLatest
+  }
+  // 版本列表拿不到：dist-tag 有值且不超前时信 dist-tag（镜像同步滞后的常见形态）
+  return latest && !isVersionOutdated(mainLatest, latest) ? latest : null
+}
+
 /**
  * npm 渠道天花板对齐原生二进制包。
+ *
+ * 主包精确钉死中间包 `@oh-my-pi/pi-natives`，中间包再钉死平台包
+ * `@oh-my-pi/pi-natives-<平台>`：两侧都可能滞后。只查平台包会漏掉中间包缺失
+ * （2026-12-24 实测镜像的平台包已到 19.8.14、中间包停在 19.8.13，bun 报
+ * `@oh-my-pi/pi-natives@19.8.14 failed to resolve`），两个包都要对齐取交集上限。
  *
  * 快路径走 dist-tags（一次小请求，两边一致即对齐）；不一致再拉版本列表找交集上限。
  * 所有探测都失败时回退主包版本（fail-open：更新侧还有健康检查 + 自动回滚兜底）。
@@ -160,15 +181,12 @@ async function alignWithNatives(
 ): Promise<string> {
   const suffix = nativesPackageSuffix(context?.platform, context?.arch)
   if (!suffix) return mainLatest
-  const pkg = `@oh-my-pi/pi-natives-${suffix}`
-  const nativesLatest = await readNativesDistLatest(registry, pkg)
-  if (nativesLatest && nativesLatest === mainLatest) return mainLatest
-  const versions = await readNativesVersions(registry, pkg)
-  if (versions.length) {
-    return pickAlignedLatest(mainLatest, versions) ?? mainLatest
+  let target = mainLatest
+  for (const pkg of ['@oh-my-pi/pi-natives', `@oh-my-pi/pi-natives-${suffix}`]) {
+    const cap = await alignedCapForPackage(registry, pkg, target)
+    if (cap && compareVersions(cap, target) < 0) target = cap
   }
-  // 版本列表拿不到：dist-tag 有值且不超前时信 dist-tag（镜像同步滞后的常见形态）
-  return nativesLatest && !isVersionOutdated(mainLatest, nativesLatest) ? nativesLatest : mainLatest
+  return target
 }
 
 /**
