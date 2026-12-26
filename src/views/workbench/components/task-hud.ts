@@ -663,6 +663,8 @@ export function workflowAgentRuns(
     type: agent.phase || agent.model,
     prompt: agent.promptPreview ?? '',
     output: agent.resultPreview ?? agent.error ?? '',
+    // 插件开启 persistAgentSessions 后子会话落盘：详情窗口按它读本地转录
+    sessionFile: agent.sessionFile,
     background: true,
     source: 'workflow',
     workflowAgentId: agent.id,

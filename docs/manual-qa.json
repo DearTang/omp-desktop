@@ -750,6 +750,30 @@
         "会话内后台工作流进度可视化需求｜2026-12-25"
       ],
       "history": []
+    },
+    {
+      "id": "QA-083",
+      "feature": "上下文容量面板的 billion-context 压缩账本",
+      "testPoint": "已安装并启用 billion-context 且当前会话加载该插件的真实桌面会话里，打开上下文容量面板可见「上下文压缩」小节：压缩块数、净省 tokens、上下文占比与实测 bili 状态一致，「运行 /acp」按钮把 /acp 作为普通提示发出并收到插件通知；停用插件或未加载插件的会话不显示该小节；远程端不显示。",
+      "recordedAt": "2026-12-26T18:47:00+08:00",
+      "version": "2.18.0",
+      "regression": false,
+      "preconditions": [
+        "启动包含本次改动的 OMP Desktop 测试包，版本与源码 Cargo.toml 一致",
+        "全局启用 billion-context 插件（~/.omp/plugins/omp-plugins.lock.json 中 billion-context 未禁用），并有一个上下文使用量足以产生压缩块的会话"
+      ],
+      "steps": [
+        "在有压缩块的会话里点击状态条上下文胶囊打开上下文容量面板，核对「上下文压缩」小节的压缩块数、净省 tokens、上下文占比与 /acp 输出或 bili 状态接口一致",
+        "点击小节里的「运行 /acp」按钮，确认输入区发出 /acp 命令并收到插件返回的压缩状态通知",
+        "打开一个未加载 bili 工具的新会话（或停用插件后重开会话），确认上下文容量面板不显示「上下文压缩」小节",
+        "切到远程端打开同一面板，确认不显示「上下文压缩」小节"
+      ],
+      "expected": "仅当 billion-context 已安装、全局启用且当前会话实际加载时展示压缩小节，数值与 bili 账本一致；未加载 / 停用 / 读取失败时整段隐藏；「运行 /acp」复用斜杠命令通道；远程端不展示。",
+      "status": "pending",
+      "sources": [
+        "上下文容量面板展示 billion-context 压缩账本需求｜2026-12-26"
+      ],
+      "history": []
     }
   ],
   "archived": [

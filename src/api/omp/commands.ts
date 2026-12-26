@@ -12,6 +12,7 @@ import type { ZcodeProxyInfo } from '@/config/ompProviders'
 import type { ProjectStackSnapshot, SkillCatalogUserPatch } from '@/config/skillCatalog'
 import type {
   AppPerfSnapshot,
+  BiliSessionStatus,
   OmpDaemonUnitsSnapshot,
   CapabilitiesSnapshot,
   SkillFilesSnapshot,
@@ -1065,6 +1066,14 @@ export type PluginScope = 'user' | 'project'
 
 export function listPlugins(): Promise<PluginListSnapshot> {
   return invokeCommand<PluginListSnapshot>('list_plugins')
+}
+
+/**
+ * 读取当前会话的 billion-context 压缩账本（上下文容量面板的「上下文压缩」小节）。
+ * 插件未安装 / 已停用 / 本会话未加载 / 读不到数据时返回 null，调用方据此隐藏小节。
+ */
+export function readBiliStatus(tabId: string, sessionId: string): Promise<BiliSessionStatus | null> {
+  return invokeCommand<BiliSessionStatus | null>('read_bili_status', { tabId, sessionId })
 }
 
 export function listPluginMarketplaces(): Promise<PluginMarketplaceSource[]> {

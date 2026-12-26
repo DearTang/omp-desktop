@@ -1338,8 +1338,8 @@ export class OmpSession {
   /**
    * 拉取会话内工作流进度（get_entries）。
    *
-   * - 首次全量：仅当消息里出现工作流/ eval 调 workflow 迹象（hasWorkflowTrace）才发，
-   *   普通会话不承受数 MB 的条目扫描；
+   * - 首次全量：仅当消息里出现工作流工具 / eval / shell 跑 `workflow` CLI 的迹象
+   *   （hasWorkflowTrace）才发，普通会话不承受数 MB 的条目扫描；
    * - 之后按游标增量（since = 上一条 entry id）；
    * - `unknown_since`（分支/rewind 后原游标不在当前路径）→ 清游标与旧运行，全量重拉一次；
    * - 旧版 omp 无 get_entries、或失败 → 静默（工作流进度只是增强展示）。

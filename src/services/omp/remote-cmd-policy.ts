@@ -439,6 +439,8 @@ const READ_EXPLICIT: Record<string, true> = {
   'workflow_get_run': true,
   'workflow_capabilities': true,
   'plugin_features': true,
+  // bili 本地压缩账本：只服务桌面端上下文面板，远程端无入口
+  'read_bili_status': true,
   'plugin_doctor': true,
   'plugin_check_updates': true,
   'test_provider_connection': true,

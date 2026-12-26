@@ -383,6 +383,7 @@ const MOCK_STATE: EventPayload = {
     { name: 'web_search', description: '网页搜索（mock）', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
     { name: 'memory_edit', description: '记忆编辑（mock）', parameters: { type: 'object', properties: {} } },
     { name: 'eval', description: '动态工作流脚本（mock）', parameters: { type: 'object', properties: {} } },
+    { name: 'acp_status', description: 'billion-context 压缩状态（mock）', parameters: { type: 'object', properties: {} } },
     { name: 'mcp__example-stdio_read_file', description: 'MCP 文件读取（mock）', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
     { name: 'mcp__example-stdio_search', description: 'MCP 搜索（mock）', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
     { name: 'mcp__demo-remote_fetch', description: 'MCP 远程抓取（mock）', parameters: { type: 'object', properties: { url: { type: 'string' } } } },
@@ -460,6 +461,7 @@ function mockWorkflowEntries(tabId: string): EventPayload[] {
           tokens: 7100,
           estimatedTokens: true,
           promptPreview: '实现 workflow-progress 合并与轮询…',
+          sessionFile: 'C:/preview/sessions/workflow-agent-2.jsonl',
         },
         {
           id: 3,
@@ -470,6 +472,7 @@ function mockWorkflowEntries(tabId: string): EventPayload[] {
           tokens: 6100,
           estimatedTokens: true,
           promptPreview: '在消息流末尾渲染只读进度卡…',
+          sessionFile: 'C:/preview/sessions/workflow-agent-3.jsonl',
         },
       ],
     }),
@@ -1812,6 +1815,17 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
         { id: 'preview-done', taskId: 'preview-done', title: '预览会话 · 完成', kind: 'done', detail: '' },
         { id: 'preview-failed', taskId: 'preview-failed', title: '预览会话 · 失败', kind: 'failed', detail: '' },
       ] as unknown as T
+    case 'get_session_history_page':
+      // 工作流子智能体转录（详情窗按 sessionFile 读本地会话尾页）
+      return {
+        messages: [
+          { id: 'wf-u1', role: 'user', content: [{ type: 'text', text: '（预览模式）工作流子智能体的任务描述' }] },
+          { id: 'wf-a1', role: 'assistant', content: [{ type: 'text', text: '（预览模式）工作流子智能体的实时执行记录与工具调用。' }] },
+        ],
+        hasMore: false,
+        totalMessages: 2,
+        warnings: [],
+      } as unknown as T
     case 'agent_start': {
       const remote = args.remoteHostId != null
       remoteTabs.set(tabId, remote)
@@ -2664,6 +2678,19 @@ export async function invokeMock<T>(cmd: string, args: EventPayload = {}): Promi
       }
       return runId as T
     }
+    case 'read_bili_status':
+      return {
+        installed: true,
+        enabled: true,
+        version: '0.1.219',
+        blocks: 7,
+        netSaved: 228217,
+        foldCount: 7,
+        cacheHitPct: 89,
+        contextTokens: 60350,
+        contextLimit: 1000000,
+        webUrl: 'http://127.0.0.1:33445/__bili/#/session/mock-session',
+      } as T
     case 'list_plugins':
       return MOCK_PLUGINS as T
     case 'list_plugin_marketplaces':

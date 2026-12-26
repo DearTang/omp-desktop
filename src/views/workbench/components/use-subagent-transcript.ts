@@ -12,9 +12,11 @@
 import { onActivated, onBeforeUnmount, onDeactivated, ref, watch, type Ref } from 'vue'
 import { i18n } from '@/languages'
 import type { OmpSession } from '@/services/omp/rpc-client'
+import { getSessionHistoryPage } from '@/api/omp/commands'
 import {
   createTranscriptState,
   enforceTextBudget,
+  mergeHistoryPage,
   transcriptTextChars,
   trimOldestTurns,
   type ChatMessage,
@@ -218,6 +220,103 @@ export function useSubagentTranscript(
     }
     // 回来时补一次增量，然后按运行状态恢复轮询（失活期间可能已经跑完）
     if (!subagentId.value) return
+    void pull()
+    if (running.value) startPolling()
+  })
+
+  return { messages, loading, error, reload: pull }
+}
+
+/**
+ * 工作流子智能体转录：插件把子会话落盘后，按 sessionFile 走 Rust 会话尾页
+ * 读本地 jsonl（omp RPC 的 get_subagent_messages 只认注册表内的子会话，不认它）。
+ * 运行中每 2.5s 重读尾页；终态补拉一次并停轮询。
+ */
+export function useWorkflowTranscript(sessionFile: Ref<string | undefined>, running: Ref<boolean>) {
+  const messages = ref<ChatMessage[]>([])
+  const loading = ref(false)
+  const error = ref('')
+  let pollTimer: ReturnType<typeof setInterval> | null = null
+  let pullSeq = 0
+
+  function stopPolling(): void {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
+  }
+
+  function startPolling(): void {
+    stopPolling()
+    pollTimer = setInterval(() => {
+      if (running.value && sessionFile.value) void pull()
+      else stopPolling()
+    }, POLL_INTERVAL_MS)
+  }
+
+  function clear(): void {
+    pullSeq += 1
+    stopPolling()
+    messages.value = []
+    error.value = ''
+    loading.value = false
+  }
+
+  async function pull(): Promise<void> {
+    const file = sessionFile.value
+    const seq = ++pullSeq
+    if (!file) return
+    loading.value = true
+    try {
+      const page = await getSessionHistoryPage(file)
+      if (seq !== pullSeq || sessionFile.value !== file) return
+      const scratch = createTranscriptState()
+      mergeHistoryPage(scratch, page.messages)
+      messages.value = trimSubagentMessages(scratch.messages, running.value)
+      error.value = ''
+    } catch (cause) {
+      if (seq !== pullSeq || sessionFile.value !== file) return
+      error.value = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      if (seq === pullSeq) loading.value = false
+    }
+  }
+
+  watch(
+    sessionFile,
+    (file) => {
+      clear()
+      if (!file) return
+      void pull()
+      if (running.value) startPolling()
+    },
+    { immediate: true, flush: 'sync' },
+  )
+
+  watch(running, (isRunning, wasRunning) => {
+    if (isRunning && !wasRunning) startPolling()
+    else if (wasRunning && !isRunning) {
+      if (sessionFile.value) void pull()
+      stopPolling()
+    }
+  })
+
+  onBeforeUnmount(() => {
+    pullSeq += 1
+    stopPolling()
+  })
+
+  let activatedOnce = false
+  onDeactivated(() => {
+    pullSeq += 1
+    stopPolling()
+  })
+  onActivated(() => {
+    if (!activatedOnce) {
+      activatedOnce = true
+      return
+    }
+    if (!sessionFile.value) return
     void pull()
     if (running.value) startPolling()
   })

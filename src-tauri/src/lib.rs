@@ -14,6 +14,7 @@ mod auth_capture;
 #[cfg(test)]
 #[allow(dead_code)]
 mod build_env;
+mod bili_status;
 mod builtin_skills;
 mod capabilities;
 mod cc_safety_net;
@@ -547,6 +548,7 @@ pub fn run() {
                 git::git_operation,
                 context_files::save_context_file,
                 context_files::snapshot_context_file,
+                bili_status::read_bili_status,
                 plugins::list_plugins,
                 plugins::list_plugin_marketplaces,
                 plugins::list_marketplace_plugins,

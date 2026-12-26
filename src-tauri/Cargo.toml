@@ -145,6 +145,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Graphics_Gdi",
     # window_material.rs：Win10 降级按名解析 SetWindowCompositionAttribute
     "Win32_System_LibraryLoader",
+    # bili_status.rs：按 omp 子进程 pid 枚举 127.0.0.1 监听端口（GetExtendedTcpTable）
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
 ] }
 
 [profile.dev]

@@ -85,6 +85,46 @@ describe('OmpSession 工作流进度拉取', () => {
     expect(types).toContain('get_entries')
   })
 
+  it('shell 跑 workflow CLI 启动的工作流也能触发首次拉取（dev-squad 经 bash 调用）', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const session = new OmpSession('workflow-cli-trace')
+    const types: string[] = []
+    mockSend(session, async (type) => {
+      types.push(type)
+      if (type === 'get_entries') return { entries: [], leafId: null }
+      return {}
+    })
+    ;(session as unknown as Internals).onFrame({
+      type: 'tool_execution_start',
+      toolCallId: 'call-wf-cli',
+      toolName: 'bash',
+      args: { command: 'workflow --script @C:/skills/dev-squad.js --args @G:/tmp/args.json' },
+    })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(types).toContain('get_entries')
+  })
+
+  it('shell 命令只是正文里提到 workflow 时不触发首次拉取', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const session = new OmpSession('workflow-cli-note')
+    const types: string[] = []
+    mockSend(session, async (type) => {
+      types.push(type)
+      if (type === 'get_entries') return { entries: [], leafId: null }
+      return {}
+    })
+    ;(session as unknown as Internals).onFrame({
+      type: 'tool_execution_start',
+      toolCallId: 'call-note',
+      toolName: 'bash',
+      args: { command: 'git commit -m "note: workflow --script 是 CLI"' },
+    })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(types).not.toContain('get_entries')
+  })
+
   it('reset 与在途 get_entries 竞态：旧响应丢弃且按新游标重拉', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))

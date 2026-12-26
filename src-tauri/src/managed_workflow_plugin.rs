@@ -100,9 +100,44 @@ pub(crate) async fn ensure_for_app() -> EnsureResult {
     let Some(home) = crate::plugins::user_home() else {
         return EnsureResult::skipped("无法定位用户目录".to_string());
     };
-    tauri::async_runtime::spawn_blocking(move || ensure_embedded(&home.join(".omp/plugins")))
-        .await
-        .unwrap_or_else(|error| EnsureResult::skipped(format!("受管插件安装任务异常：{error}")))
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = ensure_embedded(&home.join(".omp/plugins"));
+        if result.status != "skipped" {
+            if let Err(error) = ensure_workflow_settings(&home) {
+                log::warn!("动态工作流设置写入失败：{error}");
+            }
+        }
+        result
+    })
+    .await
+    .unwrap_or_else(|error| EnsureResult::skipped(format!("受管插件安装任务异常：{error}")))
+}
+
+/// 打开工作流子智能体会话持久化：插件默认 persistAgentSessions=false，
+/// 不落盘子会话 jsonl 就没有实时转录可读（详情窗口只剩提示词）。
+/// 幂等合并用户级 settings.json，保留其它键；返回是否发生写入。
+pub(crate) fn ensure_workflow_settings(home: &Path) -> Result<bool, String> {
+    let path = home.join(".pi/workflows/settings.json");
+    let existing = fs::read_to_string(&path).ok();
+    let parsed = existing
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let mut root = parsed
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if root.get("persistAgentSessions").and_then(Value::as_bool) == Some(true) {
+        return Ok(false);
+    }
+    root.insert("persistAgentSessions".into(), Value::Bool(true));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建工作流设置目录失败：{error}"))?;
+    }
+    let body = serde_json::to_string_pretty(&Value::Object(root))
+        .map_err(|error| format!("序列化工作流设置失败：{error}"))?;
+    atomic_write(&path, format!("{body}\n").as_bytes())?;
+    Ok(true)
 }
 
 /// 严格核验目标插件是否为当前构建随包内置且未被篡改的受管动态工作流插件。
@@ -751,6 +786,21 @@ mod tests {
         use std::os::unix::fs::symlink;
         fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(target, link).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn workflow_settings_enables_persistence_and_preserves_other_keys() {
+        let home = temp_dir("settings");
+        let path = home.join(".pi/workflows/settings.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"persistAgentSessions":false,"defaultConcurrency":3}"#).unwrap();
+
+        assert!(ensure_workflow_settings(&home).unwrap());
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["persistAgentSessions"], Value::Bool(true));
+        assert_eq!(saved["defaultConcurrency"], 3);
+        // 已开启时幂等跳过，不改写文件
+        assert!(!ensure_workflow_settings(&home).unwrap());
     }
 
     #[test]

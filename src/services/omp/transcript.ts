@@ -902,17 +902,37 @@ export interface TranscriptState {
   workflowRuns: WorkflowRunProgress[]
 }
 
+/** shell 类工具名：dev-squad 等技能经 `bash` 跑 `workflow --script …` 启动后台工作流 */
+const SHELL_TOOL_NAMES: Record<string, true> = { bash: true, shell: true, sh: true, powershell: true, cmd: true }
+
+/**
+ * shell 命令行里是否在调 `workflow` CLI。只看命令段开头的可执行名（可带路径/环境变量前缀），
+ * 避免把 `git commit -m "workflow --…"` 这类正文误判成工作流调用而白拉一次全量条目。
+ */
+function shellInvokesWorkflowCli(argsText: string): boolean {
+  let command = argsText
+  try {
+    const parsed: unknown = JSON.parse(argsText)
+    if (isRecord(parsed) && typeof parsed.command === 'string') command = parsed.command
+  } catch {
+    // 参数文本截断或非 JSON：退回原文匹配
+  }
+  return /(?:^|&&|\|\||[;|(\n])\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[^\s&|;()]*[\\/])?workflow(?:\.exe)?\s+--/i.test(command)
+}
+
 /**
  * 会话里是否出现过工作流调用迹象：首次全量拉 get_entries 的门槛。
  * 普通会话没有工作流却每次全量拉条目开销大（长会话可达数 MB），
- * 只在工具卡里看到 workflow / eval 调 workflow 时才拉。
+ * 只在工具卡里看到 workflow / eval 调 workflow / shell 命令行跑 workflow CLI 时才拉。
  */
 export function hasWorkflowTrace(messages: readonly ChatMessage[]): boolean {
   return messages.some((message) =>
     (message.tools ?? []).some((tool) => {
       const name = (tool.name ?? '').toLowerCase()
       if (name.includes('workflow')) return true
-      return name === 'eval' && /workflow/i.test(tool.argsText ?? '')
+      const argsText = tool.argsText ?? ''
+      if (name === 'eval') return /workflow/i.test(argsText)
+      return SHELL_TOOL_NAMES[name] === true && shellInvokesWorkflowCli(argsText)
     }),
   )
 }

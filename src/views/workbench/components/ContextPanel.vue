@@ -25,6 +25,7 @@ import UsageSummaryRows from './UsageSummaryRows.vue'
 import type { ModelBreakdownEntry } from './stats-breakdown'
 import { cacheHitRateOf, type UsageSummary } from './stats-summary'
 import type { SessionModelUsage } from '@/api/omp/commands'
+import type { BiliSessionStatus } from '@/api/omp/types'
 import type { AgentStatus, ContextBreakdown } from '@/services/omp/transcript'
 
 const props = withDefaults(defineProps<{
@@ -58,7 +59,9 @@ const props = withDefaults(defineProps<{
     durationMs: number
     byModel: SessionModelUsage[]
   } | null
-}>(), { clearContextSupported: true })
+  /** billion-context 压缩账本：仅插件启用且本会话实际加载时由父组件传入，空则不渲染该小节 */
+  biliStatus?: BiliSessionStatus | null
+}>(), { clearContextSupported: true, biliStatus: null })
 const emit = defineEmits<{
   'run-slash': [command: string]
   /** 引擎自动压缩开关翻转：RPC 由持有 session 的父组件下发 */
@@ -219,6 +222,19 @@ const speedText = computed(() => {
 
 /** 分类明细的空态：未拿到 systemPrompt/dumpTools 时六项均为 0 */
 const hasBreakdown = computed(() => usedTokens.value > 0)
+
+/* ---------- billion-context 压缩账本读数 ---------- */
+
+const biliNetSavedText = computed(() => {
+  const netSaved = props.biliStatus?.netSaved
+  return typeof netSaved === 'number' ? formatTokenCount(netSaved) : '—'
+})
+
+const biliShareText = computed(() => {
+  const bili = props.biliStatus
+  if (!bili || bili.contextLimit <= 0) return '—'
+  return `${((bili.contextTokens / bili.contextLimit) * 100).toFixed(1)}%`
+})
 </script>
 
 <template>
@@ -285,6 +301,29 @@ const hasBreakdown = computed(() => usedTokens.value > 0)
       <span class="panel-label">{{ t('omp.sessionToolCalls') }}</span>
       <span class="panel-value">{{ status.sessionToolCalls }}</span>
     </div>
+
+    <!-- billion-context 压缩账本：插件全局启用且本会话实际加载时才由父组件传入快照 -->
+    <template v-if="props.biliStatus">
+      <div class="panel-divider" />
+      <div class="panel-row compression-head">
+        <span class="panel-title">{{ t('omp.contextCompressionTitle') }}</span>
+        <MyButton size="small" variant="secondary" outline @click="emit('run-slash', '/acp')">
+          {{ t('omp.contextCompressionDetail') }}
+        </MyButton>
+      </div>
+      <div class="panel-row">
+        <span class="panel-label">{{ t('omp.contextCompressionBlocks') }}</span>
+        <span class="panel-value">{{ t('omp.contextCompressionBlocksValue', { n: props.biliStatus.blocks }) }}</span>
+      </div>
+      <div class="panel-row">
+        <span class="panel-label">{{ t('omp.contextCompressionNetSaved') }}</span>
+        <span class="panel-value">{{ biliNetSavedText }}</span>
+      </div>
+      <div class="panel-row">
+        <span class="panel-label">{{ t('omp.contextCompressionShare') }}</span>
+        <span class="panel-value">{{ biliShareText }}</span>
+      </div>
+    </template>
 
     <!-- 上下文治理快捷操作：仅本机会话可写，远端以服务器配置为准 -->
     <template v-if="!props.readOnly">
@@ -356,6 +395,10 @@ const hasBreakdown = computed(() => usedTokens.value > 0)
 
 .panel-header {
   justify-content: space-between;
+}
+
+.compression-head {
+  align-items: center;
 }
 
 .panel-title {

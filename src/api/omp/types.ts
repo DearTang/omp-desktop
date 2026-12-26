@@ -1779,6 +1779,22 @@ export interface PluginListSnapshot {
   error: string
 }
 
+/** billion-context 会话压缩账本（Rust read_bili_status；仅插件启用且本会话已加载时返回） */
+export interface BiliSessionStatus {
+  installed: boolean
+  enabled: boolean
+  version: string
+  /** 当前生效的压缩块数 */
+  blocks: number
+  /** 净省 tokens（扣除回放与摘要成本；会话指标缺失时为 null） */
+  netSaved: number | null
+  foldCount: number | null
+  cacheHitPct: number | null
+  contextTokens: number
+  contextLimit: number
+  webUrl: string | null
+}
+
 /** 已配置的市场源（~/.omp/marketplaces.json） */
 export interface PluginMarketplaceSource {
   name: string

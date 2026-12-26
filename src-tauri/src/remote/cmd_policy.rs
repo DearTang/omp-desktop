@@ -337,6 +337,8 @@ const READ_EXPLICIT: &[&str] = &[
     "workflow_get_run",
     "workflow_capabilities",
     "plugin_features",
+    // bili 本地压缩账本：只服务桌面端上下文面板，远程端无入口
+    "read_bili_status",
     "plugin_doctor",
     "plugin_check_updates",
     "test_provider_connection",

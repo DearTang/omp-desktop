@@ -203,7 +203,7 @@ fn marketplaces_registry_path() -> Option<PathBuf> {
     omp_root().map(|root| root.join("marketplaces.json"))
 }
 
-fn plugins_dir() -> Option<PathBuf> {
+pub(crate) fn plugins_dir() -> Option<PathBuf> {
     omp_root().map(|root| root.join("plugins"))
 }
 

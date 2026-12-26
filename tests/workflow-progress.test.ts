@@ -176,7 +176,7 @@ describe('workflow 新鲜度与展示态', () => {
       agentCount: 4,
       agents: [
         { id: '1', label: 'Intake', status: 'done' },
-        { id: '2', label: 'Implement', status: 'running', phase: 'Edit' },
+        { id: '2', label: 'Implement', status: 'running', phase: 'Edit', sessionFile: 'C:/sessions/impl.jsonl' },
         { id: '3', label: 'Review', status: 'error', error: 'oops' },
         { id: '4', label: 'Skip', status: 'skipped' },
       ],
@@ -191,6 +191,7 @@ describe('workflow 新鲜度与展示态', () => {
       background: true,
       source: 'workflow',
       workflowAgentId: '2',
+      sessionFile: 'C:/sessions/impl.jsonl',
     })
 
     const exited = workflowAgentRuns([run], processStart, now, true)

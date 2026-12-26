@@ -63,8 +63,9 @@ export function useWorkbenchPanels(options: PanelOptions) {
 
   function openAgentTab(id: string): void {
     const agent = hudAgents.value.find((item) => item.id === id)
-    // 工作流智能体没有子会话转录可看：聚焦消息流末尾的进度卡并展开该条，不开右侧详情
-    if (agent?.source === 'workflow') {
+    // 工作流智能体有落盘子会话（sessionFile）时开右侧详情看实时转录；
+    // 没落盘（旧 run / 插件未持久化）只能聚焦消息流里的进度卡并展开
+    if (agent?.source === 'workflow' && !agent.sessionFile) {
       sessionUi.value.focusedWorkflowAgentId = agent.workflowAgentId ?? ''
       sessionUi.value.focusedWorkflowAgentTick += 1
       sessionUi.value.focusedAgentId = ''

@@ -19,7 +19,7 @@ import { MyIcon, MyTag, MyTooltip } from '@/components/MyUI'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import { agentElapsedMs, formatClockTime, AGENT_STATE_LABEL_KEYS, type AgentRun, type AgentRunState } from './task-hud'
 import { formatDurationLong } from '@/services/omp/turn-stats'
-import { useSubagentTranscript } from './use-subagent-transcript'
+import { useSubagentTranscript, useWorkflowTranscript } from './use-subagent-transcript'
 import MessageMarkdown from './MessageMarkdown.vue'
 import ToolCard from './ToolCard.vue'
 
@@ -83,8 +83,20 @@ const { messages: transcript, loading: transcriptLoading, error: transcriptError
   transcriptRunning,
 )
 
-/** 能不能接真转录：有会话 + 有定位键才拉 */
-const hasTranscript = computed(() => !!props.session && !!transcriptId.value)
+// 工作流子智能体不在 omp 子会话注册表里，改按落盘的 sessionFile 读本地转录
+const workflowFile = computed(() => (props.agent.source === 'workflow' ? props.agent.sessionFile : undefined))
+const localTranscript = useWorkflowTranscript(workflowFile, transcriptRunning)
+const usingLocalTranscript = computed(() => !!workflowFile.value)
+const activeTranscript = computed(() => (usingLocalTranscript.value ? localTranscript.messages.value : transcript.value))
+const activeTranscriptLoading = computed(() => (usingLocalTranscript.value ? localTranscript.loading.value : transcriptLoading.value))
+const activeTranscriptError = computed(() => (usingLocalTranscript.value ? localTranscript.error.value : transcriptError.value))
+const reloadTranscript = (): void => {
+  if (usingLocalTranscript.value) void localTranscript.reload()
+  else void pullTranscript()
+}
+
+/** 能不能接真转录：工作流看落盘文件；普通子智能体要有会话 + 快照 id */
+const hasTranscript = computed(() => usingLocalTranscript.value || (!!props.session && !!transcriptId.value))
 
 /** 尾窗兜底：子智能体自身的输出尾窗（omp 侧 capped tail，最多 8 行） */
 const liveOutput = computed(() => props.agent.output || props.agent.progress?.recentOutput.join('\n') || '')
@@ -98,7 +110,7 @@ const tailRef = ref<HTMLElement | null>(null)
  * 真转录与尾窗兜底是两个互斥分支，取当前挂载的那个容器。
  */
 watch(
-  () => [transcript.value.length, liveOutput.value],
+  () => [activeTranscript.value.length, liveOutput.value],
   async () => {
     const element = bodyRef.value ?? tailRef.value
     if (!element) return
@@ -125,8 +137,8 @@ watch(
       <span class="agent-name" :title="agent.label">{{ agent.label }}</span>
       <span class="agent-flex" />
       <MyTooltip v-if="hasTranscript" :content="t('omp.subagentTranscriptReload')" placement="top">
-        <button type="button" class="agent-btn" :disabled="transcriptLoading" @click="pullTranscript">
-          <MyIcon name="RefreshRight" :class="{ 'is-busy': transcriptLoading }" />
+        <button type="button" class="agent-btn" :disabled="activeTranscriptLoading" @click="reloadTranscript">
+          <MyIcon name="RefreshRight" :class="{ 'is-busy': activeTranscriptLoading }" />
         </button>
       </MyTooltip>
       <MyTooltip :content="t('omp.agentClose')" placement="top">
@@ -181,13 +193,13 @@ watch(
         <span>{{ t('omp.agentTranscript') }}</span>
       </div>
       <div ref="bodyRef" class="agent-transcript">
-        <div v-if="transcriptError" class="agent-transcript-state agent-transcript-error">
-          {{ t('omp.subagentTranscriptError') }}{{ transcriptError }}
+        <div v-if="activeTranscriptError" class="agent-transcript-state agent-transcript-error">
+          {{ t('omp.subagentTranscriptError') }}{{ activeTranscriptError }}
         </div>
-        <div v-else-if="transcript.length === 0 && !transcriptLoading" class="agent-transcript-state">
+        <div v-else-if="activeTranscript.length === 0 && !activeTranscriptLoading" class="agent-transcript-state">
           {{ t('omp.subagentTranscriptEmptyRun') }}
         </div>
-        <div v-for="message in transcript" :key="message.id" class="agent-msg">
+        <div v-for="message in activeTranscript" :key="message.id" class="agent-msg">
           <div v-if="message.role === 'user'" class="agent-msg-user">
             <span class="agent-user-mark">&gt;</span>
             <span class="agent-user-text">{{ message.text }}</span>

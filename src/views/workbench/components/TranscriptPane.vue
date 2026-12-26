@@ -18,6 +18,8 @@ import { useLocale } from '@/composables/useLocale'
 import { MyButton, MyIcon, MyPopover, MyResultState, MyTag, MyTooltip, confirmDialog, toast } from '@/components/MyUI'
 import { useOmpProjectsStore } from '@/stores/modules/omp-projects'
 import { openHtmlExport, openInApp } from '@/api/omp/commands'
+import type { BiliSessionStatus } from '@/api/omp/types'
+import { loadBiliStatus } from '@/services/omp/bili-status'
 import type { OmpSession } from '@/services/omp/rpc-client'
 import type { PlanAnnotationDraft } from '@/services/omp/plan-annotations'
 import { hasLiveWork } from '@/services/omp/session-registry'
@@ -1392,10 +1394,23 @@ const panelVisible = computed({
   },
 })
 
+/** bili 压缩账本快照：仅插件启用且本会话实际加载时非空；null 时上下文面板整段隐藏该小节 */
+const biliStatus = ref<BiliSessionStatus | null>(null)
+async function refreshBiliStatus(): Promise<void> {
+  const tabId = props.session.tabId
+  biliStatus.value = null
+  if (props.remoteSession) return
+  const snapshot = await loadBiliStatus(tabId, status.value.sessionId, status.value.runtimeTools)
+  if (props.session.tabId === tabId) biliStatus.value = snapshot
+}
+watch(() => props.session.tabId, () => {
+  biliStatus.value = null
+})
 watch(panelVisible, (visible) => {
   if (!visible) return
   void props.session.refreshState().catch(() => undefined)
   void props.session.refreshSessionStats().catch(() => undefined)
+  void refreshBiliStatus()
 })
 
 /**
@@ -2010,6 +2025,7 @@ watch(
             :avg-speed="averageSpeed"
             :now-speed="currentSpeed"
             :session-usage="contextUsage"
+            :bili-status="biliStatus"
             @run-slash="(command) => emit('run-slash', command)"
             @toggle-engine-compaction="toggleEngineCompaction"
             @clear-context="clearContext"
