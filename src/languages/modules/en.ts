@@ -1147,7 +1147,7 @@ export default {
     compactRestartNote: 'omp reads its config at startup, so changes take effect in new sessions; already-open sessions keep the old config.',
     compactSaved: 'Compaction limits saved',
     compactLoadFailed: 'Could not read compaction limits: {reason}',
-    // Worktree isolation moved to the new-task project row (off by default, not persisted)
+    // Shown when a non-current branch creates the session in an isolated worktree
     worktreeCreated: 'Worktree created (branch {branch}); the session runs in an isolated worktree',
 
     // Tool-result images
@@ -4077,10 +4077,6 @@ export default {
     svgChartPngEncodeFailed: 'Failed to encode the PNG',
     svgChartSaved: 'Saved {name}',
     svgChartSaveFailed: 'Save failed: {reason}',
-    // Per-new-task isolation switch (not persisted; resets to off each new task)
-    newSessionWorktreeLabel: 'Worktree',
-    newSessionWorktreeHint:
-      'Run this new task in an isolated worktree (~/.omp/wt) so your main checkout stays untouched; off by default for every new task. Picking a non-current branch also uses an isolated worktree.',
     newSessionLeanLabel: 'Lite',
     newSessionLeanHint:
       'Start this new session in lean mode: only the 6 basic tools (read/edit/write/bash/grep/glob); LSP, skills, third-party extensions, subagents, debugging, workflows, web search, app control and ask are disabled, and no MCP servers load; thinking starts at medium without touching the global default (you can still adjust it inside the session; model profiles are ignored when switching models). The marker stays on this session across restarts, cannot be toggled on existing sessions, and new sessions return to normal.',

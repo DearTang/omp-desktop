@@ -353,8 +353,8 @@ const TOOL_UPDATE_PREFIX: &str = "{\"type\":\"tool_execution_update\"";
 const RPC_CHUNK_PREFIX: &str = "{\"type\":\"rpc_chunk\"";
 const RPC_CHUNK_BYTES: usize = 256 * 1024;
 const RPC_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-
-const RPC_HALF_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// 分片间空闲超时：omp 饱和时大帧 30 秒读不完是常态，只要还在进片就不能丢。
+const RPC_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 协议 v2 的大帧在 Rust 合流前重组；否则分片绕过合流，GUI 卡顿时读线程被逐片堵住。
 /// 按声明长度一次分配、分片直接写入目标缓冲区，避免 Vec<Vec<u8>> 再拼一份的 2× 峰值。
@@ -365,7 +365,7 @@ struct RpcChunkReassembler {
     next_index: usize,
     bytes: Vec<u8>,
     received: usize,
-    started_at: Option<Instant>,
+    last_chunk_at: Option<Instant>,
 }
 
 impl Default for RpcChunkReassembler {
@@ -377,7 +377,7 @@ impl Default for RpcChunkReassembler {
             next_index: 0,
             bytes: Vec::new(),
             received: 0,
-            started_at: None,
+            last_chunk_at: None,
         }
     }
 }
@@ -391,16 +391,16 @@ impl RpcChunkReassembler {
         self.bytes.clear();
         self.bytes.shrink_to_fit();
         self.received = 0;
-        self.started_at = None;
+        self.last_chunk_at = None;
     }
 
     fn expire_if_stale(&mut self, now: Instant) -> bool {
         let stale = self
-            .started_at
-            .is_some_and(|at| now.saturating_duration_since(at) > RPC_HALF_FRAME_TIMEOUT);
+            .last_chunk_at
+            .is_some_and(|at| now.saturating_duration_since(at) > RPC_CHUNK_IDLE_TIMEOUT);
         if stale {
             log::warn!(
-                "omp rpc_chunk 半帧超时，丢弃残片 chunk={} received={}/{}",
+                "omp rpc_chunk 分片空闲超时，丢弃残片 chunk={} received={}/{}",
                 self.chunk_id,
                 self.received,
                 self.byte_length
@@ -467,7 +467,7 @@ impl RpcChunkReassembler {
             return None;
         }
         if index == 0 {
-            if self.next_index == 0 && self.chunk_id == chunk_id && self.started_at.is_some() {
+            if self.next_index == 0 && self.chunk_id == chunk_id && self.last_chunk_at.is_some() {
                 return None;
             }
             self.clear();
@@ -475,7 +475,6 @@ impl RpcChunkReassembler {
             self.count = count;
             self.byte_length = byte_length;
             self.bytes = Vec::with_capacity(byte_length);
-            self.started_at = Some(now);
         } else if self.next_index == 0
             || self.chunk_id != chunk_id
             || self.count != count
@@ -493,6 +492,7 @@ impl RpcChunkReassembler {
         self.bytes.extend_from_slice(&chunk);
         self.received += chunk.len();
         self.next_index += 1;
+        self.last_chunk_at = Some(now);
         if self.next_index < self.count {
             return None;
         }
@@ -3135,7 +3135,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// 半帧超过时限后在下一次输入时回收，避免残缺大帧长期占内存。
+    /// 分片间空闲超过时限后在下一次输入时回收，避免残缺大帧长期占内存。
     #[test]
     fn stale_half_frame_is_reclaimed() {
         let mut reassembler = RpcChunkReassembler::default();
@@ -3146,9 +3146,22 @@ mod tests {
         reassembler.byte_length = 1024 * 1024;
         reassembler.next_index = 1;
         reassembler.received = 7;
-        reassembler.started_at = Some(Instant::now() - RPC_HALF_FRAME_TIMEOUT - Duration::from_secs(1));
+        reassembler.last_chunk_at = Some(Instant::now() - RPC_CHUNK_IDLE_TIMEOUT - Duration::from_secs(1));
         assert!(reassembler.expire_if_stale(Instant::now()));
         assert!(reassembler.bytes.is_empty());
         assert_eq!(reassembler.next_index, 0);
+    }
+
+    /// 分片持续到达就不回收：omp 饱和时大帧 30 秒读不完是常态，按最后一片计时。
+    #[test]
+    fn chunk_reassembler_renews_idle_deadline_on_each_chunk() {
+        let bytes = vec![b'a'; 2 * 1024 * 1024];
+        let count = bytes.len().div_ceil(RPC_CHUNK_BYTES);
+        let mut reassembler = RpcChunkReassembler::default();
+        reassembler.push(&chunk_line("slow", 0, count, bytes.len(), &bytes[..RPC_CHUNK_BYTES]));
+        reassembler.last_chunk_at = Some(Instant::now() - RPC_CHUNK_IDLE_TIMEOUT + Duration::from_secs(5));
+        reassembler.push(&chunk_line("slow", 1, count, bytes.len(), &bytes[RPC_CHUNK_BYTES..2 * RPC_CHUNK_BYTES]));
+        assert_eq!(reassembler.next_index, 2);
+        assert!(reassembler.last_chunk_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1)));
     }
 }

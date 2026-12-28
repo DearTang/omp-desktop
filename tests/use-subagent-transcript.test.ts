@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest'
-import { trimSubagentMessages } from '@/views/workbench/components/use-subagent-transcript'
+import { describe, expect, it, vi } from 'vitest'
+import { defineComponent, h, ref, shallowRef } from 'vue'
+import { flushPromises, mount } from '@vue/test-utils'
+import { trimSubagentMessages, useSubagentTranscript, type SubagentTranscriptHandle } from '@/views/workbench/components/use-subagent-transcript'
 import { subagentTranscriptToMessages, type ChatMessage } from '@/services/omp/transcript'
+import type { OmpSession } from '@/services/omp/rpc-client'
 
 const MB = 1024 * 1024
 
@@ -79,5 +82,48 @@ describe('子智能体转录裁剪', () => {
     ]
 
     expect(trimSubagentMessages(messages, true).map((item) => item.id)).toEqual(['u1', 'a1'])
+  })
+})
+
+describe('子智能体转录轮询在途守卫', () => {
+  it('上一轮未返回时轮询与手动刷新都不重发，返回后按 nextByte 增量续拉', async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval')
+    const first = Promise.withResolvers<unknown>()
+    const subagentMessages = vi
+      .fn()
+      .mockImplementationOnce(() => first.promise)
+      .mockResolvedValue({ fromByte: 4096, nextByte: 8192, reset: false, sessionFile: 'a.jsonl', messages: [] })
+    const session = shallowRef<OmpSession | null>({ subagentMessages } as unknown as OmpSession)
+    const subagentId = ref('a1')
+    const running = ref(true)
+    let transcript!: SubagentTranscriptHandle
+    const wrapper = mount(
+      defineComponent({
+        setup() {
+          transcript = useSubagentTranscript(session, subagentId, ref('a.jsonl'), running)
+          return () => h('pre', transcript.messages.value.length)
+        },
+      }),
+    )
+    expect(subagentMessages).toHaveBeenCalledTimes(1)
+
+    const tick = setIntervalSpy.mock.calls.at(-1)?.[0] as () => void
+    tick()
+    tick()
+    transcript.reload()
+    expect(subagentMessages).toHaveBeenCalledTimes(1)
+    expect(transcript.loading.value).toBe(true)
+
+    first.resolve({ fromByte: 0, nextByte: 4096, reset: false, sessionFile: 'a.jsonl', messages: [] })
+    await flushPromises()
+    expect(transcript.loading.value).toBe(false)
+
+    tick()
+    expect(subagentMessages).toHaveBeenCalledTimes(2)
+    expect(subagentMessages.mock.calls[1][0]).toMatchObject({ subagentId: 'a1', fromByte: 4096 })
+    await flushPromises()
+
+    wrapper.unmount()
+    setIntervalSpy.mockRestore()
   })
 })

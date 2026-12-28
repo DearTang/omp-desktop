@@ -64,7 +64,6 @@ interface WelcomeOptions {
   remoteWorkspace: Ref<string>
   hermesMode: Ref<boolean>
   newSessionBranch: Ref<NewSessionBranchChoice | null>
-  newSessionWorktree: Ref<boolean>
   newSessionLean: Ref<boolean>
   composerRef: Ref<InstanceType<typeof ComposerBar> | null>
   ensureWorkspace: () => Promise<string>
@@ -102,7 +101,6 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
     remoteWorkspace,
     hermesMode,
     newSessionBranch,
-    newSessionWorktree,
     newSessionLean,
     composerRef,
     ensureWorkspace,
@@ -145,7 +143,6 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
   async function prepareSessionWorktree(
     workspace: string,
     choice: NewSessionBranchChoice | null,
-    isolate: boolean,
   ): Promise<{ workspace: string; worktreePath: string; sourceCwd: string } | null> {
     // 分支已在其他 worktree 中检出：git 不允许重复检出，直接在那个目录里开
     // 会话（与 worktree 列表的「新建会话」一致），不再创建新工作树。
@@ -161,12 +158,8 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
       return { workspace: choice.worktreePath, worktreePath: choice.worktreePath, sourceCwd: workspace }
     }
     const explicit = !!choice && (choice.isNew || !choice.isCurrent)
-    if (!isolate && !explicit) return { workspace, worktreePath: '', sourceCwd: '' }
-    const options = choice?.isNew
-      ? { newBranch: choice.name }
-      : explicit
-        ? { checkoutBranch: choice!.name }
-        : undefined
+    if (!explicit) return { workspace, worktreePath: '', sourceCwd: '' }
+    const options = choice!.isNew ? { newBranch: choice!.name } : { checkoutBranch: choice!.name }
     try {
       const created = await gitWorktreeCreate(workspace, options)
       if (!created?.path) throw new Error(t('omp.worktreeCreateEmpty'))
@@ -276,7 +269,7 @@ export function useWorkbenchWelcome(options: WelcomeOptions) {
         if (projectsStore.restoreProjectIfArchived(workspace)) {
           toast(t('omp.projectReactivated', { project: projectsStore.projectNameOf(workspace) }), { type: 'info' })
         }
-        preparedSource = await prepareSessionWorktree(workspace, newSessionBranch.value, newSessionWorktree.value)
+        preparedSource = await prepareSessionWorktree(workspace, newSessionBranch.value)
         if (!preparedSource) return
         workspace = preparedSource.workspace
       }

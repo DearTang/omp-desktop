@@ -774,6 +774,29 @@
         "上下文容量面板展示 billion-context 压缩账本需求｜2026-12-26"
       ],
       "history": []
+    },
+    {
+      "id": "QA-084",
+      "feature": "多子代理会话的子代理转录轮询不拖垮 omp",
+      "testPoint": "真实桌面端运行 4 个以上并行子代理且转录达数 MB 的会话（如 /omp_dt_dev_squad），打开后台控制台或子代理详情面板并保持打开，会话持续运行不中断；日志无「RPC output spool limit」「远程帧超限」「分片空闲超时」「RPC 请求超时 operation=get_subagent_messages」。",
+      "recordedAt": "2026-12-28T03:10:00.000Z",
+      "version": "2.19.0",
+      "regression": false,
+      "preconditions": [
+        "真实桌面端连接本机 omp 进程",
+        "一个会派发 4 个以上并行子代理、子代理转录达数 MB 的提示词（如 /omp_dt_dev_squad）"
+      ],
+      "steps": [
+        "发送多子代理提示词，等待子代理进入 running 且转录达数 MB",
+        "打开后台控制台（SubagentPanel）并保持打开超过 10 分钟",
+        "点开任一子代理的右侧详情面板（AgentDetailPanel）并保持打开",
+        "查看 %LOCALAPPDATA%/com.argustang.ompdesktop/logs/app.log：get_subagent_messages 首拉之后应为 KB 级增量，无 spool limit / 远程帧超限 / 分片空闲超时 / RPC 请求超时",
+        "确认会话运行到自然结束，子代理未被「宿主重启」打断"
+      ],
+      "expected": "会话与子代理持续运行至完成；日志无「RPC output spool limit」「远程帧超限」「分片空闲超时」「RPC 请求超时 operation=get_subagent_messages」；子代理转录面板正常显示并增量更新。",
+      "status": "pending",
+      "sources": [],
+      "history": []
     }
   ],
   "archived": [

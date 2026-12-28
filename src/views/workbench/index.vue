@@ -351,7 +351,6 @@ const {
   openGitPanelSurface,
   onOpenGitPanel,
   newSessionBranch,
-  newSessionWorktree,
   newSessionLean,
   openRemoteFileTree: openRemoteFileTreeAction,
 } = useWorkbenchFiles({
@@ -545,7 +544,6 @@ const {
   remoteWorkspace,
   hermesMode,
   newSessionBranch,
-  newSessionWorktree,
   newSessionLean,
   composerRef,
   ensureWorkspace,
@@ -1124,8 +1122,8 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
               </button>
             </MyTooltip>
 
-            <!-- 新建任务的分支与隔离：分支决定会话从哪起步，worktree 决定是否
-                 另开一份工作树。开关不持久化，每次进入新建任务都回到关闭。 -->
+            <!-- 新建任务的分支选择：分支决定会话从哪起步，非当前分支自动进独立
+                 worktree；无独立隔离开关，隔离完全由分支选择驱动。 -->
             <GitBranchPicker
               v-if="!currentProjectRemote"
               v-model="newSessionBranch"
@@ -1136,13 +1134,6 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
 
             <span class="welcome-project-flex" />
 
-            <MyTooltip v-if="!currentProjectRemote" :content="t('omp.newSessionWorktreeHint')" placement="top">
-              <span class="worktree-switch" @click="newSessionWorktree = !newSessionWorktree">
-                <MyIcon name="CopyDocument" class="worktree-switch-icon" />
-                <span class="worktree-switch-label">{{ t('omp.newSessionWorktreeLabel') }}</span>
-                <MyToggle v-model="newSessionWorktree" :aria-label="t('omp.newSessionWorktreeLabel')" @click.stop />
-              </span>
-            </MyTooltip>
             <MyTooltip v-if="!currentProjectRemote" :content="t('omp.newSessionLeanHint')" placement="top">
               <span class="worktree-switch" @click="newSessionLean = !newSessionLean">
                 <MyIcon name="Lightning" class="worktree-switch-icon" />
@@ -2335,7 +2326,7 @@ onBeforeUnmount(() => window.removeEventListener(INSERT_DRAFT_EVENT, onWelcomeDr
   min-width: $space-1;
 }
 
-/* worktree 开关与项目 / 分支同一行，靠最右；窄窗口只留开关不留长文案 */
+/* 新建任务行右侧开关（精简）：与项目 / 分支同一行，靠最右；窄窗口只留开关不留长文案 */
 .worktree-switch {
   display: inline-flex;
   align-items: center;

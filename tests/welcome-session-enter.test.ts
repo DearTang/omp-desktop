@@ -37,7 +37,6 @@ function setup(
   options: {
     createError?: Error
     promptThrowsSync?: Error
-    worktree?: boolean
     workspace?: string
     branch?: { name: string; isNew: boolean; isCurrent: boolean; worktreePath?: string }
   } = {},
@@ -92,7 +91,7 @@ function setup(
         welcomeDraft, creating: ref(false), pendingSequence: ref([]),
         handleSlashKeydown: () => false, handleWelcomeFileKeydown: () => false,
         currentProjectHome: ref('F:/demo'), selectedRemoteHostId: ref(''), remoteWorkspace: ref(''),
-        hermesMode: ref(false), newSessionBranch: ref(options.branch ?? null), newSessionWorktree: ref(options.worktree ?? false), newSessionLean: ref(false),
+        hermesMode: ref(false), newSessionBranch: ref(options.branch ?? null), newSessionLean: ref(false),
         composerRef: ref(null), ensureWorkspace: async () => options.workspace ?? 'F:/demo',
         createSession,
         defaultSessionTitle: () => '新会话', titleFromText: () => '标题',
@@ -118,12 +117,12 @@ beforeEach(() => {
 })
 
 describe('新会话提前切页', () => {
-  it('worktree 创建失败时中止，不在主目录启动会话', async () => {
+  it('非当前分支的 worktree 创建失败时中止，不在主目录启动会话', async () => {
     worktreeMocks.gitWorktreeCreate.mockRejectedValueOnce(new Error('分支已存在'))
-    const state = setup({ worktree: true })
+    const state = setup({ branch: { name: 'feat', isNew: true, isCurrent: false } })
     await state.send()
 
-    expect(worktreeMocks.gitWorktreeCreate).toHaveBeenCalledWith('F:/demo', undefined)
+    expect(worktreeMocks.gitWorktreeCreate).toHaveBeenCalledWith('F:/demo', { newBranch: 'feat' })
     expect(state.createSession).not.toHaveBeenCalled()
     expect(state.push).not.toHaveBeenCalled()
     expect(state.welcomeDraft.value).toBe('首条消息')

@@ -1148,7 +1148,7 @@ export default {
     compactRestartNote: 'omp 在启动时读取配置，保存后新会话才会生效；已打开的会话仍按旧配置运行。',
     compactSaved: '已保存压缩阈值',
     compactLoadFailed: '读取压缩阈值失败：{reason}',
-    // 会话级 worktree 开关已移到新建任务行的项目行（每次默认关闭，不持久化）
+    // 非当前分支自动在独立 worktree 中创建会话时的提示
     worktreeCreated: '已创建 worktree（分支 {branch}），会话在独立工作树中进行',
 
     // 工具结果图片
@@ -4058,10 +4058,6 @@ export default {
     svgChartPngEncodeFailed: 'PNG 编码失败',
     svgChartSaved: '已保存 {name}',
     svgChartSaveFailed: '保存失败：{reason}',
-    // 新建任务行的隔离开关（不持久化，每次新建任务默认关闭）
-    newSessionWorktreeLabel: 'Worktree',
-    newSessionWorktreeHint:
-      '开启后本次新建任务在独立工作树（~/.omp/wt）中进行，主检出目录不动；每次新建任务默认关闭。选择非当前分支时也会自动使用独立工作树。',
     newSessionLeanLabel: '精简',
     newSessionLeanHint:
       '开启后本次新建会话以精简模式启动：仅启用 read/edit/write/bash/grep/glob 6 个基础工具；关闭 LSP、技能、第三方扩展、子智能体、调试、工作流、网页搜索、app 控制与 ask，不加载 MCP；思考档固定为中等且不写全局默认（会话内可手动调整；切模型忽略模型档案默认档）。标记仅作用于本会话，重启后重开仍保持，已有会话不可切换，重新新建自动恢复普通模式。',

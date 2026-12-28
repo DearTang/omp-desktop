@@ -75,6 +75,14 @@ export function trimSubagentMessages(messages: ChatMessage[], running: boolean):
   return budgeted.messages
 }
 
+/** useSubagentTranscript 的返回句柄：转录消息、加载/错误状态与手动刷新。 */
+export interface SubagentTranscriptHandle {
+  messages: Ref<ChatMessage[]>
+  loading: Ref<boolean>
+  error: Ref<string>
+  reload: () => void
+}
+
 /**
  * @param session 归属会话（null = 不拉）
  * @param subagentId 目标子智能体 id；空串 = 当前没有目标（清空转录、停轮询）
@@ -86,7 +94,7 @@ export function useSubagentTranscript(
   subagentId: Ref<string>,
   sessionFile: Ref<string | undefined>,
   running: Ref<boolean>,
-) {
+): SubagentTranscriptHandle {
   const messages = ref<ChatMessage[]>([])
   const loading = ref(false)
   const error = ref('')
@@ -97,6 +105,8 @@ export function useSubagentTranscript(
   let pollTimer: ReturnType<typeof setInterval> | null = null
   /** 拉取代数：切换目标/会话后旧响应直接丢弃，不用 loading 锁堵新目标的首拉 */
   let pullSeq = 0
+  /** 在途请求的代数，0 表示空闲：响应慢于轮询间隔时不重发，否则游标永远停在 0、每次都是全量 */
+  let inflightSeq = 0
 
   function stopPolling(): void {
     if (pollTimer !== null) {
@@ -108,8 +118,12 @@ export function useSubagentTranscript(
   function startPolling(): void {
     stopPolling()
     pollTimer = setInterval(() => {
-      if (running.value && subagentId.value) void pull()
-      else stopPolling()
+      if (!running.value || !subagentId.value) {
+        stopPolling()
+        return
+      }
+      if (inflightSeq !== 0) return
+      void pull()
     }, POLL_INTERVAL_MS)
   }
 
@@ -128,6 +142,7 @@ export function useSubagentTranscript(
     const id = subagentId.value
     const seq = ++pullSeq
     if (!active || !id) return
+    inflightSeq = seq
     const requestedFromByte = fromByte
     loading.value = true
     try {
@@ -169,6 +184,7 @@ export function useSubagentTranscript(
       if (seq !== pullSeq || session.value !== active || subagentId.value !== id) return
       error.value = cause instanceof Error ? cause.message : String(cause)
     } finally {
+      if (inflightSeq === seq) inflightSeq = 0
       // 只有最新一代拉取才收 loading（旧代数晚归不应清掉新目标的状态）
       if (seq === pullSeq) loading.value = false
     }
@@ -224,7 +240,12 @@ export function useSubagentTranscript(
     if (running.value) startPolling()
   })
 
-  return { messages, loading, error, reload: pull }
+  function reload(): void {
+    if (inflightSeq !== 0) return
+    void pull()
+  }
+
+  return { messages, loading, error, reload }
 }
 
 /**
